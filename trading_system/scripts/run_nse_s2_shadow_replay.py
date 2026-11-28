@@ -9,9 +9,12 @@ zero-capital shadow logs, and appends a weekly fidelity row to:
 
 import os
 import sys
+import io
 import math
 import json
+import zipfile
 import argparse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -279,13 +282,89 @@ def replay_shadow_window(
     return trades_df, nav_rows, data_faults
 
 
+def fetch_nse_cm_bhavcopy_closes(session_date: str) -> Dict[str, float]:
+    """
+    Download official NSE CM Bhavcopy closes for `session_date` (YYYY-MM-DD) as an independent
+    second data source against Yahoo Finance `.NS` bars. Returns {`SYM.NS`: close_price}.
+    """
+    dt = pd.to_datetime(session_date)
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.nseindia.com/",
+        "Accept": "*/*",
+    }
+    cutoff = pd.Timestamp("2024-07-08")
+    if dt >= cutoff:
+        url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{dt.strftime('%Y%m%d')}_F_0000.csv.zip"
+    else:
+        url = (
+            f"https://archives.nseindia.com/content/historical/EQUITIES/"
+            f"{dt.strftime('%Y')}/{dt.strftime('%b').upper()}/cm{dt.strftime('%d%b%Y').upper()}bhav.csv.zip"
+        )
+    closes: Dict[str, float] = {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=15) as resp:
+            zb = resp.read()
+        with zipfile.ZipFile(io.BytesIO(zb)) as zf:
+            csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+            if not csv_names:
+                return closes
+            df = pd.read_csv(zf.open(csv_names[0]))
+        if dt >= cutoff:
+            sub = df[(df.get("Sgmt") == "CM") & (df.get("SctySrs") == "EQ")]
+            for r in sub.itertuples(index=False):
+                sym = str(getattr(r, "TckrSymb", "")).strip().upper()
+                px = float(getattr(r, "ClsPric", 0.0))
+                if sym and px > 0 and not math.isnan(px):
+                    closes[f"{sym}.NS"] = px
+        else:
+            df.columns = [c.strip().upper() for c in df.columns]
+            sub = df[df["SERIES"] == "EQ"] if "SERIES" in df.columns else df
+            for _, r in sub.iterrows():
+                sym = str(r.get("SYMBOL", "")).strip().upper()
+                px = float(r.get("CLOSE", 0.0))
+                if sym and px > 0 and not math.isnan(px):
+                    closes[f"{sym}.NS"] = px
+    except Exception:
+        pass
+    return closes
+
+
+def cross_check_bhavcopy_closes(
+    week_end_date: str,
+    symbols: List[str],
+    universe_data: Dict[str, pd.DataFrame],
+    bhav_closes: Dict[str, float],
+    threshold_pct: float = 0.5,
+) -> List[str]:
+    """Flag any held/traded `.NS` symbol whose Yahoo close diverges > `threshold_pct`% from NSE Bhavcopy."""
+    faults: List[str] = []
+    dt_ts = pd.to_datetime(week_end_date)
+    for sym in sorted(set(symbols)):
+        bh_px = bhav_closes.get(sym)
+        if bh_px is None or bh_px <= 0 or sym not in universe_data:
+            continue
+        sub = universe_data[sym].loc[universe_data[sym].index <= dt_ts]
+        if sub.empty:
+            continue
+        yf_px = float(sub.iloc[-1]["close"])
+        if yf_px <= 0 or math.isnan(yf_px):
+            faults.append(f"BHAVCOPY_MISMATCH:{sym}:invalid_yf_close")
+            continue
+        diff_pct = abs(yf_px - bh_px) / bh_px * 100.0
+        if diff_pct > threshold_pct:
+            faults.append(f"BHAVCOPY_MISMATCH:{sym}:yf={yf_px:.2f},nse={bh_px:.2f},diff={diff_pct:.2f}%")
+    return faults
+
+
 def evaluate_weekly_fidelity(
     equity_log_path: str = EQUITY_LOG_CSV,
     trades_csv_path: str = TRADES_CSV,
     fidelity_csv_path: str = FIDELITY_CSV,
     universe_data: Optional[Dict[str, pd.DataFrame]] = None,
     bench_df: Optional[pd.DataFrame] = None,
-    price_source: str = "Yahoo Finance (.NS)",
+    price_source: str = "Yahoo Finance (.NS) + NSE CM Bhavcopy",
+    bhavcopy_closes_override: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates shadow fidelity over logged shadow dates and appends a weekly row
@@ -318,13 +397,37 @@ def evaluate_weekly_fidelity(
             df_s.index = pd.to_datetime(df_s.index).tz_localize(None).normalize()
         if not bench_df.empty:
             bench_df.index = pd.to_datetime(bench_df.index).tz_localize(None).normalize()
+        bhav_closes = bhavcopy_closes_override if bhavcopy_closes_override is not None else fetch_nse_cm_bhavcopy_closes(week_end_date)
+    else:
+        bhav_closes = bhavcopy_closes_override
 
     replay_trades_df, nav_rows, data_faults = replay_shadow_window(shadow_dates, universe_data, bench_df)
     replay_nav = float(nav_rows[-1]["replay_nav"]) if nav_rows else INITIAL_CAPITAL
 
+    # Independent NSE CM Bhavcopy close spot-check on all held/traded names (>0.5% diff flagged)
+    check_syms: List[str] = []
+    if not sh_trades_df.empty and "symbol" in sh_trades_df.columns:
+        check_syms.extend(sh_trades_df["symbol"].astype(str).tolist())
+    if not replay_trades_df.empty and "symbol" in replay_trades_df.columns:
+        check_syms.extend(replay_trades_df["symbol"].astype(str).tolist())
+    state_hint = os.path.join(os.path.dirname(os.path.abspath(equity_log_path)), "nse_s2_shadow_state.json")
+    if os.path.exists(state_hint):
+        try:
+            with open(state_hint, "r", encoding="utf-8") as sf:
+                check_syms.extend(list(json.load(sf).get("positions", {}).keys()))
+        except Exception:
+            pass
+
+    if bhav_closes is not None:
+        if bhav_closes:
+            data_faults.extend(cross_check_bhavcopy_closes(week_end_date, check_syms, universe_data, bhav_closes, threshold_pct=0.5))
+        elif check_syms:
+            data_faults.append(f"BHAVCOPY_UNAVAILABLE:{week_end_date}")
+
     match_rate = compute_signal_match_rate(sh_trades_df, replay_trades_df)
     eq_gap_pct = round(abs(shadow_nav - replay_nav) / max(replay_nav, 1e-4) * 100.0, 4)
-    fidelity_passed = bool(match_rate >= 95.0 and eq_gap_pct < 1.5)
+    has_bhav_mismatch = any(f.startswith("BHAVCOPY_MISMATCH") for f in data_faults)
+    fidelity_passed = bool(match_rate >= 95.0 and eq_gap_pct < 1.5 and not has_bhav_mismatch)
 
     row = {
         "week_end_date": week_end_date,

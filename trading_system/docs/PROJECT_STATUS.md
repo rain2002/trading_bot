@@ -76,7 +76,7 @@ The baseline execution architecture (V1 Phases 1-14) is complete. The following 
 **Status**: **ACTIVE IN PRODUCTION (GATE B FORWARD INCUBATION)**
 
 ### 1. Active Champion Architecture
-The official production Gate B trading fund (`origin/state`, Day 5/91, NAV ₹98,082.80) is partitioned into two specialist sleeves supervised by the Central Portfolio Manager:
+The official production Gate B trading fund (`origin/state`, 13-week incubation — live Day/NAV telemetry published continuously on `origin/state` & `docs/index.html`) is partitioned into two specialist sleeves supervised by the Central Portfolio Manager:
 - **Sleeve 1: Specialist Bot 1 (ETF and Gold Bot - Phase 1 Champion)**:
   - Governed by `PROTOCOL-ETF-GOLD-BONDS-ROTATION-V1-20261112` and `AMENDMENT-ETF-GOLD-BONDS-V1-1-20261114`.
   - Target Capital: ₹80,000.

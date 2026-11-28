@@ -107,3 +107,36 @@ def test_evaluate_weekly_fidelity_handles_production_session_date_schema(tmp_pat
     assert res["signal_match_rate_pct"] == 100.0
     assert res["equity_gap_pct"] < 0.05
     assert res["fidelity_passed"] is True
+
+
+def test_bhavcopy_cross_check_passes_within_band_and_flags_mismatch(tmp_path):
+    """Verify independent NSE Bhavcopy close check passes <= 0.5% diff and fails > 0.5% diff."""
+    dates = pd.bdate_range("2025-09-01", periods=310)
+    bench_df = _make_price_df(dates, start_price=24000.0, drift=0.0002)
+    universe_data = {"TESTSTOCK.NS": _make_price_df(dates, start_price=100.0, drift=0.002)}
+    last_close = float(universe_data["TESTSTOCK.NS"]["close"].iloc[-1])
+
+    from trading_system.scripts.run_nse_s2_shadow import NSES2ShadowRunner
+    eq_path = tmp_path / "eq.csv"
+    tr_path = tmp_path / "tr.csv"
+    runner = NSES2ShadowRunner(state_file=str(tmp_path / "st.json"), trades_file=str(tr_path), equity_log_file=str(eq_path))
+    runner.run_daily_cycle(universe_data={k: v.loc[:dates[-2]] for k, v in universe_data.items()}, bench_df=bench_df.loc[:dates[-2]])
+    runner.run_daily_cycle(universe_data=universe_data, bench_df=bench_df)
+
+    # 1. Exact/within 0.1% match with Bhavcopy -> PASS
+    res_ok = evaluate_weekly_fidelity(
+        equity_log_path=str(eq_path), trades_csv_path=str(tr_path), fidelity_csv_path=str(tmp_path / "fid_ok.csv"),
+        universe_data=universe_data, bench_df=bench_df,
+        bhavcopy_closes_override={"TESTSTOCK.NS": last_close * 1.001},
+    )
+    assert res_ok["fidelity_passed"] is True
+    assert res_ok["data_faults"] == "NONE"
+
+    # 2. > 0.5% divergence (e.g. 2.0% bad yfinance bar) -> FLAGGED + fidelity_passed False
+    res_bad = evaluate_weekly_fidelity(
+        equity_log_path=str(eq_path), trades_csv_path=str(tr_path), fidelity_csv_path=str(tmp_path / "fid_bad.csv"),
+        universe_data=universe_data, bench_df=bench_df,
+        bhavcopy_closes_override={"TESTSTOCK.NS": last_close * 1.02},
+    )
+    assert res_bad["fidelity_passed"] is False
+    assert "BHAVCOPY_MISMATCH:TESTSTOCK.NS" in res_bad["data_faults"]

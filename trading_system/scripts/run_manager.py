@@ -54,6 +54,23 @@ def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -
         return True
 
 
+def get_latest_nse_trading_day(as_of: datetime) -> Optional[str]:
+    """Fetch the latest completed NSE session date (YYYY-MM-DD) from ^NSEI benchmark bars."""
+    try:
+        import yfinance as yf
+        hist = yf.Ticker("^NSEI").history(period="7d")
+        if hist is not None and not hist.empty:
+            valid = hist.dropna(subset=["Close"])
+            if not valid.empty:
+                as_of_date = as_of.strftime("%Y-%m-%d")
+                dates = [str(d.date()) for d in valid.index if str(d.date()) <= as_of_date]
+                if dates:
+                    return dates[-1]
+    except Exception as exc:
+        logger.warning(f"Could not resolve latest ^NSEI trading day: {exc}")
+    return None
+
+
 def compute_independent_bot_nav(
     bot_state: Dict[str, Any],
     quotes_override: Optional[Dict[str, float]] = None
@@ -279,7 +296,8 @@ def execute_manager_cycle(
     mode: str = "PAPER",
     initial_capital: float = 80000.0,
     quotes_override: Optional[Dict[str, float]] = None,
-    as_of: Optional[datetime] = None
+    as_of: Optional[datetime] = None,
+    expected_session_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     data_dir = os.path.join(PROJECT_ROOT, "trading_system", "data")
     etf_state_path = etf_state_path or os.path.join(data_dir, "etf_gold_state.json")
@@ -447,6 +465,99 @@ def execute_manager_cycle(
             "unverified_quotes_warning": state.get("unverified_quotes_warning")
         }
 
+    # Stale-session guard: compare sleeve market bar `session_date` against the latest NSE trading day.
+    # Prevents advancing Gate B day counts or logging "PASSED" when yfinance serves a 1-day-old price bar.
+    etf_bar_date = str(etf_state.get("last_bar_date") or "").strip()[:10]
+    ref_nse_date = expected_session_date or (get_latest_nse_trading_day(current_time) if quotes_override is None else None)
+    session_is_stale = bool(etf_bar_date and ref_nse_date and etf_bar_date < str(ref_nse_date)[:10])
+
+    if session_is_stale and not is_data_fault:
+        stale_msg = f"STALE_SESSION: sleeve bar date {etf_bar_date} is older than expected NSE trading day {ref_nse_date}"
+        logger.warning(f"[STALE SESSION DETECTED] {stale_msg}. Skipping Gate B day count advance and ledger update.")
+
+        state = dict(prior_manager_state or {})
+        if not state:
+            state = {
+                "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
+                "phase": "PHASE_2",
+                "policy": policy,
+                "unitized_nav": 100.0,
+                "hwm_unit_nav": 100.0,
+                "current_drawdown": 0.0,
+                "max_drawdown": 0.0,
+                "throttle_level": 0,
+                "consecutive_recovery_days": 0,
+                "is_halted": False,
+                "halt_reason": None,
+                "human_override_required": False,
+                "last_reconciliation_gap_pct": 0.0,
+                "last_rebalance_date": None,
+                "current_shares": {"ETF_AND_GOLD": 1.0, "BOND_AND_CASH": 0.0, "CASH_SLEEVE": 0.0},
+                "mode": mode,
+                "max_duration_scale": 1.0,
+            }
+
+        # Skip Gate B day count increment when the market bar is stale
+        prior_verified_days = state.get("verified_days_incubated")
+        if prior_verified_days is None:
+            prior_verified_days = max(0, int(etf_state.get("days_incubated", 0)) - 1)
+        if os.path.exists(etf_state_path) and etf_state.get("days_incubated", 0) != prior_verified_days:
+            etf_state["days_incubated"] = int(prior_verified_days)
+            try:
+                with open(etf_state_path, "w") as f:
+                    json.dump(etf_state, f, indent=2)
+            except Exception as exc:
+                logger.warning(f"Failed to revert stale days_incubated in ETF state: {exc}")
+
+        state["last_cycle_status"] = "STALE"
+        state["is_stale"] = True
+        state["stale_reason"] = stale_msg
+        state["verified_days_incubated"] = int(prior_verified_days)
+        state["last_update"] = current_time.isoformat()
+        if isinstance(state.get("sleeves"), dict) and isinstance(state["sleeves"].get("primary_sleeve"), dict):
+            state["sleeves"]["primary_sleeve"]["stale"] = True
+        os.makedirs(os.path.dirname(manager_state_path), exist_ok=True)
+        with open(manager_state_path, "w") as f:
+            json.dump(state, f, indent=2)
+
+        return {
+            "timestamp": current_time.isoformat(),
+            "policy": policy,
+            "mode": mode,
+            "shares": state.get("current_shares", {"ETF_AND_GOLD": 1.0}),
+            "status": {
+                "status": "STALE",
+                "is_halted": state.get("is_halted", False),
+                "halt_reason": state.get("halt_reason"),
+                "throttle_level": state.get("throttle_level", 0),
+                "current_drawdown": state.get("current_drawdown", 0.0),
+                "max_drawdown": state.get("max_drawdown", 0.0),
+                "last_reconciliation_gap_pct": state.get("last_reconciliation_gap_pct", 0.0),
+                "is_data_fault": False,
+                "is_stale": True,
+                "stale_reason": stale_msg,
+            },
+            "nav_metrics": {
+                "nav_per_unit": state.get("unitized_nav", 100.0),
+                "total_portfolio_value": prior_nav,
+                "true_trading_return_pct": state.get("unitized_nav", 100.0) - 100.0,
+            },
+            "independent_nav": prior_nav,
+            "reported_nav": reported_nav,
+            "combined_fund_nav": state.get("combined_fund_nav", prior_nav),
+            "sleeves": state.get("sleeves", {}),
+            "etf_report": {
+                "nav": reported_nav,
+                "stale": True,
+                "gate_status": etf_state.get("gate", "GATE_B_PAPER"),
+            },
+            "bond_cash_report": {"stale": True} if os.path.exists(bond_cash_state_path) else None,
+            "quotes_used": quotes_used,
+            "max_duration_scale": state.get("max_duration_scale", 1.0),
+            "consecutive_unverified_quote_days": state.get("consecutive_unverified_quote_days", 0),
+            "unverified_quotes_warning": state.get("unverified_quotes_warning"),
+        }
+
     etf_gap = abs(independent_nav - reported_nav) / reported_nav if reported_nav > 0 else 0.0
     etf_rec_passed = (etf_gap <= RECONCILIATION_MAX_GAP and etf_quotes_verified)
     etf_rec_status = "PASSED" if etf_rec_passed else ("UNVERIFIED_FALLBACK_PRICE" if not etf_quotes_verified else "RECONCILIATION_BREACH")
@@ -605,6 +716,10 @@ def execute_manager_cycle(
         manager.state["consecutive_unverified_quote_days"] = 0
         manager.state["unverified_quotes_warning"] = None
 
+    manager.state["last_cycle_status"] = "OK"
+    manager.state["is_stale"] = False
+    manager.state["stale_reason"] = None
+    manager.state["verified_days_incubated"] = int(etf_state.get("days_incubated", 0))
     manager._save_state()
 
     status = manager.get_status()
@@ -722,6 +837,16 @@ def send_india_discord_report(res: Dict[str, Any], data_dir: Optional[str] = Non
                 color=0xFF3333,
             )
 
+        if status.get("is_stale"):
+            return notifier.send_discord_alert(
+                title=f"⚠️ India Gate B — STALE SESSION ({today_str})",
+                message=(
+                    f"**Reason:** {status.get('stale_reason')}\n"
+                    f"**Action:** Status marked `STALE`, Gate B day count skipped, prior verified ledger retained."
+                ),
+                color=0xFFA500,
+            )
+
         etf_state = {}
         etf_path = os.path.join(d_dir, "etf_gold_state.json")
         if os.path.exists(etf_path):
@@ -804,6 +929,13 @@ def main():
         print("=" * 80)
         send_india_discord_report(res)
         sys.exit(1)
+
+    if status.get("is_stale"):
+        print(f"[STALE SESSION DETECTED] {status['stale_reason']}")
+        print("Status marked STALE: Gate B day count skipped, prior verified ledger retained.")
+        print("=" * 80)
+        send_india_discord_report(res)
+        sys.exit(0)
 
     metrics = res["nav_metrics"]
     shares = res["shares"]

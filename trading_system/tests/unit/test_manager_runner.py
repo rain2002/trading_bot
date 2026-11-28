@@ -1025,6 +1025,78 @@ def test_send_india_discord_report_formats_trades_and_nav(tmp_path: Path, monkey
     assert "+INR 4.51" in embed["description"]
 
 
+def test_manager_runner_one_day_old_session_bar_marks_stale_skips_day_and_alerts(tmp_path: Path, monkeypatch):
+    """
+    Stale-session guard: when sleeve last_bar_date is 1 day older than the expected NSE
+    trading day, manager must mark status=STALE, skip advancing Gate B days_incubated,
+    skip ledger updates, and send the Discord STALE alert.
+    """
+    from unittest.mock import patch
+    from trading_system.scripts.run_manager import send_india_discord_report
+
+    etf_state_path = str(tmp_path / "etf_gold_state.json")
+    mgr_state_path = str(tmp_path / "manager_state.json")
+    ledger_path = str(tmp_path / "unitized_nav_ledger.json")
+    equity_log_path = str(tmp_path / "manager_equity_log.csv")
+
+    now = datetime(2026, 11, 27, 19, 38, tzinfo=timezone.utc)
+    # Seed prior verified manager state at Day 11
+    with open(mgr_state_path, "w") as f:
+        json.dump({
+            "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
+            "unitized_nav": 98.50,
+            "hwm_unit_nav": 100.0,
+            "verified_days_incubated": 11,
+            "combined_fund_nav": 98500.0,
+            "sleeves": {"primary_sleeve": {"stale": False}},
+        }, f)
+
+    # Sleeve ran today (wall clock fresh), but yahoo returned 1-day-old 2026-11-26 bar on 2026-11-27
+    with open(etf_state_path, "w") as f:
+        json.dump({
+            "bot_name": "ETF_AND_GOLD_BOT",
+            "gate": "GATE_B_PAPER",
+            "nav": 78500.0,
+            "cash": 500.0,
+            "days_incubated": 12,
+            "last_bar_date": "2026-11-26",
+            "positions": {"GOLDBEES.NS": {"shares": 780, "last_price": 100.0}},
+            "status": "HEALTHY_ACTIVE",
+            "last_run_timestamp": now.isoformat(),
+        }, f)
+
+    res = execute_manager_cycle(
+        etf_state_path=etf_state_path,
+        manager_state_path=mgr_state_path,
+        ledger_path=ledger_path,
+        equity_log_path=equity_log_path,
+        initial_capital=80000.0,
+        quotes_override={"GOLDBEES.NS": 100.0},
+        as_of=now,
+        expected_session_date="2026-11-27",
+    )
+
+    assert res["status"]["status"] == "STALE"
+    assert res["status"]["is_stale"] is True
+    assert "2026-11-26" in res["status"]["stale_reason"]
+    assert res["etf_report"]["stale"] is True
+    # Gate B day count advance skipped (reverted back to prior verified Day 11)
+    assert json.loads(open(etf_state_path).read())["days_incubated"] == 11
+    assert json.loads(open(mgr_state_path).read())["verified_days_incubated"] == 11
+    assert not os.path.exists(equity_log_path)
+
+    # Discord alert dispatches explicitly as STALE SESSION
+    monkeypatch.setenv("ENABLE_NOTIFICATIONS", "1")
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.mock/webhook")
+    with patch("requests.post") as mock_post:
+        mock_post.return_value.status_code = 204
+        ok = send_india_discord_report(res, data_dir=str(tmp_path))
+    assert ok is True
+    embed = mock_post.call_args[1]["json"]["embeds"][0]
+    assert "STALE SESSION" in embed["title"]
+    assert "Gate B day count skipped" in embed["description"]
+
+
 
 
 

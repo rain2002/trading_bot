@@ -320,6 +320,11 @@ def generate_dashboard_html(data_dir: str = None, output_path: str = None, now_d
         top_status_class = "status-fault"
         top_status_badge = "[DATA FAULT]"
         top_status_desc = "CANNOT DETERMINE TELEMETRY SESSION DATE"
+    elif mgr_state.get("is_stale"):
+        top_status = "STALE"
+        top_status_class = "status-stale"
+        top_status_badge = "[STALE]"
+        top_status_desc = mgr_state.get("stale_reason") or "STALE MARKET BAR DETECTED BY MANAGER GUARD"
     elif data_age_days > 3:
         top_status = "STALE"
         top_status_class = "status-stale"

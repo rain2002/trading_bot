@@ -2,20 +2,21 @@
 
 [![CI/CD Pipeline](https://github.com/rain2002/trading_bot/actions/workflows/ci.yml/badge.svg)](https://github.com/rain2002/trading_bot/actions/workflows/ci.yml)
 [![Daily Production Pipeline](https://github.com/rain2002/trading_bot/actions/workflows/daily_multi_bot_pipeline.yml/badge.svg)](https://github.com/rain2002/trading_bot/actions/workflows/daily_multi_bot_pipeline.yml)
-[![US Shadow Pipeline](https://github.com/rain2002/trading_bot/actions/workflows/shadow_us_alpaca.yml/badge.svg)](https://github.com/rain2002/trading_bot/actions/workflows/shadow_us_alpaca.yml)
+[![NSE S2 Shadow Pipeline](https://github.com/rain2002/trading_bot/actions/workflows/shadow_nse_s2.yml/badge.svg)](https://github.com/rain2002/trading_bot/actions/workflows/shadow_nse_s2.yml)
 [![License: Proprietary](https://img.shields.io/badge/License-Proprietary-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-green.svg)](pyproject.toml)
 
-An autonomous, multi-pod quantitative hedge fund platform operating across **NSE India (Dalal Street)** and **US Equities (Wall Street)**. Built for strict fiduciary accountability, survivorship-bias-free execution, and automated cloud operation.
+An autonomous, multi-pod quantitative hedge fund platform operating primarily on **NSE India (Dalal Street)**. Built for strict fiduciary accountability, survivorship-bias-free execution, and automated cloud operation.
 
 ---
 
 ## 1. Production Status & Fiduciary State
 
-| Desk / Pipeline | Branch | Status | Capital / NAV | Drawdown | Governing Protocol |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **India Core Fund (Multi-Bot)** | [`state`](https://github.com/rain2002/trading_bot/tree/state) | **Gate B Incubation** (Day 5/91) | **₹98,082.80** | **-1.92%** | [`PROTOCOL-MANAGER-BOT-CASH-SLEEVE-V1`](trading_system/docs/MANAGER_BOT_AND_CASH_SLEEVE_PROTOCOL_V1.md) |
-| **US Shadow Desk (Growth)** | [`state-shadow-us`](https://github.com/rain2002/trading_bot/tree/state-shadow-us) | **Forward Shadow** (Day 0) | **$100,000.00** | **0.00%** | [`US_SHADOW_TRADING_SPEC`](trading_system/docs/US_SHADOW_TRADING_SPEC.md) *(12-Mo. Frozen)* |
+| Desk / Pipeline | Branch | Status | Target Allocation / Risk | Governing Protocol |
+| :--- | :--- | :---: | :---: | :--- |
+| **India Core Fund (Multi-Bot)** | [`state`](https://github.com/rain2002/trading_bot/tree/state) | **Gate B Incubation** (91-Day Live Telemetry in `docs/index.html`) | **80k ETF/Gold + 20k Bond/Cash** | [`PROTOCOL-MANAGER-BOT-CASH-SLEEVE-V1`](trading_system/docs/MANAGER_BOT_AND_CASH_SLEEVE_PROTOCOL_V1.md) |
+| **NSE Whole-Market S2 Shadow** | [`state-shadow-nse`](https://github.com/rain2002/trading_bot/tree/state-shadow-nse) | **Zero-Capital Shadow** | **₹80,000 Sandbox (Non-ETF)** | [`NSE_S2_WALK_FORWARD_PROTOCOL_V1`](trading_system/docs/NSE_S2_WALK_FORWARD_PROTOCOL_V1.md) *(30% Cap Candidate)* |
+| **US Equities Desk (Non-ETF)** | Retired (`f1162f1`) | **Closed / Retired** | **$0 Live Risk** | Passive US Nasdaq-100 exposure handled via `MON100.NS` inside Core Fund |
 
 ---
 
