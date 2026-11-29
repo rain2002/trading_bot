@@ -1,25 +1,21 @@
 {
-  "timestamp": "2026-11-29T04:49:03.718618+00:00",
+  "timestamp": "2026-11-29T05:24:31.270063+00:00",
   "panel_version": "nse_delivery_panel_v1",
-  "parquet_sha256": "2ff89110f3c6f1c69feb8b88501b9db555abd502bbd1d2ae8f23bba86e4c2da1",
+  "parquet_sha256": "4d1fa710d4d3863ea19f4cafb1260f293b0879c9ab421fe265e3c68b97892dd6",
   "date_range": {
     "start": "2007-09-17",
     "end": "2024-07-05",
     "total_days": 4116
   },
-  "missing_dates_count": 3,
-  "missing_dates": [
-    "2014-10-09",
-    "2014-10-10",
-    "2014-10-14"
-  ],
-  "all_panel_cells_matched_pct": 99.92,
+  "missing_dates_count": 0,
+  "missing_dates": [],
+  "all_panel_cells_matched_pct": 99.99,
   "s2_eligible_cells_total": 1773299,
-  "s2_eligible_cells_matched": 1772083,
-  "s2_eligible_coverage_pct": 99.93,
+  "s2_eligible_cells_matched": 1773288,
+  "s2_eligible_coverage_pct": 100.0,
   "data_gate_95pct_passed": true,
   "definition_check": {
-    "formula": "DELIV_PCT == (DELIV_QTY / QTY) * 100 (EQ preferred over BE)",
+    "formula": "DELIV_PCT == (DELIV_QTY / QTY) * 100 (EQ series only; BE dropped)",
     "max_abs_diff_pct": 0.005,
     "yearly_distribution_2007_2015_2024": {
       "2007": {
@@ -40,30 +36,8 @@
     }
   },
   "top_unmatched_s2_symbols": {
-    "BHARTIARTL": 8,
     "ADLABSFILM": 5,
-    "DISHTV": 4,
-    "ABIRLANUVO": 3,
-    "ACC": 3,
-    "ADANIENT": 3,
-    "ADANIPORTS": 3,
-    "ADANIPOWER": 3,
-    "AHMEDFORGE": 3,
-    "AIAENG": 3,
-    "ZANDUREALT": 3,
-    "SUNDRMFAST": 3,
-    "TATACOMM": 3,
-    "TATAELXSI": 3,
-    "TATAGLOBAL": 3,
-    "TATAINVEST": 3,
-    "TATAMETALI": 3,
-    "TATAMOTORS": 3,
-    "TATAMTRDVR": 3,
-    "ZEEL": 3,
-    "TATASPONGE": 3,
-    "TATASTEEL": 3,
-    "TCS": 3,
-    "TECHM": 3,
-    "TEXRAIL": 3
+    "BHARTIARTL": 5,
+    "DISHTV": 1
   }
 }

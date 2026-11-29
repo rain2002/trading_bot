@@ -54,21 +54,36 @@ def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -
         return True
 
 
+NSE_HOLIDAYS = {
+    # 2025
+    "2025-02-26", "2025-03-14", "2025-03-31", "2025-04-10", "2025-04-14",
+    "2025-04-18", "2025-05-01", "2025-08-15", "2025-08-27", "2025-10-02",
+    "2025-10-21", "2025-10-22", "2025-11-05", "2025-12-25",
+    # 2026
+    "2026-01-26", "2026-03-03", "2026-03-20", "2026-03-26", "2026-03-31",
+    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-27", "2026-06-26",
+    "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-09", "2026-11-24",
+    "2026-12-25",
+    # 2027
+    "2027-01-26",
+}
+
+
 def get_latest_nse_trading_day(as_of: datetime) -> Optional[str]:
-    """Fetch the latest completed NSE session date (YYYY-MM-DD) from ^NSEI benchmark bars."""
-    try:
-        import yfinance as yf
-        hist = yf.Ticker("^NSEI").history(period="7d")
-        if hist is not None and not hist.empty:
-            valid = hist.dropna(subset=["Close"])
-            if not valid.empty:
-                as_of_date = as_of.strftime("%Y-%m-%d")
-                dates = [str(d.date()) for d in valid.index if str(d.date()) <= as_of_date]
-                if dates:
-                    return dates[-1]
-    except Exception as exc:
-        logger.warning(f"Could not resolve latest ^NSEI trading day: {exc}")
-    return None
+    """
+    Compute the latest expected completed NSE trading session date (YYYY-MM-DD)
+    using an independent NSE holiday calendar (IST 15:30 close cutoff), never yfinance alone.
+    """
+    from datetime import timedelta, timezone as _tz
+    ist = _tz(timedelta(hours=5, minutes=30))
+    as_of_ist = as_of.astimezone(ist) if as_of.tzinfo else as_of.replace(tzinfo=_tz.utc).astimezone(ist)
+    d = as_of_ist.date()
+    # If before 15:30 IST on a weekday, latest completed session is prior trading day
+    if as_of_ist.hour < 15 or (as_of_ist.hour == 15 and as_of_ist.minute < 30):
+        d = d - timedelta(days=1)
+    while d.weekday() >= 5 or d.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
+        d = d - timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
 
 
 def compute_independent_bot_nav(
@@ -473,7 +488,7 @@ def execute_manager_cycle(
 
     if session_is_stale and not is_data_fault:
         stale_msg = f"STALE_SESSION: sleeve bar date {etf_bar_date} is older than expected NSE trading day {ref_nse_date}"
-        logger.warning(f"[STALE SESSION DETECTED] {stale_msg}. Skipping Gate B day count advance and ledger update.")
+        logger.warning(f"[STALE SESSION DETECTED] {stale_msg}. Prior verified ledger retained (days_incubated remains calendar days since Gate B start).")
 
         state = dict(prior_manager_state or {})
         if not state:
@@ -497,17 +512,8 @@ def execute_manager_cycle(
                 "max_duration_scale": 1.0,
             }
 
-        # Skip Gate B day count increment when the market bar is stale
-        prior_verified_days = state.get("verified_days_incubated")
-        if prior_verified_days is None:
-            prior_verified_days = max(0, int(etf_state.get("days_incubated", 0)) - 1)
-        if os.path.exists(etf_state_path) and etf_state.get("days_incubated", 0) != prior_verified_days:
-            etf_state["days_incubated"] = int(prior_verified_days)
-            try:
-                with open(etf_state_path, "w") as f:
-                    json.dump(etf_state, f, indent=2)
-            except Exception as exc:
-                logger.warning(f"Failed to revert stale days_incubated in ETF state: {exc}")
+        # Keep calendar-day definition for days_incubated; do not mutate etf_state cosmetically.
+        prior_verified_days = state.get("verified_days_incubated", int(etf_state.get("days_incubated", 0)))
 
         state["last_cycle_status"] = "STALE"
         state["is_stale"] = True
@@ -842,7 +848,7 @@ def send_india_discord_report(res: Dict[str, Any], data_dir: Optional[str] = Non
                 title=f"⚠️ India Gate B — STALE SESSION ({today_str})",
                 message=(
                     f"**Reason:** {status.get('stale_reason')}\n"
-                    f"**Action:** Status marked `STALE`, Gate B day count skipped, prior verified ledger retained."
+                    f"**Action:** Status marked `STALE`, prior verified ledger retained (calendar days_incubated unchanged)."
                 ),
                 color=0xFFA500,
             )
@@ -932,7 +938,7 @@ def main():
 
     if status.get("is_stale"):
         print(f"[STALE SESSION DETECTED] {status['stale_reason']}")
-        print("Status marked STALE: Gate B day count skipped, prior verified ledger retained.")
+        print("Status marked STALE: prior verified ledger retained (calendar days_incubated unchanged).")
         print("=" * 80)
         send_india_discord_report(res)
         sys.exit(0)

@@ -60,7 +60,7 @@ def parse_mto_text(text: str) -> pd.DataFrame:
             continue
         sym = parts[2].strip().upper()
         series = parts[3].strip().upper()
-        if series not in ("EQ", "BE"):
+        if series != "EQ":
             continue
         try:
             qty = float(parts[4])
@@ -72,9 +72,7 @@ def parse_mto_text(text: str) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame(columns=["SYMBOL", "SERIES", "QTY", "DELIV_QTY", "DELIV_PCT"])
     df = pd.DataFrame(rows, columns=["SYMBOL", "SERIES", "QTY", "DELIV_QTY", "DELIV_PCT"])
-    # Prefer EQ over BE if both appear for same symbol on same day
-    df["prio"] = np.where(df["SERIES"] == "EQ", 0, 1)
-    df = df.sort_values("prio").drop_duplicates(subset=["SYMBOL"], keep="first").drop(columns=["prio"])
+    df = df.drop_duplicates(subset=["SYMBOL"], keep="first")
     return df
 
 
@@ -84,7 +82,10 @@ def fetch_single_mto(dt: pd.Timestamp) -> Tuple[pd.Timestamp, Optional[pd.DataFr
     cache_path = os.path.join(MTO_CACHE_DIR, f"MTO_{dt_str}.parquet")
     if os.path.exists(cache_path):
         try:
-            return dt, pd.read_parquet(cache_path), "CACHED"
+            cached_df = pd.read_parquet(cache_path)
+            if "SERIES" in cached_df.columns:
+                cached_df = cached_df[cached_df["SERIES"] == "EQ"].copy()
+            return dt, cached_df, "CACHED"
         except Exception:
             pass
 
@@ -122,14 +123,13 @@ def fetch_single_mto(dt: pd.Timestamp) -> Tuple[pd.Timestamp, Optional[pd.DataFr
                     raw = pd.read_csv(StringIO(r2.text))
                     raw.columns = [c.strip() for c in raw.columns]
                     raw["SERIES"] = raw["SERIES"].astype(str).str.strip().str.upper()
-                    raw = raw[raw["SERIES"].isin(["EQ", "BE"])].copy()
+                    raw = raw[raw["SERIES"] == "EQ"].copy()
                     raw["SYMBOL"] = raw["SYMBOL"].astype(str).str.strip().str.upper()
                     raw["QTY"] = pd.to_numeric(raw["TTL_TRD_QNTY"], errors="coerce")
                     raw["DELIV_QTY"] = pd.to_numeric(raw["DELIV_QTY"], errors="coerce")
                     raw["DELIV_PCT"] = pd.to_numeric(raw["DELIV_PER"], errors="coerce")
                     df = raw[["SYMBOL", "SERIES", "QTY", "DELIV_QTY", "DELIV_PCT"]].dropna()
-                    df["prio"] = np.where(df["SERIES"] == "EQ", 0, 1)
-                    df = df.sort_values("prio").drop_duplicates(subset=["SYMBOL"], keep="first").drop(columns=["prio"])
+                    df = df.drop_duplicates(subset=["SYMBOL"], keep="first")
                     if not df.empty:
                         df.to_parquet(cache_path, index=False)
                         return dt, df, "OK_FULL_CSV"
@@ -246,7 +246,7 @@ def main():
         "s2_eligible_coverage_pct": s2_coverage_pct,
         "data_gate_95pct_passed": bool(s2_coverage_pct >= 95.0),
         "definition_check": {
-            "formula": "DELIV_PCT == (DELIV_QTY / QTY) * 100 (EQ preferred over BE)",
+            "formula": "DELIV_PCT == (DELIV_QTY / QTY) * 100 (EQ series only; BE dropped)",
             "max_abs_diff_pct": round(def_check_max_err, 4),
             "yearly_distribution_2007_2015_2024": def_summary,
         },

@@ -426,8 +426,42 @@ def evaluate_weekly_fidelity(
 
     match_rate = compute_signal_match_rate(sh_trades_df, replay_trades_df)
     eq_gap_pct = round(abs(shadow_nav - replay_nav) / max(replay_nav, 1e-4) * 100.0, 4)
+
+    # Check consecutive BHAVCOPY_UNAVAILABLE across prior week(s)
+    has_bhav_unavail = any(f.startswith("BHAVCOPY_UNAVAILABLE") for f in data_faults)
+    prior_bhav_unavail = False
+    if os.path.exists(fidelity_csv_path) and os.path.getsize(fidelity_csv_path) > 0:
+        try:
+            prev_df = pd.read_csv(fidelity_csv_path)
+            if not prev_df.empty and "data_faults" in prev_df.columns:
+                last_faults = str(prev_df.iloc[-1]["data_faults"])
+                prior_bhav_unavail = "BHAVCOPY_UNAVAILABLE" in last_faults
+        except Exception:
+            pass
+
+    consecutive_unavail_fail = bool(has_bhav_unavail and prior_bhav_unavail)
+    if consecutive_unavail_fail:
+        data_faults.append(f"CONSECUTIVE_BHAVCOPY_UNAVAILABLE_2W:{week_end_date}")
+        if os.environ.get("ENABLE_NOTIFICATIONS", "0") == "1":
+            try:
+                from trading_system.app.notifications.notifier import QuantNotifier
+                notifier = QuantNotifier()
+                if notifier.discord_url:
+                    notifier.send_discord_alert(
+                        title=f"🚨 NSE S2 Replay — Bhavcopy Unavailable 2 Weeks ({week_end_date})",
+                        message="Independent NSE CM Bhavcopy cross-check failed for 2 consecutive weeks; fidelity marked FAILED. Run replay locally as fallback.",
+                        color=0xFF4B4B,
+                    )
+            except Exception:
+                pass
+
     has_bhav_mismatch = any(f.startswith("BHAVCOPY_MISMATCH") for f in data_faults)
-    fidelity_passed = bool(match_rate >= 95.0 and eq_gap_pct < 1.5 and not has_bhav_mismatch)
+    fidelity_passed = bool(
+        match_rate >= 95.0
+        and eq_gap_pct < 1.5
+        and not has_bhav_mismatch
+        and not consecutive_unavail_fail
+    )
 
     row = {
         "week_end_date": week_end_date,

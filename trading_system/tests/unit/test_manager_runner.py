@@ -1080,8 +1080,8 @@ def test_manager_runner_one_day_old_session_bar_marks_stale_skips_day_and_alerts
     assert res["status"]["is_stale"] is True
     assert "2026-11-26" in res["status"]["stale_reason"]
     assert res["etf_report"]["stale"] is True
-    # Gate B day count advance skipped (reverted back to prior verified Day 11)
-    assert json.loads(open(etf_state_path).read())["days_incubated"] == 11
+    # Calendar days_incubated in ETF state is untouched; manager retains prior verified day count & no ledger row is written
+    assert json.loads(open(etf_state_path).read())["days_incubated"] == 12
     assert json.loads(open(mgr_state_path).read())["verified_days_incubated"] == 11
     assert not os.path.exists(equity_log_path)
 
@@ -1094,7 +1094,17 @@ def test_manager_runner_one_day_old_session_bar_marks_stale_skips_day_and_alerts
     assert ok is True
     embed = mock_post.call_args[1]["json"]["embeds"][0]
     assert "STALE SESSION" in embed["title"]
-    assert "Gate B day count skipped" in embed["description"]
+    assert "prior verified ledger retained" in embed["description"]
+
+
+def test_get_latest_nse_trading_day_holiday_calendar():
+    from trading_system.scripts.run_manager import get_latest_nse_trading_day
+    # 2026-11-24 is Gurunanak Jayanti (NSE holiday) -> at 16:00 IST on 2026-11-24, expected session is 2026-11-23
+    hol_dt = datetime(2026, 11, 24, 10, 30, tzinfo=timezone.utc)  # 16:00 IST
+    assert get_latest_nse_trading_day(hol_dt) == "2026-11-23"
+    # 2026-11-28 (Saturday) -> expected session is Friday 2026-11-27
+    sat_dt = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+    assert get_latest_nse_trading_day(sat_dt) == "2026-11-27"
 
 
 

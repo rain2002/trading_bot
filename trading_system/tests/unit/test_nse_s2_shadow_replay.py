@@ -140,3 +140,32 @@ def test_bhavcopy_cross_check_passes_within_band_and_flags_mismatch(tmp_path):
     )
     assert res_bad["fidelity_passed"] is False
     assert "BHAVCOPY_MISMATCH:TESTSTOCK.NS" in res_bad["data_faults"]
+
+
+def test_consecutive_bhavcopy_unavailable_fails_fidelity(tmp_path):
+    """Fail fidelity after 2 consecutive weeks of BHAVCOPY_UNAVAILABLE."""
+    dates = pd.bdate_range("2025-09-01", periods=310)
+    bench_df = _make_price_df(dates, start_price=24000.0, drift=0.0002)
+    universe_data = {"TESTSTOCK.NS": _make_price_df(dates, start_price=100.0, drift=0.002)}
+
+    from trading_system.scripts.run_nse_s2_shadow import NSES2ShadowRunner
+    eq_path = tmp_path / "eq.csv"
+    tr_path = tmp_path / "tr.csv"
+    fid_path = tmp_path / "fid_unavail.csv"
+    runner = NSES2ShadowRunner(state_file=str(tmp_path / "st.json"), trades_file=str(tr_path), equity_log_file=str(eq_path))
+    runner.run_daily_cycle(universe_data={k: v.loc[:dates[-2]] for k, v in universe_data.items()}, bench_df=bench_df.loc[:dates[-2]])
+    runner.run_daily_cycle(universe_data=universe_data, bench_df=bench_df)
+
+    r1 = evaluate_weekly_fidelity(
+        equity_log_path=str(eq_path), trades_csv_path=str(tr_path), fidelity_csv_path=str(fid_path),
+        universe_data=universe_data, bench_df=bench_df, bhavcopy_closes_override={},
+    )
+    assert "BHAVCOPY_UNAVAILABLE" in r1["data_faults"]
+    assert r1["fidelity_passed"] is True
+
+    r2 = evaluate_weekly_fidelity(
+        equity_log_path=str(eq_path), trades_csv_path=str(tr_path), fidelity_csv_path=str(fid_path),
+        universe_data=universe_data, bench_df=bench_df, bhavcopy_closes_override={},
+    )
+    assert "CONSECUTIVE_BHAVCOPY_UNAVAILABLE_2W" in r2["data_faults"]
+    assert r2["fidelity_passed"] is False
