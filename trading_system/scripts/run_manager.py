@@ -54,17 +54,21 @@ def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -
         return True
 
 
+# Official NSE Equity Trading Holidays
+# 2026 source: NSE Circular NSE/CMTR/71775 (Ref 172/2025) & Municipal Election circular (2026-01-15)
+# URL: https://www.nseindia.com/resources/exchange-communication-holidays
+NSE_HOLIDAYS_COVERAGE_END = "2027-02-28"
 NSE_HOLIDAYS = {
     # 2025
     "2025-02-26", "2025-03-14", "2025-03-31", "2025-04-10", "2025-04-14",
     "2025-04-18", "2025-05-01", "2025-08-15", "2025-08-27", "2025-10-02",
     "2025-10-21", "2025-10-22", "2025-11-05", "2025-12-25",
-    # 2026
-    "2026-01-26", "2026-03-03", "2026-03-20", "2026-03-26", "2026-03-31",
-    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-27", "2026-06-26",
-    "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-09", "2026-11-24",
+    # 2026 (Official NSE/CMTR/71775)
+    "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31",
+    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26",
+    "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24",
     "2026-12-25",
-    # 2027
+    # 2027 (through Gate B end ~2027-02-14)
     "2027-01-26",
 }
 
@@ -73,11 +77,20 @@ def get_latest_nse_trading_day(as_of: datetime) -> Optional[str]:
     """
     Compute the latest expected completed NSE trading session date (YYYY-MM-DD)
     using an independent NSE holiday calendar (IST 15:30 close cutoff), never yfinance alone.
+    Emits a warning within 30 days of NSE_HOLIDAYS_COVERAGE_END.
     """
-    from datetime import timedelta, timezone as _tz
+    from datetime import date, timedelta, timezone as _tz
     ist = _tz(timedelta(hours=5, minutes=30))
     as_of_ist = as_of.astimezone(ist) if as_of.tzinfo else as_of.replace(tzinfo=_tz.utc).astimezone(ist)
     d = as_of_ist.date()
+
+    cov_end = date.fromisoformat(NSE_HOLIDAYS_COVERAGE_END)
+    if (cov_end - d).days <= 30:
+        logger.warning(
+            f"[NSE_HOLIDAYS EXPIRY WARNING] Holiday calendar coverage ends {NSE_HOLIDAYS_COVERAGE_END} "
+            f"(in {(cov_end - d).days} days). Update NSE_HOLIDAYS from official NSE circular."
+        )
+
     # If before 15:30 IST on a weekday, latest completed session is prior trading day
     if as_of_ist.hour < 15 or (as_of_ist.hour == 15 and as_of_ist.minute < 30):
         d = d - timedelta(days=1)

@@ -1097,14 +1097,27 @@ def test_manager_runner_one_day_old_session_bar_marks_stale_skips_day_and_alerts
     assert "prior verified ledger retained" in embed["description"]
 
 
-def test_get_latest_nse_trading_day_holiday_calendar():
-    from trading_system.scripts.run_manager import get_latest_nse_trading_day
+def test_get_latest_nse_trading_day_holiday_calendar(caplog):
+    import logging
+    import pandas as pd
+    from trading_system.scripts.run_manager import get_latest_nse_trading_day, NSE_HOLIDAYS
     # 2026-11-24 is Gurunanak Jayanti (NSE holiday) -> at 16:00 IST on 2026-11-24, expected session is 2026-11-23
     hol_dt = datetime(2026, 11, 24, 10, 30, tzinfo=timezone.utc)  # 16:00 IST
     assert get_latest_nse_trading_day(hol_dt) == "2026-11-23"
     # 2026-11-28 (Saturday) -> expected session is Friday 2026-11-27
     sat_dt = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
     assert get_latest_nse_trading_day(sat_dt) == "2026-11-27"
+    # 30-day calendar expiry warning
+    with caplog.at_level(logging.WARNING):
+        get_latest_nse_trading_day(datetime(2027, 2, 10, 12, 0, tzinfo=timezone.utc))
+    assert any("NSE_HOLIDAYS EXPIRY WARNING" in r.message for r in caplog.records)
+    # Cross-check against etf_gold_equity_log.csv if present locally
+    eq_log = os.path.join(os.path.dirname(__file__), "..", "..", "data", "etf_gold_equity_log.csv")
+    if os.path.exists(eq_log):
+        df = pd.read_csv(eq_log)
+        col = "session_date" if "session_date" in df.columns else "date"
+        logged = {str(x)[:10] for x in df[col].dropna()}
+        assert not (logged & NSE_HOLIDAYS), f"Logged trading dates overlap NSE_HOLIDAYS: {logged & NSE_HOLIDAYS}"
 
 
 
