@@ -1,0 +1,257 @@
+{
+  "code_commit": "cbf9e31",
+  "protocol_sha256": "1121654083adfd55ea5e6ffc712a93c3c309e1c4022a27080633acc8c6421a23",
+  "delivery_panel_sha256": "4d1fa710d4d3863ea19f4cafb1260f293b0879c9ab421fe265e3c68b97892dd6",
+  "price_panel_sha256": "d2806b81342339edcd6debf60a8dfcac7042ab7b9f630db1795b925cb68a2156",
+  "cumulative_n": 167,
+  "t1_dsr": 0.5854,
+  "period_2009_2022": {
+    "baseline_1x": {
+      "cagr_pct": 15.68,
+      "sharpe_ratio": 1.1211,
+      "max_drawdown_pct": -20.43,
+      "skewness": -0.73,
+      "kurtosis": 24.43,
+      "n_obs": 3428,
+      "total_trades": 596,
+      "total_candidates": 0,
+      "valid_dtq_candidates": 0,
+      "blocked_candidates": 0,
+      "block_share": 0.0,
+      "valid_signal_share": 0.0,
+      "target_years_pct": {
+        "2015": -0.53,
+        "2018": -7.87,
+        "2019": 1.83,
+        "2022": -0.12
+      },
+      "combined_4yr_pct": -6.79
+    },
+    "t1_dtq100_1x": {
+      "cagr_pct": 13.73,
+      "sharpe_ratio": 1.1048,
+      "max_drawdown_pct": -23.58,
+      "skewness": 1.79,
+      "kurtosis": 55.35,
+      "n_obs": 3428,
+      "total_trades": 539,
+      "total_candidates": 27988,
+      "valid_dtq_candidates": 27923,
+      "blocked_candidates": 17323,
+      "block_share": 0.6189,
+      "valid_signal_share": 0.9977,
+      "target_years_pct": {
+        "2015": 0.37,
+        "2018": -15.21,
+        "2019": -1.0,
+        "2022": 12.88
+      },
+      "combined_4yr_pct": -4.9
+    },
+    "t2_dtq110_1x": {
+      "cagr_pct": 12.37,
+      "sharpe_ratio": 1.0913,
+      "max_drawdown_pct": -14.5,
+      "skewness": -0.19,
+      "kurtosis": 16.77,
+      "n_obs": 3428,
+      "total_trades": 502,
+      "total_candidates": 27335,
+      "valid_dtq_candidates": 27283,
+      "blocked_candidates": 22615,
+      "block_share": 0.8273,
+      "valid_signal_share": 0.9981,
+      "target_years_pct": {
+        "2015": 0.96,
+        "2018": -7.75,
+        "2019": 1.08,
+        "2022": 4.98
+      },
+      "combined_4yr_pct": -1.17
+    },
+    "baseline_2x": {
+      "cagr_pct": 11.29,
+      "sharpe_ratio": 0.9035,
+      "max_drawdown_pct": -23.16,
+      "skewness": -0.5,
+      "kurtosis": 27.06,
+      "n_obs": 3428,
+      "total_trades": 638,
+      "total_candidates": 0,
+      "valid_dtq_candidates": 0,
+      "blocked_candidates": 0,
+      "block_share": 0.0,
+      "valid_signal_share": 0.0,
+      "target_years_pct": {
+        "2015": -4.86,
+        "2018": -10.79,
+        "2019": -5.78,
+        "2022": -0.29
+      },
+      "combined_4yr_pct": -20.26
+    },
+    "t1_dtq100_2x": {
+      "cagr_pct": 13.53,
+      "sharpe_ratio": 1.1103,
+      "max_drawdown_pct": -16.27,
+      "skewness": 1.93,
+      "kurtosis": 69.31,
+      "n_obs": 3428,
+      "total_trades": 496,
+      "total_candidates": 27664,
+      "valid_dtq_candidates": 27599,
+      "blocked_candidates": 17195,
+      "block_share": 0.6216,
+      "valid_signal_share": 0.9977,
+      "target_years_pct": {
+        "2015": -5.8,
+        "2018": -6.49,
+        "2019": 2.46,
+        "2022": 11.3
+      },
+      "combined_4yr_pct": 0.45
+    },
+    "baseline_top5_removed": {
+      "cagr_pct": 11.74,
+      "sharpe_ratio": 0.9068,
+      "max_drawdown_pct": -20.88,
+      "skewness": -1.05,
+      "kurtosis": 27.01,
+      "n_obs": 3428,
+      "total_trades": 605,
+      "total_candidates": 0,
+      "valid_dtq_candidates": 0,
+      "blocked_candidates": 0,
+      "block_share": 0.0,
+      "valid_signal_share": 0.0,
+      "target_years_pct": {
+        "2015": -2.77,
+        "2018": -10.65,
+        "2019": 0.55,
+        "2022": -0.37
+      },
+      "combined_4yr_pct": -12.97
+    },
+    "t1_top5_removed": {
+      "cagr_pct": 9.82,
+      "sharpe_ratio": 0.8931,
+      "max_drawdown_pct": -24.07,
+      "skewness": -0.45,
+      "kurtosis": 15.6,
+      "n_obs": 3428,
+      "total_trades": 593,
+      "total_candidates": 27041,
+      "valid_dtq_candidates": 26977,
+      "blocked_candidates": 16878,
+      "block_share": 0.6242,
+      "valid_signal_share": 0.9976,
+      "target_years_pct": {
+        "2015": 0.3,
+        "2018": -13.92,
+        "2019": -0.11,
+        "2022": -4.16
+      },
+      "combined_4yr_pct": -17.34
+    },
+    "random_control_500": {
+      "median_sharpe": 1.0881,
+      "p95_sharpe": 1.3002
+    }
+  },
+  "period_2013_2022": {
+    "baseline_1x": {
+      "cagr_pct": 14.85,
+      "sharpe_ratio": 1.1466,
+      "max_drawdown_pct": -20.79,
+      "skewness": -0.18,
+      "kurtosis": 20.86,
+      "n_obs": 2453,
+      "total_trades": 453,
+      "total_candidates": 0,
+      "valid_dtq_candidates": 0,
+      "blocked_candidates": 0,
+      "block_share": 0.0,
+      "valid_signal_share": 0.0,
+      "target_years_pct": {
+        "2015": -4.54,
+        "2018": -8.64,
+        "2019": 0.19,
+        "2022": -0.24
+      },
+      "combined_4yr_pct": -12.83
+    },
+    "t1_dtq100_1x": {
+      "cagr_pct": 11.55,
+      "sharpe_ratio": 0.9066,
+      "max_drawdown_pct": -21.9,
+      "skewness": 1.9,
+      "kurtosis": 64.52,
+      "n_obs": 2453,
+      "total_trades": 457,
+      "total_candidates": 21733,
+      "valid_dtq_candidates": 21675,
+      "blocked_candidates": 13836,
+      "block_share": 0.6366,
+      "valid_signal_share": 0.9973,
+      "target_years_pct": {
+        "2015": 0.11,
+        "2018": -12.1,
+        "2019": 1.6,
+        "2022": 12.71
+      },
+      "combined_4yr_pct": 0.77
+    },
+    "t2_dtq110_1x": {
+      "cagr_pct": 6.32,
+      "sharpe_ratio": 0.5855,
+      "max_drawdown_pct": -28.77,
+      "skewness": -1.08,
+      "kurtosis": 9.52,
+      "n_obs": 2453,
+      "total_trades": 442,
+      "total_candidates": 22939,
+      "valid_dtq_candidates": 22880,
+      "blocked_candidates": 19186,
+      "block_share": 0.8364,
+      "valid_signal_share": 0.9974,
+      "target_years_pct": {
+        "2015": -1.6,
+        "2018": -18.23,
+        "2019": -2.69,
+        "2022": -1.16
+      },
+      "combined_4yr_pct": -22.61
+    }
+  },
+  "checks_d1_d7": {
+    "D1_Sharpe": {
+      "passed": false,
+      "val": "1.1048 vs 1.2211"
+    },
+    "D2_Weak_Years": {
+      "passed": false,
+      "val": "comb_diff=+1.89pp, years_not_worse=2/4"
+    },
+    "D3_Max_Drawdown": {
+      "passed": false,
+      "val": "-23.58% vs -20.43%"
+    },
+    "D4_2x_Costs": {
+      "passed": true,
+      "val": "1.1103 vs 0.9535"
+    },
+    "D5_Top5_Removed": {
+      "passed": false,
+      "val": "0.8931 vs 0.9068"
+    },
+    "D6_Block_And_Valid_Share": {
+      "passed": true,
+      "val": "block=61.9%, valid=99.8%"
+    },
+    "D7_Random_Control": {
+      "passed": false,
+      "val": "1.1048 > p95=1.3002"
+    }
+  },
+  "all_d1_d7_passed": false
+}
