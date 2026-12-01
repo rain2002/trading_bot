@@ -1,0 +1,191 @@
+from AlgorithmImports import *
+import numpy as np
+
+
+class USLongShortQualityMomentum(QCAlgorithm):
+    """
+    Protocol QC_US_LS1: Survivor-Free US Individual-Stock Long/Short + Volatility Hedge
+    Protocol SHA-256: 06274bba9ea87e48932367eb0055e7b50f7dcd6c01db172e1ead968bb3ab2cf6
+
+    Rules (2010-01-01 to 2022-12-31, 2023+ sealed):
+      - Zero ETFs traded. SPY is subscribed strictly as a macro regime/volatility sensor.
+      - Universe: Top 500 liquid US common stocks (Price >= $5, HasFundamentalData=True).
+      - Score: 50% Quality Z-score (ROE, Gross Margin, -Debt/Equity) + 50% 12M-1M Momentum Z-score.
+      - Normal regime: +80% Long (Top 20 @ +4%) / -40% Short (Bottom 20 @ -2%).
+      - Stress regime (SPY < 200-SMA or SPY 20d Vol > 1.5x 250d median): +40% Long / -40% Short (Market-Neutral).
+    """
+
+    def initialize(self) -> None:
+        self.set_start_date(2010, 1, 1)
+        self.set_end_date(2022, 12, 31)
+        self.set_cash(100000)
+
+        # Realistic equity & shorting assumptions
+        self.set_brokerage_model(BrokerageName.ALPACA, AccountType.MARGIN)
+        self.universe_settings.asynchronous = True
+        self.universe_settings.resolution = Resolution.DAILY
+
+        # SPY strictly as macro sensor (never traded)
+        self.spy = self.add_equity("SPY", Resolution.DAILY).symbol
+        self.spy_sma200 = self.sma(self.spy, 200, Resolution.DAILY)
+        self.spy_vol_window = RollingWindow[float](250)
+        self.spy_ret_window = RollingWindow[float](20)
+        self._prev_spy_close = None
+
+        self.set_warm_up(260, Resolution.DAILY)
+
+        self.long_targets = []
+        self.short_targets = []
+        self._last_rebal_ym = None
+        self._needs_rebalance = False
+
+        self.add_universe(self.select_coarse, self.select_fine)
+
+    def select_coarse(self, coarse: list[CoarseFundamental]) -> list[Symbol]:
+        if self.is_warming_up:
+            return Universe.UNCHANGED
+
+        ym = (self.time.year, self.time.month)
+        if ym == self._last_rebal_ym:
+            return Universe.UNCHANGED
+        self._last_rebal_ym = ym
+
+        filtered = [
+            x for x in coarse
+            if x.has_fundamental_data
+            and x.price >= 5.0
+            and x.dollar_volume > 5_000_000
+            and x.symbol != self.spy
+        ]
+        top_liquid = sorted(filtered, key=lambda x: x.dollar_volume, reverse=True)[:500]
+        return [x.symbol for x in top_liquid]
+
+    def select_fine(self, fine: list[FineFundamental]) -> list[Symbol]:
+        if not fine:
+            self.long_targets = []
+            self.short_targets = []
+            return []
+
+        records = []
+        for f in fine:
+            if f.symbol == self.spy:
+                continue
+            roe = f.operation_ratios.roe.value
+            gm = f.operation_ratios.gross_margin.value
+            de = f.operation_ratios.total_debt_equity_ratio.value
+            if any(v is None or np.isnan(v) or np.isinf(v) for v in (roe, gm, de)):
+                continue
+            # Filter outliers / negative equity distortions
+            if de < 0 or de > 20:
+                continue
+            records.append((f.symbol, float(roe), float(gm), float(de)))
+
+        if len(records) < 60:
+            self.long_targets = []
+            self.short_targets = []
+            return []
+
+        syms = [r[0] for r in records]
+        hist = self.history(syms, 260, Resolution.DAILY)
+        if hist.empty:
+            self.long_targets = []
+            self.short_targets = []
+            return []
+
+        closes = hist["close"].unstack(level=0)
+        valid_rows = []
+        for sym, roe, gm, de in records:
+            if sym not in closes.columns:
+                continue
+            s = closes[sym].dropna()
+            if len(s) < 252:
+                continue
+            # 12M - 1M momentum: return from t-252 to t-21
+            p_old = float(s.iloc[-252])
+            p_1m = float(s.iloc[-21])
+            if p_old <= 0 or p_1m <= 0:
+                continue
+            mom_12_1 = (p_1m / p_old) - 1.0
+            valid_rows.append((sym, roe, gm, -de, mom_12_1))
+
+        if len(valid_rows) < 60:
+            self.long_targets = []
+            self.short_targets = []
+            return []
+
+        arr = np.array([[r[1], r[2], r[3], r[4]] for r in valid_rows], dtype=float)
+        # Winsorize at 1%/99% and z-score each factor
+        z_cols = []
+        for j in range(4):
+            col = arr[:, j]
+            lo, hi = np.percentile(col, [1, 99])
+            col = np.clip(col, lo, hi)
+            std = np.std(col)
+            z = (col - np.mean(col)) / std if std > 1e-9 else np.zeros_like(col)
+            z_cols.append(z)
+
+        quality_z = (z_cols[0] + z_cols[1] + z_cols[2]) / 3.0
+        mom_z = z_cols[3]
+        composite = 0.5 * quality_z + 0.5 * mom_z
+
+        ranked = sorted(
+            [(valid_rows[i][0], float(composite[i])) for i in range(len(valid_rows))],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        self.long_targets = [s for s, _ in ranked[:20]]
+        self.short_targets = [s for s, _ in ranked[-20:] if s not in self.long_targets]
+        self._needs_rebalance = True
+        return self.long_targets + self.short_targets
+
+    def _is_stress_regime(self) -> bool:
+        if not self.spy_sma200.is_ready or not self.spy_vol_window.is_ready:
+            return False
+        spy_px = self.securities[self.spy].price
+        if spy_px < self.spy_sma200.current.value:
+            return True
+        cur_vol = self.spy_vol_window[0]
+        med_vol = float(np.median([self.spy_vol_window[i] for i in range(self.spy_vol_window.count)]))
+        return cur_vol > 1.5 * med_vol
+
+    def on_data(self, data: Slice) -> None:
+        # Update SPY 20d realized volatility sensor daily
+        if self.spy in data.bars and data.bars[self.spy] is not None:
+            px = float(data.bars[self.spy].close)
+            if self._prev_spy_close is not None and self._prev_spy_close > 0:
+                ret = (px / self._prev_spy_close) - 1.0
+                self.spy_ret_window.add(ret)
+                if self.spy_ret_window.is_ready:
+                    vol20 = float(np.std([self.spy_ret_window[i] for i in range(20)])) * np.sqrt(252.0)
+                    self.spy_vol_window.add(vol20)
+            self._prev_spy_close = px
+
+        if self.is_warming_up or not self._needs_rebalance:
+            return
+        self._needs_rebalance = False
+
+        stress = self._is_stress_regime()
+        long_gross = 0.40 if stress else 0.80
+        short_gross = -0.40
+
+        desired = {}
+        if self.long_targets:
+            w_l = long_gross / len(self.long_targets)
+            for s in self.long_targets:
+                desired[s] = w_l
+        if self.short_targets:
+            w_s = short_gross / len(self.short_targets)
+            for s in self.short_targets:
+                desired[s] = w_s
+
+        # Liquidate names not in new desired set (never trade SPY)
+        for kvp in self.portfolio:
+            sym = kvp.key
+            if sym == self.spy:
+                continue
+            if kvp.value.invested and sym not in desired:
+                self.liquidate(sym)
+
+        targets = [PortfolioTarget(sym, wt) for sym, wt in desired.items() if sym in data and data[sym] is not None]
+        if targets:
+            self.set_holdings(targets)
