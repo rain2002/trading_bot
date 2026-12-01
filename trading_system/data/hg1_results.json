@@ -1,0 +1,108 @@
+{
+  "code_commit": "9ad88d0",
+  "protocol_sha256": "490e39329caf6abf00d4951fc236dcbaad952d3824ab3f63f3168b133a2c7c2d",
+  "c0_start_date": "2007-09-24",
+  "testable_2008": true,
+  "cumulative_n": 171,
+  "h1_dsr": 0.4219,
+  "runs_1x": {
+    "C0": {
+      "cagr_pct": 14.08,
+      "sharpe_ratio": 1.038,
+      "max_drawdown_pct": -25.59,
+      "skewness": 9.02,
+      "kurtosis": 312.77,
+      "n_obs": 3971,
+      "stress_days_pct": 0.0,
+      "stress_entries_per_year": 0.0,
+      "dd_2008_pct": -25.49,
+      "dd_2020_pct": -17.14,
+      "dd_2022_pct": -11.93
+    },
+    "H1_50pct": {
+      "cagr_pct": 13.02,
+      "sharpe_ratio": 1.0093,
+      "max_drawdown_pct": -28.3,
+      "skewness": 10.53,
+      "kurtosis": 375.3,
+      "n_obs": 3971,
+      "stress_days_pct": 9.04,
+      "stress_entries_per_year": 1.31,
+      "dd_2008_pct": -28.21,
+      "dd_2020_pct": -11.58,
+      "dd_2022_pct": -13.05
+    },
+    "H2_75pct": {
+      "cagr_pct": 12.48,
+      "sharpe_ratio": 0.9803,
+      "max_drawdown_pct": -28.3,
+      "skewness": 10.86,
+      "kurtosis": 390.0,
+      "n_obs": 3971,
+      "stress_days_pct": 9.04,
+      "stress_entries_per_year": 1.31,
+      "dd_2008_pct": -28.21,
+      "dd_2020_pct": -8.99,
+      "dd_2022_pct": -13.98
+    }
+  },
+  "runs_2x": {
+    "C0": {
+      "cagr_pct": 14.06,
+      "sharpe_ratio": 1.0361,
+      "max_drawdown_pct": -25.64,
+      "skewness": 9.01,
+      "kurtosis": 312.23,
+      "n_obs": 3971,
+      "stress_days_pct": 0.0,
+      "stress_entries_per_year": 0.0,
+      "dd_2008_pct": -25.5,
+      "dd_2020_pct": -17.15,
+      "dd_2022_pct": -11.93
+    },
+    "H1_50pct": {
+      "cagr_pct": 12.81,
+      "sharpe_ratio": 0.9945,
+      "max_drawdown_pct": -28.56,
+      "skewness": 10.5,
+      "kurtosis": 374.3,
+      "n_obs": 3971,
+      "stress_days_pct": 9.04,
+      "stress_entries_per_year": 1.31,
+      "dd_2008_pct": -28.42,
+      "dd_2020_pct": -11.64,
+      "dd_2022_pct": -13.38
+    }
+  },
+  "checks_g1_g7": {
+    "G1_Max_Drawdown": {
+      "passed": false,
+      "val": "-28.3% vs -25.59% (+5pp req)"
+    },
+    "G2_CAGR": {
+      "passed": false,
+      "val": "13.02% vs 14.08% (-1pp max)"
+    },
+    "G3_Sharpe": {
+      "passed": false,
+      "val": "1.0093 vs 1.0880"
+    },
+    "G4_Crisis_DDs": {
+      "passed": false,
+      "val": "2008:-28.21/-25.49, 2020:-11.58/-17.14, 2022:-13.05/-11.93"
+    },
+    "G5_Stress_Share": {
+      "passed": true,
+      "val": "9.04%"
+    },
+    "G6_2x_Costs": {
+      "passed": false,
+      "val": "H1_2x: CAGR=12.81%, Sh=0.9945, DD=-28.56%"
+    },
+    "G7_Switches": {
+      "passed": true,
+      "val": "1.31/yr"
+    }
+  },
+  "all_g1_g7_passed": false
+}
