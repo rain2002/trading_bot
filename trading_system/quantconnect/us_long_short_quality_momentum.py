@@ -39,9 +39,9 @@ class USLongShortQualityMomentum(QCAlgorithm):
         self._last_rebal_ym = None
         self._needs_rebalance = False
 
-        self.add_universe(self.select_coarse, self.select_fine)
+        self.add_universe(self.select_fundamental)
 
-    def select_coarse(self, coarse: list[CoarseFundamental]) -> list[Symbol]:
+    def select_fundamental(self, fundamental: list[Fundamental]) -> list[Symbol]:
         if self.is_warming_up:
             return Universe.UNCHANGED
 
@@ -51,31 +51,21 @@ class USLongShortQualityMomentum(QCAlgorithm):
         self._last_rebal_ym = ym
 
         filtered = [
-            x for x in coarse
+            x for x in fundamental
             if x.has_fundamental_data
             and x.price >= 5.0
             and x.dollar_volume > 5_000_000
             and x.symbol != self.spy
         ]
         top_liquid = sorted(filtered, key=lambda x: x.dollar_volume, reverse=True)[:500]
-        return [x.symbol for x in top_liquid]
-
-    def select_fine(self, fine: list[FineFundamental]) -> list[Symbol]:
-        if not fine:
-            self.long_targets = []
-            self.short_targets = []
-            return []
 
         records = []
-        for f in fine:
-            if f.symbol == self.spy:
-                continue
+        for f in top_liquid:
             roe = f.operation_ratios.roe.value
             gm = f.operation_ratios.gross_margin.value
             de = f.operation_ratios.total_debt_equity_ratio.value
             if any(v is None or np.isnan(v) or np.isinf(v) for v in (roe, gm, de)):
                 continue
-            # Filter outliers / negative equity distortions
             if de < 0 or de > 20:
                 continue
             records.append((f.symbol, float(roe), float(gm), float(de)))
