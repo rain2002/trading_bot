@@ -1,0 +1,130 @@
+{
+  "code_commit": "a3a4efb",
+  "protocol_sha256": "dd20477cb1ff341226c6a0bbad78c6ab10e2a1035cdf6a5d1a9b3fdd7eb82c8d",
+  "us_etf_panel_sha256": "5216672c19b3a3c695aa8509322466998f3bc613748d493d1ff39e23a5b43296",
+  "cumulative_n": 173,
+  "u3_dsr": 0.3722,
+  "runs_1x": {
+    "B0": {
+      "cagr_pct": 8.85,
+      "sharpe_ratio": 0.8223,
+      "max_drawdown_pct": -26.6,
+      "skewness": -0.15,
+      "kurtosis": 9.73,
+      "n_obs": 4027,
+      "annual_turnover_pct": 18.07,
+      "switches_per_year": 7.38,
+      "dd_2008_pct": -26.6,
+      "dd_2020_pct": -16.19,
+      "dd_2022_pct": -24.83,
+      "half1_2007_2014": {
+        "sharpe": 0.9121,
+        "max_dd_pct": -26.6
+      },
+      "half2_2015_2022": {
+        "sharpe": 0.7269,
+        "max_dd_pct": -25.59
+      }
+    },
+    "U3_TREND": {
+      "cagr_pct": 7.67,
+      "sharpe_ratio": 0.9698,
+      "max_drawdown_pct": -13.32,
+      "skewness": -0.43,
+      "kurtosis": 5.74,
+      "n_obs": 4027,
+      "annual_turnover_pct": 157.75,
+      "switches_per_year": 7.63,
+      "dd_2008_pct": -9.27,
+      "dd_2020_pct": -11.48,
+      "dd_2022_pct": -12.45,
+      "half1_2007_2014": {
+        "sharpe": 1.226,
+        "max_dd_pct": -9.27
+      },
+      "half2_2015_2022": {
+        "sharpe": 0.6942,
+        "max_dd_pct": -13.32
+      }
+    }
+  },
+  "runs_2x": {
+    "B0": {
+      "cagr_pct": 8.81,
+      "sharpe_ratio": 0.8191,
+      "max_drawdown_pct": -26.63,
+      "skewness": -0.15,
+      "kurtosis": 9.74,
+      "n_obs": 4027,
+      "annual_turnover_pct": 18.07,
+      "switches_per_year": 7.38,
+      "dd_2008_pct": -26.63,
+      "dd_2020_pct": -16.19,
+      "dd_2022_pct": -24.85,
+      "half1_2007_2014": {
+        "sharpe": 0.9086,
+        "max_dd_pct": -26.63
+      },
+      "half2_2015_2022": {
+        "sharpe": 0.7239,
+        "max_dd_pct": -25.61
+      }
+    },
+    "U3_TREND": {
+      "cagr_pct": 7.34,
+      "sharpe_ratio": 0.9301,
+      "max_drawdown_pct": -13.71,
+      "skewness": -0.43,
+      "kurtosis": 5.73,
+      "n_obs": 4027,
+      "annual_turnover_pct": 157.76,
+      "switches_per_year": 7.69,
+      "dd_2008_pct": -9.36,
+      "dd_2020_pct": -11.53,
+      "dd_2022_pct": -12.79,
+      "half1_2007_2014": {
+        "sharpe": 1.1926,
+        "max_dd_pct": -9.36
+      },
+      "half2_2015_2022": {
+        "sharpe": 0.6479,
+        "max_dd_pct": -13.71
+      }
+    }
+  },
+  "checks_p1_p8": {
+    "P1_Sharpe_vs_B0": {
+      "passed": true,
+      "val": "0.9698 vs 0.9223"
+    },
+    "P2_CAGR_USD": {
+      "passed": true,
+      "val": "7.67%"
+    },
+    "P3_Max_Drawdown": {
+      "passed": true,
+      "val": "-13.32%"
+    },
+    "P4_Crisis_DDs": {
+      "passed": true,
+      "val": "2008=-9.27%, 2020=-11.48%, 2022=-12.45%"
+    },
+    "P5_2x_Costs": {
+      "passed": true,
+      "val": "Sh=0.9301 vs 0.9191, CAGR=7.34%"
+    },
+    "P6_Turnover": {
+      "passed": true,
+      "val": "TO=157.75%/yr, sw=7.63/yr"
+    },
+    "P7_Stability_Halves": {
+      "passed": true,
+      "val": "H1={'sharpe': 1.226, 'max_dd_pct': -9.27}, H2={'sharpe': 0.6942, 'max_dd_pct': -13.32}"
+    },
+    "P8_India_Corr": {
+      "passed": true,
+      "val": 0.5563
+    }
+  },
+  "all_p1_p8_passed": true
+}
