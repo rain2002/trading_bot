@@ -54,24 +54,48 @@ FLAT_DP_FEE = 15.93
 CASH_YIELD_PA = 0.06
 
 
-def load_nse_s2_equity_universe(csv_path: str = NIFTY500_CSV) -> List[str]:
-    """Loads individual NSE equity tickers (.NS) strictly excluding ETFs and funds."""
-    if not os.path.exists(csv_path):
-        raise FileNotFoundError(f"Missing NSE 500 equity list: {csv_path}")
-    df = pd.read_csv(csv_path)
-    tickers: List[str] = []
-    for _, row in df.iterrows():
-        sym = str(row.get("Symbol", "")).strip().upper()
-        series = str(row.get("Series", "EQ")).strip().upper()
-        isin = str(row.get("ISIN Code", "")).strip().upper()
-        if not sym or series != "EQ":
-            continue
-        if isin and not is_valid_equity_isin(isin):
-            continue
-        if is_etf_ticker(sym):
-            continue
-        tickers.append(f"{sym}.NS")
-    return sorted(list(set(tickers)))
+DELIVERY_PANEL_PARQUET = os.path.join(DATA_DIR, "nse_delivery_panel_v1.parquet")
+
+
+def load_nse_s2_equity_universe(
+    csv_path: str = NIFTY500_CSV,
+    delivery_panel_path: str = DELIVERY_PANEL_PARQUET,
+) -> List[str]:
+    """
+    Loads the entire active NSE EQ equity universe (.NS), strictly excluding ETFs and funds.
+    Combines active EQ tickers from nse_delivery_panel_v1.parquet (~1,966 equities across
+    Large/Mid/Small/Micro) with ind_nifty500list.csv (for recent IPOs).
+    """
+    tickers_set: Set[str] = set()
+
+    if csv_path == NIFTY500_CSV and os.path.exists(delivery_panel_path):
+        try:
+            deliv_df = pd.read_parquet(delivery_panel_path)
+            recent = deliv_df.loc["2024-01-01":]
+            for col in deliv_df.columns:
+                sym = str(col).strip().upper()
+                if sym and not is_etf_ticker(sym) and recent[col].notna().sum() >= 20:
+                    tickers_set.add(f"{sym}.NS")
+        except Exception as exc:
+            print(f"[NSE S2 Universe Warning] Could not read delivery panel: {exc}")
+
+    if os.path.exists(csv_path):
+        df = pd.read_csv(csv_path)
+        for _, row in df.iterrows():
+            sym = str(row.get("Symbol", "")).strip().upper()
+            series = str(row.get("Series", "EQ")).strip().upper()
+            isin = str(row.get("ISIN Code", "")).strip().upper()
+            if not sym or series != "EQ":
+                continue
+            if isin and not is_valid_equity_isin(isin):
+                continue
+            if is_etf_ticker(sym):
+                continue
+            tickers_set.add(f"{sym}.NS")
+    elif not tickers_set:
+        raise FileNotFoundError(f"Missing NSE equity universe sources: {csv_path} / {delivery_panel_path}")
+
+    return sorted(tickers_set)
 
 
 def calc_clenow_score(closes: np.ndarray, window: int) -> float:
