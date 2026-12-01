@@ -40,6 +40,12 @@ class USLongShortQualityMomentum(QCAlgorithm):
         self._needs_rebalance = False
 
         self.add_universe(self.select_fundamental)
+        # Execute pending monthly rebalance at 08:30 ET (inside Alpaca's valid 07:00-09:28 ET MOO window)
+        self.schedule.on(
+            self.date_rules.every_day(self.spy),
+            self.time_rules.at(8, 30),
+            self.execute_rebalance,
+        )
 
     def select_fundamental(self, fundamental: list[Fundamental]) -> list[Symbol]:
         if self.is_warming_up:
@@ -139,7 +145,7 @@ class USLongShortQualityMomentum(QCAlgorithm):
         return cur_vol > 1.5 * med_vol
 
     def on_data(self, data: Slice) -> None:
-        # Update SPY 20d realized volatility sensor daily
+        # Update SPY 20d realized volatility sensor daily at close
         if self.spy in data.bars and data.bars[self.spy] is not None:
             px = float(data.bars[self.spy].close)
             if self._prev_spy_close is not None and self._prev_spy_close > 0:
@@ -150,6 +156,7 @@ class USLongShortQualityMomentum(QCAlgorithm):
                     self.spy_vol_window.add(vol20)
             self._prev_spy_close = px
 
+    def execute_rebalance(self) -> None:
         if self.is_warming_up or not self._needs_rebalance:
             return
         self._needs_rebalance = False
@@ -176,6 +183,12 @@ class USLongShortQualityMomentum(QCAlgorithm):
             if kvp.value.invested and sym not in desired:
                 self.liquidate(sym)
 
-        targets = [PortfolioTarget(sym, wt) for sym, wt in desired.items() if sym in data and data[sym] is not None]
+        targets = [
+            PortfolioTarget(sym, wt)
+            for sym, wt in desired.items()
+            if sym in self.securities and self.securities[sym].has_data and self.securities[sym].price > 0
+        ]
         if targets:
             self.set_holdings(targets)
+            if self.time.month == 1:
+                self.log(f"{self.time.date()} Rebalance: stress={stress}, targets={len(targets)}, nav=${self.portfolio.total_portfolio_value:,.0f}")
