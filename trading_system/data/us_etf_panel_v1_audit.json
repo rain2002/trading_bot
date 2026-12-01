@@ -1,0 +1,65 @@
+{
+  "timestamp": "2026-12-01T01:22:31.661196+00:00",
+  "panel_version": "us_etf_panel_v1",
+  "parquet_sha256": "5216672c19b3a3c695aa8509322466998f3bc613748d493d1ff39e23a5b43296",
+  "tickers": [
+    "SPY",
+    "QQQ",
+    "TLT",
+    "GLD",
+    "SHY"
+  ],
+  "date_range": {
+    "start": "2005-01-03",
+    "end": "2022-12-30",
+    "total_days": 4531
+  },
+  "total_nan_cells": 0,
+  "per_ticker": {
+    "SPY": {
+      "rows": 4531,
+      "start": "2005-01-03",
+      "end": "2022-12-30",
+      "missing_close": 0,
+      "missing_open": 0,
+      "dividend_events_in_window": 72,
+      "split_events_in_window": 0
+    },
+    "QQQ": {
+      "rows": 4531,
+      "start": "2005-01-03",
+      "end": "2022-12-30",
+      "missing_close": 0,
+      "missing_open": 0,
+      "dividend_events_in_window": 72,
+      "split_events_in_window": 0
+    },
+    "TLT": {
+      "rows": 4531,
+      "start": "2005-01-03",
+      "end": "2022-12-30",
+      "missing_close": 0,
+      "missing_open": 0,
+      "dividend_events_in_window": 215,
+      "split_events_in_window": 0
+    },
+    "GLD": {
+      "rows": 4531,
+      "start": "2005-01-03",
+      "end": "2022-12-30",
+      "missing_close": 0,
+      "missing_open": 0,
+      "dividend_events_in_window": 0,
+      "split_events_in_window": 0
+    },
+    "SHY": {
+      "rows": 4531,
+      "start": "2005-01-03",
+      "end": "2022-12-30",
+      "missing_close": 0,
+      "missing_open": 0,
+      "dividend_events_in_window": 215,
+      "split_events_in_window": 0
+    }
+  }
+}
