@@ -4,16 +4,18 @@ import numpy as np
 
 class USIBKRCashQualityMomentum(QCAlgorithm):
     """
-    Protocol QC_US_LONG1: Survivor-Free US Individual-Stock Quality-Momentum (IBKR Cash / RBI LRS)
-    Protocol SHA-256: 4c61d6c77ba86b90ddd04fa5d177a7d76a49838dc614947215a020a342c5a73d
+    Protocol QC_US_LONG2: Staged-Settlement US Quality-Gated Momentum (IBKR Cash / RBI LRS)
+    Protocol SHA-256: fd3985242f003ff66169e681f870a35ccc5c6522f8536eb8dda54b1e8d388646
 
     Rules (2010-01-01 to 2022-12-31, 2023+ sealed):
-      - Zero ETFs traded. SPY is subscribed strictly as a macro regime/volatility sensor.
+      - Zero ETFs traded. SPY is subscribed strictly as a macro trend sensor.
       - IBKR Cash Account (RBI LRS compliant): 0% margin, 0% leverage, 0% shorting.
-      - Universe: Top 500 liquid US common stocks (Price >= $5, DollarVolume > $5M, HasFundamentalData=True).
-      - Score: 50% Quality Z-score (ROE, Gross Margin, -Debt/Equity) + 50% 12M-1M Momentum Z-score.
-      - Normal regime: +98% Long Top 20 (4.9% each) + 2% USD Cash buffer.
-      - Stress regime (SPY < 200-SMA or SPY 20d Vol > 1.5x 250d median): +25% Long Top 10 (2.5% each) + 75% USD Cash.
+      - Staged Settlement: sells execute first; buys wait until unsettled_cash <= $100.
+      - Quality Gate: Top 500 liquid US common stocks (Price >= $10, DollarVol > $10M,
+        MarketCap > $2B, ROE > 0, GrossMargin > 0, 0 <= Debt/Equity <= 3.0).
+      - Rank: 50% (12M-1M Mom / Vol60) + 50% (6M-1M Mom / Vol60) Z-score.
+      - Portfolio: Top 12 (8.17% each, 98% invested, 2% cash) with Top 25 hold buffer.
+      - Daily Trend Guard: SPY < 200-SMA for 3 consecutive closes -> 100% USD Cash.
     """
 
     def initialize(self) -> None:
@@ -32,21 +34,21 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         self.universe_settings.asynchronous = True
         self.universe_settings.resolution = Resolution.DAILY
 
-        # SPY strictly as macro sensor (never traded)
+        # SPY strictly as macro trend sensor (never traded)
         self.spy = self.add_equity("SPY", Resolution.DAILY).symbol
         self.spy_sma200 = self.sma(self.spy, 200, Resolution.DAILY)
-        self.spy_vol_window = RollingWindow[float](250)
-        self.spy_ret_window = RollingWindow[float](20)
-        self._prev_spy_close = None
 
         self.set_warm_up(260, Resolution.DAILY)
 
-        self.long_targets = []
+        self.ranked_symbols = []
         self._last_rebal_ym = None
-        self._needs_rebalance = False
+        self._rebal_pending = False
+        self._risk_off = False
+        self._below_sma_days = 0
+        self._above_sma_days = 0
 
         self.add_universe(self.select_fundamental)
-        # Execute monthly rebalance 30 min after US market open (10:00 ET)
+        # Check daily at 10:00 ET for staged sells, settled buys, or trend-guard exits
         self.schedule.on(
             self.date_rules.every_day(self.spy),
             self.time_rules.after_market_open(self.spy, 30),
@@ -65,57 +67,63 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         filtered = [
             x for x in fundamental
             if x.has_fundamental_data
-            and x.price >= 5.0
-            and x.dollar_volume > 5_000_000
+            and x.price >= 10.0
+            and x.dollar_volume > 10_000_000
+            and x.market_cap > 2_000_000_000
             and x.symbol != self.spy
         ]
         top_liquid = sorted(filtered, key=lambda x: x.dollar_volume, reverse=True)[:500]
 
-        records = []
+        quality_syms = []
         for f in top_liquid:
             roe = f.operation_ratios.roe.value
             gm = f.operation_ratios.gross_margin.value
             de = f.operation_ratios.total_debt_equity_ratio.value
             if any(v is None or np.isnan(v) or np.isinf(v) for v in (roe, gm, de)):
                 continue
-            if de < 0 or de > 20:
+            if roe <= 0 or gm <= 0 or de < 0 or de > 3.0:
                 continue
-            records.append((f.symbol, float(roe), float(gm), float(de)))
+            quality_syms.append(f.symbol)
 
-        if len(records) < 60:
-            self.long_targets = []
+        if len(quality_syms) < 30:
+            self.ranked_symbols = []
             return []
 
-        syms = [r[0] for r in records]
-        hist = self.history(syms, 260, Resolution.DAILY)
+        hist = self.history(quality_syms, 260, Resolution.DAILY)
         if hist.empty:
-            self.long_targets = []
+            self.ranked_symbols = []
             return []
 
         closes = hist["close"].unstack(level=0)
         valid_rows = []
-        for sym, roe, gm, de in records:
+        for sym in quality_syms:
             if sym not in closes.columns:
                 continue
             s = closes[sym].dropna()
             if len(s) < 252:
                 continue
-            # 12M - 1M momentum: return from t-252 to t-21
             p_old = float(s.iloc[-252])
+            p_6m = float(s.iloc[-126])
             p_1m = float(s.iloc[-21])
-            if p_old <= 0 or p_1m <= 0:
+            if p_old <= 0 or p_6m <= 0 or p_1m <= 0:
+                continue
+            rets = s.iloc[-61:].pct_change().dropna()
+            if len(rets) < 40:
+                continue
+            vol60 = float(np.std(rets)) * np.sqrt(252.0)
+            if vol60 <= 1e-6:
                 continue
             mom_12_1 = (p_1m / p_old) - 1.0
-            valid_rows.append((sym, roe, gm, -de, mom_12_1))
+            mom_6_1 = (p_1m / p_6m) - 1.0
+            valid_rows.append((sym, mom_12_1 / vol60, mom_6_1 / vol60))
 
-        if len(valid_rows) < 60:
-            self.long_targets = []
+        if len(valid_rows) < 25:
+            self.ranked_symbols = []
             return []
 
-        arr = np.array([[r[1], r[2], r[3], r[4]] for r in valid_rows], dtype=float)
-        # Winsorize at 1%/99% and z-score each factor
+        arr = np.array([[r[1], r[2]] for r in valid_rows], dtype=float)
         z_cols = []
-        for j in range(4):
+        for j in range(2):
             col = arr[:, j]
             lo, hi = np.percentile(col, [1, 99])
             col = np.clip(col, lo, hi)
@@ -123,78 +131,105 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
             z = (col - np.mean(col)) / std if std > 1e-9 else np.zeros_like(col)
             z_cols.append(z)
 
-        quality_z = (z_cols[0] + z_cols[1] + z_cols[2]) / 3.0
-        mom_z = z_cols[3]
-        composite = 0.5 * quality_z + 0.5 * mom_z
-
+        composite = 0.5 * z_cols[0] + 0.5 * z_cols[1]
         ranked = sorted(
             [(valid_rows[i][0], float(composite[i])) for i in range(len(valid_rows))],
             key=lambda x: x[1],
             reverse=True,
         )
-        self.long_targets = [s for s, _ in ranked[:20]]
-        self._needs_rebalance = True
-        return self.long_targets
+        self.ranked_symbols = [s for s, _ in ranked[:30]]
+        self._rebal_pending = True
 
-    def _is_stress_regime(self) -> bool:
-        if not self.spy_sma200.is_ready or not self.spy_vol_window.is_ready:
-            return False
-        spy_px = self.securities[self.spy].price
-        if spy_px < self.spy_sma200.current.value:
-            return True
-        cur_vol = self.spy_vol_window[0]
-        med_vol = float(np.median([self.spy_vol_window[i] for i in range(self.spy_vol_window.count)]))
-        return cur_vol > 1.5 * med_vol
+        held = [kvp.key for kvp in self.portfolio if kvp.key != self.spy and kvp.value.invested]
+        return list(dict.fromkeys(self.ranked_symbols + held))
 
     def on_data(self, data: Slice) -> None:
-        # Update SPY 20d realized volatility sensor daily at close
+        if self.is_warming_up or not self.spy_sma200.is_ready:
+            return
         if self.spy in data.bars and data.bars[self.spy] is not None:
             px = float(data.bars[self.spy].close)
-            if self._prev_spy_close is not None and self._prev_spy_close > 0:
-                ret = (px / self._prev_spy_close) - 1.0
-                self.spy_ret_window.add(ret)
-                if self.spy_ret_window.is_ready:
-                    vol20 = float(np.std([self.spy_ret_window[i] for i in range(20)])) * np.sqrt(252.0)
-                    self.spy_vol_window.add(vol20)
-            self._prev_spy_close = px
+            sma = float(self.spy_sma200.current.value)
+            if px < sma:
+                self._below_sma_days += 1
+                self._above_sma_days = 0
+            else:
+                self._above_sma_days += 1
+                self._below_sma_days = 0
+
+            if not self._risk_off and self._below_sma_days >= 3:
+                self._risk_off = True
+                self._rebal_pending = True
+            elif self._risk_off and self._above_sma_days >= 3:
+                self._risk_off = False
+                self._rebal_pending = True
 
     def execute_rebalance(self) -> None:
-        if self.is_warming_up or not self._needs_rebalance:
+        if self.is_warming_up:
             return
-        self._needs_rebalance = False
 
-        stress = self._is_stress_regime()
-        if stress:
-            selected = self.long_targets[:10]
-            long_gross = 0.25
-        else:
-            selected = self.long_targets[:20]
-            long_gross = 0.98
+        # Daily Risk-OFF guard: move immediately to 100% USD Cash
+        if self._risk_off:
+            liquidated = False
+            for kvp in self.portfolio:
+                sym = kvp.key
+                if sym == self.spy:
+                    continue
+                if kvp.value.invested:
+                    self.liquidate(sym)
+                    liquidated = True
+            if liquidated:
+                self.log(f"{self.time.date()} RISK-OFF: liquidated to 100% USD Cash")
+            self._rebal_pending = False
+            return
 
-        desired = {}
-        if selected:
-            w = long_gross / len(selected)
-            for s in selected:
-                desired[s] = w
+        if not self._rebal_pending or not self.ranked_symbols:
+            return
 
-        # Liquidate names not in new desired set first (never trade SPY)
-        for kvp in self.portfolio:
-            sym = kvp.key
-            if sym == self.spy:
-                continue
-            if kvp.value.invested and sym not in desired:
+        # Keep existing holdings still inside Top 25; fill remaining slots up to Top 12
+        top25 = set(self.ranked_symbols[:25])
+        held = [kvp.key for kvp in self.portfolio if kvp.key != self.spy and kvp.value.invested]
+        kept = [s for s in held if s in top25]
+        candidates = [s for s in self.ranked_symbols if s not in kept]
+        selected = (kept + candidates)[:12]
+
+        # Step 1: Liquidate exited stocks & trim overweight positions first, then let proceeds settle
+        total_val = self.portfolio.total_portfolio_value
+        if total_val <= 0:
+            return
+        target_w = 0.98 / len(selected)
+
+        sold_any = False
+        selected_set = set(selected)
+        for sym in held:
+            if sym not in selected_set:
                 self.liquidate(sym)
+                sold_any = True
+            else:
+                cur_w = self.portfolio[sym].holdings_value / total_val
+                if cur_w > target_w + 0.02:
+                    self.set_holdings(sym, target_w)
+                    sold_any = True
+        if sold_any:
+            return
 
-        targets = [
-            PortfolioTarget(sym, wt)
-            for sym, wt in desired.items()
-            if sym in self.securities and self.securities[sym].price > 0
-        ]
+        # Step 2: Wait until cash from prior sells/trims has settled before buying
+        if self.portfolio.unsettled_cash > 100:
+            return
+
+        # Step 3: Deploy settled cash into underweight/new positions
+        targets = []
+        for sym in selected:
+            if sym not in self.securities or self.securities[sym].price <= 0:
+                continue
+            cur_w = self.portfolio[sym].holdings_value / total_val if sym in self.portfolio else 0.0
+            if target_w - cur_w > 0.015:
+                targets.append(PortfolioTarget(sym, target_w))
+
         if targets:
             self.set_holdings(targets)
             if self.time.month == 1:
                 self.log(
-                    f"{self.time.date()} Rebalance: stress={stress}, "
-                    f"targets={len(targets)}, gross={long_gross:.0%}, "
-                    f"nav=${self.portfolio.total_portfolio_value:,.0f}"
+                    f"{self.time.date()} Rebalance: selected={len(selected)}, "
+                    f"orders={len(targets)}, nav=${total_val:,.0f}"
                 )
+        self._rebal_pending = False
