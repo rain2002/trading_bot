@@ -213,8 +213,10 @@ class NSES2ShadowRunner:
         universe_data: Optional[Dict[str, pd.DataFrame]] = None,
         bench_df: Optional[pd.DataFrame] = None,
         force: bool = False,
+        expected_session_date: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if universe_data is None or bench_df is None:
+        is_live_fetch = universe_data is None or bench_df is None
+        if is_live_fetch:
             tickers = load_nse_s2_equity_universe()
             held = list(self.state.get("positions", {}).keys())
             all_syms = sorted(list(set(tickers) | set(held)))
@@ -224,6 +226,34 @@ class NSES2ShadowRunner:
             return {"status": "FAIL_CLOSED_NO_BENCHMARK"}
 
         latest_bar_date = str(bench_df.index[-1])[:10]
+
+        # Stale-session guard against independent NSE holiday calendar
+        ref_date = expected_session_date
+        if ref_date is None and is_live_fetch:
+            from trading_system.scripts.run_manager import get_latest_nse_trading_day
+            ref_date = get_latest_nse_trading_day(datetime.now(timezone.utc))
+        if ref_date and latest_bar_date < str(ref_date)[:10]:
+            stale_msg = f"STALE_SESSION: NSE S2 shadow bar {latest_bar_date} < expected {ref_date}"
+            print(f"[NSE S2 STALE] {stale_msg}")
+            self.state["is_stale"] = True
+            self.state["stale_reason"] = stale_msg
+            self._save_state()
+            if os.environ.get("ENABLE_NOTIFICATIONS", "0") == "1":
+                try:
+                    from trading_system.app.notifications.notifier import QuantNotifier
+                    notifier = QuantNotifier()
+                    if notifier.discord_url:
+                        notifier.send_discord_alert(
+                            title=f"⚠️ NSE S2 Shadow — STALE SESSION ({ref_date})",
+                            message=f"{stale_msg}\nAction: skipped execution and day advance.",
+                            color=0xFFB000,
+                        )
+                except Exception:
+                    pass
+            return {"status": "STALE_SESSION", "session_date": latest_bar_date, "expected_session_date": ref_date}
+
+        self.state["is_stale"] = False
+        self.state["stale_reason"] = None
         if not force and self.state.get("last_bar_date") == latest_bar_date:
             print(f"[NSE S2 IDEMPOTENCY] Session {latest_bar_date} already processed; skipping.")
             return {"status": "ALREADY_PROCESSED", "session_date": latest_bar_date}
