@@ -172,3 +172,4 @@ date,commit_hash,script,universe,kelly_fraction,lookback_days,cagr_pct,max_drawd
 2026-12-01 01:24:36,9ad88d0,run_hg1_test.py,INDIA_CORE_5,0.75,200,12.48,-28.3,0.98,False,"HG1 H2 Sensitivity (75% Stress Cut, 2007-09-24..2022, N=171, ProtoSHA=490e39329caf)"
 2026-12-01 03:11:12,242ddbf,run_us2_test.py,US_ETF_5,0.25,200,6.72,-11.67,0.93,False,"US2 U2_BAND (10% drift band, 2007-2022, N=172, DSR=0.3165, ProtoSHA=55186a59f07c)"
 2026-12-01 03:30:17,a3a4efb,run_us3_test.py,US_ETF_5,0.25,200,7.67,-13.32,0.97,False,"US3 U3_TREND (200d SMA only, 2007-2022, N=173, DSR=0.3722, ProtoSHA=dd20477cb1ff)"
+2026-12-01 14:35:00,279d92e,us_ibkr_cash_quality_momentum.py,QC_US_EQUITIES_500,0.75,200,7.31,-35.60,0.34,False,"QC_US_LONG1 (IBKR Cash 2010-2022, 1947 orders, N=174, ProtoSHA=4c61d6c77ba8)"
