@@ -48,6 +48,7 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         self.set_warm_up(800, Resolution.DAILY)
 
         self.eps_history = {}
+        self._last_eps_scan = None
         self.ranked_symbols = []
         self._last_rebal_ym = None
         self._rebal_pending = False
@@ -96,7 +97,12 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         return float((hist_list[-1] - hist_list[-5]) / std_dev)
 
     def select_fundamental(self, fundamental: list[Fundamental]) -> list[Symbol]:
-        top_liquid = self._update_eps_history(fundamental)
+        if self._last_eps_scan is None or (self.time - self._last_eps_scan).days >= 14:
+            top_liquid = self._update_eps_history(fundamental)
+            self._last_eps_scan = self.time
+        else:
+            top_liquid = None
+
         if self.is_warming_up:
             return Universe.UNCHANGED
 
@@ -104,6 +110,10 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         if ym == self._last_rebal_ym:
             return Universe.UNCHANGED
         self._last_rebal_ym = ym
+
+        if top_liquid is None:
+            top_liquid = self._update_eps_history(fundamental)
+            self._last_eps_scan = self.time
 
         sue_by_sym = {}
         for f in top_liquid:
@@ -124,7 +134,7 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
 
         syms = list(sue_by_sym.keys())
         hist = self.history(syms, 260, Resolution.DAILY)
-        if hist.empty:
+        if hist.empty or "close" not in hist.columns:
             self.ranked_symbols = []
             return []
 
@@ -241,7 +251,7 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
                 sold_any = True
             else:
                 cur_w = self.portfolio[sym].holdings_value / total_val
-                if cur_w > target_w + 0.025:
+                if cur_w > target_w + 0.008:
                     self.set_holdings(sym, target_w)
                     sold_any = True
         if sold_any:
@@ -251,14 +261,26 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         if self.portfolio.unsettled_cash > 100:
             return
 
-        # Step 3: Deploy settled cash into underweight/new positions
-        targets = []
+        # Step 3: Deploy settled cash into underweight/new positions (never exceed settled cash - 5.5% buffer)
+        avail_cash = max(0.0, float(self.portfolio.cash) - 0.055 * total_val)
+        desired_buys = []
+        total_buy_dollars = 0.0
         for sym in selected:
             if sym not in self.securities or self.securities[sym].price <= 0:
                 continue
-            cur_w = self.portfolio[sym].holdings_value / total_val if sym in self.portfolio else 0.0
+            cur_val = float(self.portfolio[sym].holdings_value) if sym in self.portfolio else 0.0
+            cur_w = cur_val / total_val
             if target_w - cur_w > 0.015:
-                targets.append(PortfolioTarget(sym, target_w))
+                needed = max(0.0, target_w * total_val - cur_val)
+                desired_buys.append((sym, cur_w, target_w - cur_w, needed))
+                total_buy_dollars += needed
+
+        scale = min(1.0, avail_cash / total_buy_dollars) if total_buy_dollars > 0 else 0.0
+        targets = [
+            PortfolioTarget(sym, cur_w + delta_w * scale)
+            for sym, cur_w, delta_w, _ in desired_buys
+            if delta_w * scale > 0.005
+        ]
 
         if targets:
             self.set_holdings(targets)
