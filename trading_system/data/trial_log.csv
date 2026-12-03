@@ -176,3 +176,4 @@ date,commit_hash,script,universe,kelly_fraction,lookback_days,cagr_pct,max_drawd
 2026-12-01 16:30:00,cfbbf0f,us_ibkr_cash_quality_momentum.py,QC_US_EQUITIES_500,1.0,200,10.60,-28.20,0.487,False,"QC_US_LONG2 (IBKR Cash staged 2010-2022, 1748 orders, N=175, ProtoSHA=fd3985242f00)"
 2026-12-01 20:56:30,6a9379e,us_ibkr_cash_quality_momentum.py,QC_US_EQUITIES_500,1.0,200,6.11,-15.30,0.369,False,"QC_US_LONG3 (Calculating Brown Hippopotamus: +116.13%, 3067 orders, 0 BP errors, N=176, ProtoSHA=07c443f52460)"
 2026-12-02 19:18:30,e0031c3,us_ibkr_cash_quality_momentum.py,QC_US_EQUITIES_500,1.0,200,8.96,-17.80,0.489,False,"QC_US_LONG4 (Emotional Light Brown Jaguar: +205.40%, 2248 orders, 0 BP errors, N=177, ProtoSHA=64e8c3b10113)"
+2026-12-02 20:33:00,59a680e,us_ibkr_cash_quality_momentum.py,QC_US_EQUITIES_800,0.5,200,8.02,-31.60,0.398,False,"QC_US_LONG5 (Formal Yellow Barracuda: +172.70%, 1143 orders, 0 BP errors, N=178, ProtoSHA=e8f726e3de46)"
