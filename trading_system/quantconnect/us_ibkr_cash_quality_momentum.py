@@ -5,20 +5,20 @@ import numpy as np
 
 class USIBKRCashQualityMomentum(QCAlgorithm):
     """
-    Protocol QC_US_LONG4: Hybrid PEAD Earnings Drift + Quality-Momentum (IBKR Cash / RBI LRS)
-    Protocol SHA-256: 64e8c3b10113cb0ca691a10cc7d9c49d662274204ad0f2c18d521a71730072df
+    Protocol QC_US_LONG5: Pure PEAD Earnings Drift (SUE) + Raised Risk Ceiling (IBKR Cash / RBI LRS)
+    Protocol SHA-256: e8f726e3de46f2271034efded7efcae6b0b9ae58eb5bd940790b88a210764787
 
     Rules (2010-01-01 to 2022-12-31, 2023+ sealed):
-      - Zero ETFs traded. SPY is subscribed strictly as a macro trend sensor.
+      - Zero ETFs traded. SPY is subscribed strictly as a crisis tail-risk sensor.
       - IBKR Cash Account (RBI LRS compliant): 0% margin, 0% leverage, 0% shorting.
       - 5% free portfolio cash buffer + 94% max equity; staged T+1/T+2 cash settlement.
-      - Quality Gate: Top 500 liquid US common stocks (Price >= $10, DollarVol > $10M,
-        MarketCap > $5B, ROE > 0, GrossMargin > 0, 0 <= D/E <= 3.0).
-      - Hybrid Alpha: 50% PEAD SUE (BasicEPS 3M YoY surprise / 8Q+ std) + 50% Risk-Adj Momentum.
-      - Portfolio: Equal-weight Top 15 (Top 25 hold buffer; no daily stock stops, no inv-vol drag).
-      - Asymmetric Macro Guard:
-          * SPY < 200-SMA (3d) -> 0% Cash, UNLESS SPY >= 50-SMA & 20d return > +4% (50% Recovery).
-          * SPY >= 200-SMA (3d) -> 94% Risk-ON.
+      - Universe: Top 800 liquid US common stocks (Price >= $5, DollarVol > $5M, MarketCap > $1B).
+      - Pure PEAD SUE Engine (no momentum blend): Rolling quarterly BasicEPS.ThreeMonths
+        (>= 9 quarters), SUE = (EPS_q - EPS_{q-4}) / std(YoY_changes).
+      - Monthly Rebalance (5th trading day): Top 12 with SUE >= 2.5 (fallback: top 12 SUE > 0),
+        equal-weighted, with Top 25 hold buffer.
+      - Crisis-Only Tail Guard: Stay 94% invested unless SPY < 200-SMA * 0.95 for 5 consecutive
+        closes (cut to 50%); return to 94% once SPY >= 200-SMA for 3 consecutive closes.
     """
 
     def initialize(self) -> None:
@@ -38,11 +38,9 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         self.universe_settings.asynchronous = True
         self.universe_settings.resolution = Resolution.DAILY
 
-        # SPY strictly as macro trend sensor (never traded)
+        # SPY strictly as crisis tail-risk sensor (never traded)
         self.spy = self.add_equity("SPY", Resolution.DAILY).symbol
         self.spy_sma200 = self.sma(self.spy, 200, Resolution.DAILY)
-        self.spy_sma50 = self.sma(self.spy, 50, Resolution.DAILY)
-        self.spy_roc20 = self.roc(self.spy, 20, Resolution.DAILY)
 
         # 800-day warm-up builds ~12 quarters of BasicEPS before 2010-01-01
         self.set_warm_up(800, Resolution.DAILY)
@@ -51,10 +49,12 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         self._last_eps_scan = None
         self.ranked_symbols = []
         self._last_rebal_ym = None
+        self._cur_ym = None
+        self._td_in_month = 0
         self._rebal_pending = False
         self._target_gross = 0.94
-        self._below_sma_days = 0
-        self._above_sma_days = 0
+        self._crisis_days = 0
+        self._recover_days = 0
 
         self.add_universe(self.select_fundamental)
         self.schedule.on(
@@ -67,12 +67,12 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         filtered = [
             x for x in fundamental
             if x.has_fundamental_data
-            and x.price >= 10.0
-            and x.dollar_volume > 10_000_000
-            and x.market_cap > 5_000_000_000
+            and x.price >= 5.0
+            and x.dollar_volume > 5_000_000
+            and x.market_cap > 1_000_000_000
             and x.symbol != self.spy
         ]
-        top_liquid = sorted(filtered, key=lambda x: x.dollar_volume, reverse=True)[:500]
+        top_liquid = sorted(filtered, key=lambda x: x.dollar_volume, reverse=True)[:800]
         for f in top_liquid:
             eps = f.earning_reports.basic_eps.three_months
             if eps is None or np.isnan(eps) or np.isinf(eps) or eps == 0:
@@ -97,6 +97,13 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         return float((hist_list[-1] - hist_list[-5]) / std_dev)
 
     def select_fundamental(self, fundamental: list[Fundamental]) -> list[Symbol]:
+        ym = (self.time.year, self.time.month)
+        if ym != self._cur_ym:
+            self._cur_ym = ym
+            self._td_in_month = 1
+        else:
+            self._td_in_month += 1
+
         if self._last_eps_scan is None or (self.time - self._last_eps_scan).days >= 14:
             top_liquid = self._update_eps_history(fundamental)
             self._last_eps_scan = self.time
@@ -106,8 +113,8 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         if self.is_warming_up:
             return Universe.UNCHANGED
 
-        ym = (self.time.year, self.time.month)
-        if ym == self._last_rebal_ym:
+        # Rebalance on the 5th trading day of each month
+        if self._td_in_month < 5 or ym == self._last_rebal_ym:
             return Universe.UNCHANGED
         self._last_rebal_ym = ym
 
@@ -115,99 +122,45 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
             top_liquid = self._update_eps_history(fundamental)
             self._last_eps_scan = self.time
 
-        sue_by_sym = {}
+        sue_rows = []
         for f in top_liquid:
-            roe = f.operation_ratios.roe.value
-            gm = f.operation_ratios.gross_margin.value
-            de = f.operation_ratios.total_debt_equity_ratio.value
-            if any(v is None or np.isnan(v) or np.isinf(v) for v in (roe, gm, de)):
-                continue
-            if roe <= 0 or gm <= 0 or de < 0 or de > 3.0:
-                continue
             sue = self._compute_sue(f.symbol)
-            if sue is not None:
-                sue_by_sym[f.symbol] = sue
+            if sue is not None and sue > 0:
+                sue_rows.append((f.symbol, sue))
 
-        if len(sue_by_sym) < 25:
+        if len(sue_rows) < 10:
             self.ranked_symbols = []
             return []
 
-        syms = list(sue_by_sym.keys())
-        hist = self.history(syms, 260, Resolution.DAILY)
-        if hist.empty or "close" not in hist.columns:
-            self.ranked_symbols = []
-            return []
-
-        closes = hist["close"].unstack(level=0)
-        valid_rows = []
-        for sym in syms:
-            if sym not in closes.columns:
-                continue
-            s = closes[sym].dropna()
-            if len(s) < 252:
-                continue
-            p_old = float(s.iloc[-252])
-            p_6m = float(s.iloc[-126])
-            p_1m = float(s.iloc[-21])
-            if p_old <= 0 or p_6m <= 0 or p_1m <= 0:
-                continue
-            rets = s.iloc[-61:].pct_change().dropna()
-            if len(rets) < 40:
-                continue
-            vol60 = float(np.std(rets)) * np.sqrt(252.0)
-            if vol60 <= 1e-6:
-                continue
-            mom_12_1 = (p_1m / p_old) - 1.0
-            mom_6_1 = (p_1m / p_6m) - 1.0
-            mom_raw = 0.5 * (mom_12_1 / vol60) + 0.5 * (mom_6_1 / vol60)
-            valid_rows.append((sym, sue_by_sym[sym], mom_raw))
-
-        if len(valid_rows) < 15:
-            self.ranked_symbols = []
-            return []
-
-        arr = np.array([[r[1], r[2]] for r in valid_rows], dtype=float)
-        z_cols = []
-        for j in range(2):
-            col = arr[:, j]
-            lo, hi = np.percentile(col, [1, 99])
-            col = np.clip(col, lo, hi)
-            std = np.std(col)
-            z = (col - np.mean(col)) / std if std > 1e-9 else np.zeros_like(col)
-            z_cols.append(z)
-
-        composite = 0.5 * z_cols[0] + 0.5 * z_cols[1]
-        ranked = sorted(
-            [(valid_rows[i][0], float(composite[i])) for i in range(len(valid_rows))],
-            key=lambda x: x[1],
-            reverse=True,
-        )
-        self.ranked_symbols = [s for s, _ in ranked[:30]]
+        sue_rows.sort(key=lambda x: x[1], reverse=True)
+        strong = [s for s, v in sue_rows if v >= 2.5]
+        ordered = strong if len(strong) >= 12 else [s for s, _ in sue_rows]
+        self.ranked_symbols = ordered[:30]
         self._rebal_pending = True
 
         held = [kvp.key for kvp in self.portfolio if kvp.key != self.spy and kvp.value.invested]
         return list(dict.fromkeys(self.ranked_symbols + held))
 
     def on_data(self, data: Slice) -> None:
-        if self.is_warming_up or not (self.spy_sma200.is_ready and self.spy_sma50.is_ready and self.spy_roc20.is_ready):
+        if self.is_warming_up or not self.spy_sma200.is_ready:
             return
         if self.spy in data.bars and data.bars[self.spy] is not None:
             px = float(data.bars[self.spy].close)
             sma200 = float(self.spy_sma200.current.value)
-            sma50 = float(self.spy_sma50.current.value)
-            roc20 = float(self.spy_roc20.current.value)
 
-            if px < sma200:
-                self._below_sma_days += 1
-                self._above_sma_days = 0
+            if px < sma200 * 0.95:
+                self._crisis_days += 1
+                self._recover_days = 0
+            elif px >= sma200:
+                self._recover_days += 1
+                self._crisis_days = 0
             else:
-                self._above_sma_days += 1
-                self._below_sma_days = 0
+                self._crisis_days = 0
 
             new_gross = self._target_gross
-            if self._below_sma_days >= 3:
-                new_gross = 0.50 if (px >= sma50 and roc20 > 0.04) else 0.0
-            elif self._above_sma_days >= 3:
+            if self._crisis_days >= 5:
+                new_gross = 0.50
+            elif self._recover_days >= 3:
                 new_gross = 0.94
 
             if abs(new_gross - self._target_gross) > 1e-6:
@@ -215,27 +168,14 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
                 self._rebal_pending = True
 
     def execute_rebalance(self) -> None:
-        if self.is_warming_up:
+        if self.is_warming_up or not self._rebal_pending or not self.ranked_symbols:
             return
 
         held = [kvp.key for kvp in self.portfolio if kvp.key != self.spy and kvp.value.invested]
-
-        # Daily Risk-OFF guard: move immediately to 100% USD Cash
-        if self._target_gross <= 0.0:
-            if held:
-                for sym in held:
-                    self.liquidate(sym)
-                self.log(f"{self.time.date()} RISK-OFF: liquidated {len(held)} positions to 100% USD Cash")
-            self._rebal_pending = False
-            return
-
-        if not self._rebal_pending or not self.ranked_symbols:
-            return
-
         top25 = set(self.ranked_symbols[:25])
         kept = [s for s in held if s in top25]
         candidates = [s for s in self.ranked_symbols if s not in kept]
-        selected = (kept + candidates)[:15]
+        selected = (kept + candidates)[:12]
 
         total_val = self.portfolio.total_portfolio_value
         if total_val <= 0 or not selected:
