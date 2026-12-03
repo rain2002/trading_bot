@@ -4,19 +4,17 @@ import numpy as np
 
 class USIBKRCashQualityMomentum(QCAlgorithm):
     """
-    Protocol QC_US_LONG6: Dual-Mode Quality-Momentum / Low-Vol Rotation (IBKR Cash / RBI LRS)
-    Protocol SHA-256: 40bdb7ec126908a95580bc14d066a674b5d4cd245b03284476771d017a3724df
+    Protocol QC_US_LONG7: Dual-Mode Momentum / 50% Low-Vol + 50% Cash (IBKR Cash / RBI LRS)
+    Protocol SHA-256: 68eeadd18e7416cf702c6205554e30ee6c72ee054efd4e2900c564446e842d54
 
     Rules (2010-01-01 to 2022-12-31, 2023+ sealed):
       - Zero ETFs traded. SPY is subscribed strictly as a macro regime sensor.
       - IBKR Cash Account (RBI LRS compliant): 0% margin, 0% leverage, 0% shorting.
       - 5% free portfolio cash buffer + 94% max equity; staged T+1/T+2 cash settlement.
       - Risk-ON (SPY >= 200-SMA 3d, or SPY >= 50-SMA & 20d ROC > +4%):
-          Top 10 Quality-Gated Momentum (Price >= $10, DollarVol > $5M, MarketCap > $500M,
-          ROE > 0, GrossMargin > 0, 0 <= D/E <= 3.0), Top 20 hold buffer.
+          Top 10 Quality-Gated Momentum (94% equity), Top 20 hold buffer.
       - Risk-OFF (SPY < 200-SMA 3d, not in recovery):
-          Rotate into Top 10 Lowest-Volatility Quality Large-Caps (MarketCap > $10B,
-          ROE > 0, GrossMargin > 0, 0 <= D/E <= 2.0, lowest 252d vol), Top 20 hold buffer.
+          Top 10 Lowest-Volatility Quality Large-Caps at 50% equity + 50% USD Cash.
     """
 
     def initialize(self) -> None:
@@ -198,7 +196,8 @@ class USIBKRCashQualityMomentum(QCAlgorithm):
         total_val = self.portfolio.total_portfolio_value
         if total_val <= 0 or not selected:
             return
-        target_w = 0.94 / len(selected)
+        gross = 0.50 if self._risk_off else 0.94
+        target_w = gross / len(selected)
 
         sold_any = False
         selected_set = set(selected)
