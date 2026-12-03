@@ -2,23 +2,23 @@
   "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
   "phase": "PHASE_2",
   "policy": "FIXED_SHARES_PLUS_KILL_SWITCH",
-  "unitized_nav": 98.0997,
+  "unitized_nav": 98.2381,
   "hwm_unit_nav": 100.0,
-  "current_drawdown": -0.019,
+  "current_drawdown": -0.0176,
   "max_drawdown": -0.0283,
   "throttle_level": 0,
   "consecutive_recovery_days": 0,
   "is_halted": false,
   "halt_reason": null,
   "human_override_required": false,
-  "last_reconciliation_gap_pct": 0.0005,
+  "last_reconciliation_gap_pct": 0.0,
   "last_rebalance_date": null,
   "current_shares": {
     "ETF_AND_GOLD": 1.0,
     "BOND_AND_CASH": 0.0,
     "CASH_SLEEVE": 0.0
   },
-  "last_update": "2026-12-02T08:14:56.349103+00:00",
+  "last_update": "2026-12-03T12:52:36.937882+00:00",
   "mode": "PAPER",
   "max_duration_scale": 1.0,
   "sleeves": {
@@ -26,9 +26,9 @@
       "bot_name": "ETF_AND_GOLD_BOT",
       "mandate": "Active Multi-Asset Equity & Gold Growth (Phase 1)",
       "target_capital": 80000.0,
-      "reported_nav": 78480.18,
-      "independent_nav": 78479.77,
-      "reconciliation_gap_pct": 0.0005,
+      "reported_nav": 78590.44,
+      "independent_nav": 78590.44,
+      "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
       "quotes_verified": true,
@@ -38,8 +38,8 @@
       "bot_name": "BOND_AND_CASH_BOT",
       "mandate": "Dedicated Safe Carry & Retreat Haven Partition (Phase 3 Champion B0)",
       "target_capital": 20000.0,
-      "reported_nav": 20035.7,
-      "independent_nav": 20035.7,
+      "reported_nav": 20040.41,
+      "independent_nav": 20040.41,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -47,7 +47,7 @@
       "stale": false
     }
   },
-  "combined_fund_nav": 98515.47,
+  "combined_fund_nav": 98630.85,
   "combined_target_capital": 100000.0,
   "consecutive_unverified_quote_days": 0,
   "unverified_quotes_warning": null,
@@ -56,5 +56,5 @@
   "last_cycle_status": "OK",
   "is_stale": false,
   "stale_reason": null,
-  "verified_days_incubated": 17
+  "verified_days_incubated": 18
 }
