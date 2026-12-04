@@ -2,9 +2,9 @@
   "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
   "phase": "PHASE_2",
   "policy": "FIXED_SHARES_PLUS_KILL_SWITCH",
-  "unitized_nav": 98.2381,
+  "unitized_nav": 98.0053,
   "hwm_unit_nav": 100.0,
-  "current_drawdown": -0.0176,
+  "current_drawdown": -0.0199,
   "max_drawdown": -0.0283,
   "throttle_level": 0,
   "consecutive_recovery_days": 0,
@@ -18,7 +18,7 @@
     "BOND_AND_CASH": 0.0,
     "CASH_SLEEVE": 0.0
   },
-  "last_update": "2026-12-03T12:52:36.937882+00:00",
+  "last_update": "2026-12-04T19:26:22.370201+00:00",
   "mode": "PAPER",
   "max_duration_scale": 1.0,
   "sleeves": {
@@ -26,8 +26,8 @@
       "bot_name": "ETF_AND_GOLD_BOT",
       "mandate": "Active Multi-Asset Equity & Gold Growth (Phase 1)",
       "target_capital": 80000.0,
-      "reported_nav": 78590.44,
-      "independent_nav": 78590.44,
+      "reported_nav": 78404.26,
+      "independent_nav": 78404.26,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -38,8 +38,8 @@
       "bot_name": "BOND_AND_CASH_BOT",
       "mandate": "Dedicated Safe Carry & Retreat Haven Partition (Phase 3 Champion B0)",
       "target_capital": 20000.0,
-      "reported_nav": 20040.41,
-      "independent_nav": 20040.41,
+      "reported_nav": 20044.92,
+      "independent_nav": 20044.92,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -47,7 +47,7 @@
       "stale": false
     }
   },
-  "combined_fund_nav": 98630.85,
+  "combined_fund_nav": 98449.18,
   "combined_target_capital": 100000.0,
   "consecutive_unverified_quote_days": 0,
   "unverified_quotes_warning": null,
@@ -56,5 +56,5 @@
   "last_cycle_status": "OK",
   "is_stale": false,
   "stale_reason": null,
-  "verified_days_incubated": 18
+  "verified_days_incubated": 19
 }
