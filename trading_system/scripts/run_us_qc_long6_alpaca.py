@@ -37,6 +37,7 @@ if PROJECT_ROOT not in sys.path:
 
 from trading_system.app.broker.alpaca import AlpacaBrokerAdapter
 from trading_system.app.execution.alpaca_live import AlpacaExecutionAdapter
+from trading_system.app.notifications.notifier import QuantNotifier
 
 DATA_DIR = os.path.join(PROJECT_ROOT, "trading_system", "data")
 UNIVERSE_CSV = os.path.join(DATA_DIR, "us_wider_universe_pit_intervals.csv")
@@ -457,6 +458,21 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
         "planned_buys": len(buys),
         "executed_orders": executed_orders,
     }
+
+    webhook = os.getenv("DISCORD_WEBHOOK_URL")
+    if webhook:
+        notifier = QuantNotifier(discord_webhook_url=webhook)
+        msg = (
+            f"**[US QC_US_LONG6 Alpaca Paper]** `{summary['status']}` ({session_date})\n"
+            f"• **Alpaca Connected:** `{connected}` | **Mode:** `{mode}`\n"
+            f"• **Equity:** `${equity:,.2f}` | **Cash:** `${settled_cash:,.2f}` | **DD:** `{dd_pct:.2f}%`\n"
+            f"• **Top 10 Selected:** `{', '.join(selected) if selected else 'None'}`\n"
+            f"• **Orders:** `{len(sells)} sells / {len(buys)} buys`"
+        )
+        summary["discord_sent"] = notifier.send_discord_message(msg)
+    else:
+        summary["discord_sent"] = False
+
     print(json.dumps(summary, indent=2))
     return summary
 
