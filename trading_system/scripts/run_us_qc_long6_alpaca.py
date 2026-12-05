@@ -277,7 +277,7 @@ def _download_panels(tickers: List[str], period: str = "400d") -> Tuple[pd.DataF
     chunk_size = 200
     for i in range(0, len(all_syms), chunk_size):
         chunk = all_syms[i : i + chunk_size]
-        raw = yf.download(chunk, period=period, interval="1d", auto_adjust=True, progress=False, threads=True)
+        raw = yf.download(chunk, period=period, interval="1d", auto_adjust=True, progress=False, threads=False)
         if raw.empty:
             continue
         if isinstance(raw.columns, pd.MultiIndex):
@@ -379,8 +379,10 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
                 state["fundamentals_cache"] = {}
                 state["fundamentals_ym"] = cur_ym
             candidates = list(dict.fromkeys(pre_mom + pre_lv + list(positions.keys())))
-            state["fundamentals_cache"] = fetch_yfinance_quality(candidates, state.get("fundamentals_cache", {}))
-            quality_meta = state["fundamentals_cache"]
+            fetched_meta = fetch_yfinance_quality(candidates, state.get("fundamentals_cache", {}))
+            state["fundamentals_cache"] = fetched_meta
+            # Fail-open to liquidity+momentum ranking if Yahoo .info is rate-limited/401 on CI runners
+            quality_meta = fetched_meta if len(fetched_meta) >= 20 else None
 
         mom_ranked, lowvol_ranked, _ = compute_qc_long6_rankings(closes, vols, quality_meta=quality_meta)
         if mom_ranked:
