@@ -1,0 +1,474 @@
+"""
+QC_US_LONG6 Alpaca Paper Trading Runner
+=======================================
+Executes Protocol QC_US_LONG6 (Dual-Mode Quality-Momentum / Low-Vol Rotation)
+against the user's Alpaca Paper account (https://paper-api.alpaca.markets).
+
+Rules:
+  - Zero ETFs traded. SPY is read-only as the macro regime sensor.
+  - Zero shorting, zero margin/leverage (94% max gross equity, 6% cash buffer).
+  - Risk-ON (SPY >= 200-SMA 3d, or SPY >= 50-SMA & 20d ROC > +4%):
+      Top 10 Quality-Gated Momentum (50% 12M-1M/Vol60 + 50% 6M-1M/Vol60), Top 20 buffer.
+  - Risk-OFF (SPY < 200-SMA 3d, not in recovery):
+      Top 10 Lowest-Volatility Quality Large-Caps (MarketCap > $10B, lowest 252d vol), Top 20 buffer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import warnings
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from dotenv import load_dotenv
+
+warnings.filterwarnings("ignore")
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from trading_system.app.broker.alpaca import AlpacaBrokerAdapter
+from trading_system.app.execution.alpaca_live import AlpacaExecutionAdapter
+
+DATA_DIR = os.path.join(PROJECT_ROOT, "trading_system", "data")
+UNIVERSE_CSV = os.path.join(DATA_DIR, "us_wider_universe_pit_intervals.csv")
+STATE_FILE = os.path.join(DATA_DIR, "us_qc_long6_state.json")
+TRADES_CSV = os.path.join(DATA_DIR, "us_qc_long6_trades.csv")
+EQUITY_LOG_CSV = os.path.join(DATA_DIR, "us_qc_long6_equity_log.csv")
+
+PAPER_BASE_URL = "https://paper-api.alpaca.markets"
+MAX_GROSS_EXPOSURE = 0.94
+CASH_BUFFER_PCT = 0.055
+TOP_N = 10
+HOLD_BUFFER_N = 20
+
+
+def load_active_us_universe(csv_path: str = UNIVERSE_CSV) -> List[str]:
+    """Load active non-ETF US common stock tickers from the PIT universe file."""
+    df = pd.read_csv(csv_path)
+    active = df[df["end_date"] >= "2026-01-01"]["ticker"].dropna().astype(str).unique().tolist()
+    return sorted(t for t in active if t != "SPY")
+
+
+def evaluate_spy_regime(spy_closes: pd.Series, prev_risk_off: bool = False) -> bool:
+    """Evaluate 3-day confirmed SPY 200-SMA / 50-SMA + 20d ROC regime."""
+    s = spy_closes.dropna().astype(float)
+    if len(s) < 205:
+        return prev_risk_off
+    sma200 = s.rolling(200).mean()
+    sma50 = s.rolling(50).mean()
+    roc20 = (s / s.shift(20)) - 1.0
+
+    risk_off = False
+    below_days = 0
+    above_days = 0
+    for i in range(200, len(s)):
+        px = float(s.iloc[i])
+        s200 = float(sma200.iloc[i])
+        s50 = float(sma50.iloc[i])
+        r20 = float(roc20.iloc[i])
+        if px < s200:
+            below_days += 1
+            above_days = 0
+        else:
+            above_days += 1
+            below_days = 0
+
+        if below_days >= 3:
+            risk_off = not (px >= s50 and r20 > 0.04)
+        elif above_days >= 3:
+            risk_off = False
+    return risk_off
+
+
+def _winsorized_z(values: np.ndarray) -> np.ndarray:
+    lo, hi = np.percentile(values, [1, 99])
+    clipped = np.clip(values, lo, hi)
+    std = float(np.std(clipped))
+    if std <= 1e-9:
+        return np.zeros_like(clipped)
+    return (clipped - float(np.mean(clipped))) / std
+
+
+def fetch_yfinance_quality(tickers: List[str], cached: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, float]]:
+    """Fetch ROE, GrossMargin, Debt/Equity, and MarketCap from Yahoo Finance for candidate tickers."""
+    meta = dict(cached)
+    missing = [t for t in tickers if t not in meta]
+    for sym in missing:
+        try:
+            info = yf.Ticker(sym).info or {}
+            roe = info.get("returnOnEquity")
+            gm = info.get("grossMargins")
+            de = info.get("debtToEquity")
+            mcap = info.get("marketCap")
+            if roe is None or gm is None or de is None or mcap is None:
+                continue
+            # Yahoo reports debtToEquity as percentage (e.g. 85.0 -> 0.85 ratio)
+            de_ratio = float(de) / 100.0
+            meta[sym] = {
+                "roe": float(roe),
+                "gm": float(gm),
+                "de": de_ratio,
+                "mcap": float(mcap),
+            }
+        except Exception:
+            continue
+    return meta
+
+
+def compute_qc_long6_rankings(
+    close_df: pd.DataFrame,
+    vol_df: pd.DataFrame,
+    quality_meta: Optional[Dict[str, Dict[str, float]]] = None,
+) -> Tuple[List[str], List[str], List[str]]:
+    """
+    Compute QC_US_LONG6 Momentum and Low-Vol rankings from daily close & volume panels.
+    Returns (mom_ranked[:20], lowvol_ranked[:20], liquid_candidates).
+    """
+    liquid_rows = []
+    for sym in close_df.columns:
+        if sym == "SPY":
+            continue
+        s = close_df[sym].dropna()
+        v = vol_df[sym].dropna() if sym in vol_df.columns else pd.Series(dtype=float)
+        if len(s) < 252 or len(v) < 20:
+            continue
+        px = float(s.iloc[-1])
+        if px < 10.0:
+            continue
+        dv20 = float((s.iloc[-20:] * v.iloc[-20:]).mean())
+        if dv20 <= 5_000_000:
+            continue
+        liquid_rows.append((sym, dv20))
+
+    liquid_rows.sort(key=lambda x: x[1], reverse=True)
+    top_liquid = [sym for sym, _ in liquid_rows[:600]]
+
+    mom_rows = []
+    lowvol_rows = []
+    for sym in top_liquid:
+        if quality_meta is not None:
+            q = quality_meta.get(sym)
+            if not q:
+                continue
+            if q["roe"] <= 0 or q["gm"] <= 0 or q["de"] < 0 or q["de"] > 3.0 or q["mcap"] <= 500_000_000:
+                continue
+
+        s = close_df[sym].dropna()
+        p_old = float(s.iloc[-252])
+        p_6m = float(s.iloc[-126])
+        p_1m = float(s.iloc[-21])
+        if p_old <= 0 or p_6m <= 0 or p_1m <= 0:
+            continue
+
+        rets_all = s.iloc[-252:].pct_change().dropna()
+        rets_60 = s.iloc[-61:].pct_change().dropna()
+        if len(rets_all) < 200 or len(rets_60) < 40:
+            continue
+
+        vol252 = float(np.std(rets_all)) * np.sqrt(252.0)
+        vol60 = float(np.std(rets_60)) * np.sqrt(252.0)
+        if vol60 <= 1e-6 or vol252 <= 1e-6:
+            continue
+
+        mom_12_1 = (p_1m / p_old) - 1.0
+        mom_6_1 = (p_1m / p_6m) - 1.0
+        mom_rows.append((sym, mom_12_1 / vol60, mom_6_1 / vol60))
+
+        if quality_meta is None or (quality_meta[sym]["mcap"] > 10_000_000_000 and quality_meta[sym]["de"] <= 2.0):
+            lowvol_rows.append((sym, vol252))
+
+    mom_ranked: List[str] = []
+    if len(mom_rows) >= TOP_N:
+        arr = np.array([[r[1], r[2]] for r in mom_rows], dtype=float)
+        comp = 0.5 * _winsorized_z(arr[:, 0]) + 0.5 * _winsorized_z(arr[:, 1])
+        ranked_m = sorted(
+            [(mom_rows[i][0], float(comp[i])) for i in range(len(mom_rows))],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        mom_ranked = [s for s, _ in ranked_m[:HOLD_BUFFER_N]]
+
+    lowvol_rows.sort(key=lambda x: x[1])
+    lowvol_ranked = [s for s, _ in lowvol_rows[:HOLD_BUFFER_N]]
+    return mom_ranked, lowvol_ranked, top_liquid
+
+
+def select_with_buffer(ranked: List[str], held: List[str], top_n: int = TOP_N, buffer_n: int = HOLD_BUFFER_N) -> List[str]:
+    """Keep existing holdings inside top `buffer_n`, then fill remaining slots up to `top_n`."""
+    buf = set(ranked[:buffer_n])
+    kept = [s for s in held if s in buf]
+    candidates = [s for s in ranked if s not in kept]
+    return (kept + candidates)[:top_n]
+
+
+def compute_rebalance_orders(
+    selected: List[str],
+    positions: Dict[str, float],
+    prices: Dict[str, float],
+    equity: float,
+    settled_cash: float,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Compute whole-share sell/trim orders first, then buy orders capped within settled cash buffer.
+    Returns (sell_orders, buy_orders).
+    """
+    if equity <= 0 or not selected:
+        return [], []
+    target_w = MAX_GROSS_EXPOSURE / len(selected)
+    selected_set = set(selected)
+
+    sells: List[Dict[str, Any]] = []
+    for sym, qty in positions.items():
+        if sym == "SPY" or qty <= 0:
+            continue
+        px = prices.get(sym, 0.0)
+        if px <= 0:
+            continue
+        if sym not in selected_set:
+            sells.append({"symbol": sym, "side": "sell", "quantity": int(qty), "price_hint": px})
+        else:
+            cur_w = (qty * px) / equity
+            if cur_w > target_w + 0.008:
+                excess_shares = int((cur_w - target_w) * equity // px)
+                if excess_shares > 0:
+                    sells.append({"symbol": sym, "side": "sell", "quantity": excess_shares, "price_hint": px})
+
+    if sells:
+        return sells, []
+
+    avail_cash = max(0.0, settled_cash - CASH_BUFFER_PCT * equity)
+    desired_buys: List[Tuple[str, float, float]] = []
+    total_buy_dollars = 0.0
+    for sym in selected:
+        px = prices.get(sym, 0.0)
+        if px <= 0:
+            continue
+        cur_qty = positions.get(sym, 0.0)
+        cur_val = cur_qty * px
+        cur_w = cur_val / equity
+        if target_w - cur_w > 0.015:
+            needed = max(0.0, target_w * equity - cur_val)
+            desired_buys.append((sym, px, needed))
+            total_buy_dollars += needed
+
+    scale = min(1.0, avail_cash / total_buy_dollars) if total_buy_dollars > 0 else 0.0
+    buys: List[Dict[str, Any]] = []
+    for sym, px, needed in desired_buys:
+        qty = int((needed * scale) // px)
+        if qty > 0:
+            buys.append({"symbol": sym, "side": "buy", "quantity": qty, "price_hint": px})
+    return [], buys
+
+
+def _download_panels(tickers: List[str], period: str = "400d") -> Tuple[pd.DataFrame, pd.DataFrame]:
+    all_syms = sorted(set(tickers + ["SPY"]))
+    close_frames = []
+    vol_frames = []
+    chunk_size = 200
+    for i in range(0, len(all_syms), chunk_size):
+        chunk = all_syms[i : i + chunk_size]
+        raw = yf.download(chunk, period=period, interval="1d", auto_adjust=True, progress=False, threads=True)
+        if raw.empty:
+            continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            close_frames.append(raw["Close"])
+            vol_frames.append(raw["Volume"])
+        else:
+            sym = chunk[0]
+            close_frames.append(raw[["Close"]].rename(columns={"Close": sym}))
+            vol_frames.append(raw[["Volume"]].rename(columns={"Volume": sym}))
+    if not close_frames:
+        return pd.DataFrame(), pd.DataFrame()
+    closes = pd.concat(close_frames, axis=1).loc[:, ~pd.concat(close_frames, axis=1).columns.duplicated()]
+    vols = pd.concat(vol_frames, axis=1).loc[:, ~pd.concat(vol_frames, axis=1).columns.duplicated()]
+    return closes, vols
+
+
+def _load_state() -> Dict[str, Any]:
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": None,
+        "last_session_date": None,
+        "risk_off": False,
+        "rebal_pending": False,
+        "mom_ranked": [],
+        "lowvol_ranked": [],
+        "fundamentals_ym": None,
+        "fundamentals_cache": {},
+        "hwm": 0.0,
+    }
+
+
+def _save_state(state: Dict[str, Any]) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def _append_csv(path: str, fieldnames: List[str], row: Dict[str, Any]) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    exists = os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not exists:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: bool = False) -> Dict[str, Any]:
+    load_dotenv()
+    api_key = os.getenv("PAPER_API_KEY") or os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_KEY") or ""
+    api_secret = os.getenv("PAPER_API_SECRET") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_SECRET") or ""
+
+    broker = AlpacaBrokerAdapter(api_key=api_key, api_secret=api_secret, base_url=PAPER_BASE_URL)
+    executor = AlpacaExecutionAdapter(api_key=api_key, api_secret=api_secret, base_url=PAPER_BASE_URL)
+
+    connected = broker.is_connected() if (api_key and api_key != "mock") else False
+    if not dry_run and not connected:
+        raise RuntimeError("Fail-Closed: Alpaca Paper authentication failed (401/unreachable). Update PAPER_API_KEY/PAPER_API_SECRET.")
+
+    if connected:
+        clock = broker.get_market_clock() or {}
+        if not dry_run and not force and not clock.get("is_open", False):
+            print("US market is closed on Alpaca clock; skipping live paper orders (use --force or --dry-run).")
+            return {"status": "MARKET_CLOSED"}
+        acct = broker.get_account_details()
+        equity = float(acct["equity"])
+        settled_cash = float(acct["cash"])
+        positions = broker.get_positions()
+    else:
+        equity = 100000.0
+        settled_cash = 100000.0
+        positions = {}
+
+    state = _load_state()
+    now_utc = datetime.now(timezone.utc)
+    cur_ym = f"{now_utc.year:04d}-{now_utc.month:02d}"
+    session_date = now_utc.strftime("%Y-%m-%d")
+
+    tickers = load_active_us_universe()
+    closes, vols = _download_panels(tickers)
+    if closes.empty or "SPY" not in closes.columns:
+        raise RuntimeError("Fail-Closed: Failed to download US equity panels from yfinance.")
+
+    new_risk_off = evaluate_spy_regime(closes["SPY"], prev_risk_off=bool(state.get("risk_off", False)))
+    if new_risk_off != state.get("risk_off", False):
+        state["risk_off"] = new_risk_off
+        state["rebal_pending"] = True
+
+    if state.get("last_rebal_ym") != cur_ym or not state.get("mom_ranked"):
+        # Pre-rank price momentum/low-vol without fundamentals first to bound Yahoo .info queries
+        pre_mom, pre_lv, _ = compute_qc_long6_rankings(closes, vols, quality_meta=None)
+        if skip_fundamentals:
+            quality_meta = None
+        else:
+            if state.get("fundamentals_ym") != cur_ym:
+                state["fundamentals_cache"] = {}
+                state["fundamentals_ym"] = cur_ym
+            candidates = list(dict.fromkeys(pre_mom + pre_lv + list(positions.keys())))
+            state["fundamentals_cache"] = fetch_yfinance_quality(candidates, state.get("fundamentals_cache", {}))
+            quality_meta = state["fundamentals_cache"]
+
+        mom_ranked, lowvol_ranked, _ = compute_qc_long6_rankings(closes, vols, quality_meta=quality_meta)
+        if mom_ranked:
+            state["mom_ranked"] = mom_ranked
+        if lowvol_ranked:
+            state["lowvol_ranked"] = lowvol_ranked
+        state["last_rebal_ym"] = cur_ym
+        state["rebal_pending"] = True
+
+    mode = "LOWVOL" if state.get("risk_off") else "MOM"
+    ranked = state["lowvol_ranked"] if (state.get("risk_off") and state.get("lowvol_ranked")) else state["mom_ranked"]
+    held = [s for s, q in positions.items() if q > 0 and s != "SPY"]
+    selected = select_with_buffer(ranked, held)
+
+    prices = {sym: float(closes[sym].dropna().iloc[-1]) for sym in set(selected + held) if sym in closes.columns and not closes[sym].dropna().empty}
+    sells, buys = compute_rebalance_orders(selected, positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
+
+    executed_orders = []
+    if not dry_run and (sells or buys):
+        broker.cancel_pending_buy_orders()
+        for order in sells + buys:
+            res = executor.submit_order(order)
+            executed_orders.append({**order, **res})
+            _append_csv(
+                TRADES_CSV,
+                ["timestamp", "session_date", "mode", "symbol", "side", "quantity", "price_hint", "status", "order_id"],
+                {
+                    "timestamp": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
+                    "session_date": session_date,
+                    "mode": mode,
+                    "symbol": order["symbol"],
+                    "side": order["side"],
+                    "quantity": order["quantity"],
+                    "price_hint": round(order["price_hint"], 4),
+                    "status": res.get("status", "UNKNOWN"),
+                    "order_id": res.get("order_id", ""),
+                },
+            )
+        if not sells:
+            state["rebal_pending"] = False
+    elif dry_run and not sells:
+        state["rebal_pending"] = False
+
+    hwm = max(float(state.get("hwm", 0.0)), equity)
+    dd_pct = ((equity / hwm) - 1.0) * 100.0 if hwm > 0 else 0.0
+    state["hwm"] = hwm
+    state["last_session_date"] = session_date
+    _save_state(state)
+
+    _append_csv(
+        EQUITY_LOG_CSV,
+        ["timestamp", "session_date", "mode", "equity", "cash", "hwm", "drawdown_pct", "positions_count", "selected_top10", "orders_count"],
+        {
+            "timestamp": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
+            "session_date": session_date,
+            "mode": mode,
+            "equity": round(equity, 2),
+            "cash": round(settled_cash, 2),
+            "hwm": round(hwm, 2),
+            "drawdown_pct": round(dd_pct, 2),
+            "positions_count": len(held),
+            "selected_top10": "|".join(selected),
+            "orders_count": len(sells) + len(buys),
+        },
+    )
+
+    summary = {
+        "status": "DRY_RUN" if dry_run else "EXECUTED",
+        "connected_alpaca": connected,
+        "mode": mode,
+        "equity": equity,
+        "settled_cash": settled_cash,
+        "selected": selected,
+        "planned_sells": len(sells),
+        "planned_buys": len(buys),
+        "executed_orders": executed_orders,
+    }
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run QC_US_LONG6 on Alpaca Paper")
+    parser.add_argument("--dry-run", action="store_true", help="Compute signals without submitting orders")
+    parser.add_argument("--force", action="store_true", help="Run even if Alpaca market clock reports closed")
+    parser.add_argument("--skip-fundamentals", action="store_true", help="Skip Yahoo fundamental info fetch")
+    args = parser.parse_args()
+    run_cycle(dry_run=args.dry_run, force=args.force, skip_fundamentals=args.skip_fundamentals)
+
+
+if __name__ == "__main__":
+    main()

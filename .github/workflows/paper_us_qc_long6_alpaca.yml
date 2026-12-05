@@ -1,0 +1,104 @@
+name: "US QC_US_LONG6 Alpaca Paper Trading"
+
+concurrency:
+  group: paper-us-qc-long6
+  cancel-in-progress: false
+
+on:
+  schedule:
+    # 15:05 UTC Monday-Friday (10:05 ET EST / 11:05 ET EDT — inside regular US market hours)
+    - cron: '5 15 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run dry-run without placing orders'
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: 'Bypass market-closed clock guard'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  us-qc-long6-alpaca:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: "Checkout Repository (main branch)"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "Set up Python 3.12"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: "Install Dependencies"
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance pandas numpy requests python-dotenv
+
+      - name: "Restore US QC_US_LONG6 State from state-shadow-us Branch"
+        run: |
+          mkdir -p trading_system/data
+          git fetch origin +refs/heads/state-shadow-us:refs/remotes/origin/state-shadow-us 2>/dev/null || true
+          if git show-ref --verify --quiet refs/remotes/origin/state-shadow-us; then
+            for f in \
+              trading_system/data/us_qc_long6_state.json \
+              trading_system/data/us_qc_long6_trades.csv \
+              trading_system/data/us_qc_long6_equity_log.csv; do
+              git checkout origin/state-shadow-us -- "$f" 2>/dev/null && echo "  Restored $f" || echo "  $f initializing fresh"
+            done
+          fi
+
+      - name: "Run QC_US_LONG6 Alpaca Paper Cycle"
+        env:
+          PYTHONPATH: .
+          PAPER_API_KEY: ${{ secrets.PAPER_API_KEY }}
+          PAPER_API_SECRET: ${{ secrets.PAPER_API_SECRET }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          ARGS=""
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            ARGS="$ARGS --force"
+          fi
+          python trading_system/scripts/run_us_qc_long6_alpaca.py $ARGS
+
+      - name: "Persist State to state-shadow-us Branch"
+        if: always()
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          mkdir -p /tmp/us_state_repo
+          if git clone --depth 1 --branch state-shadow-us https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git /tmp/us_state_repo 2>/dev/null; then
+            echo "Cloned existing state-shadow-us branch."
+          else
+            cd /tmp/us_state_repo
+            git init
+            git checkout -b state-shadow-us
+            git remote add origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+          fi
+          cd /tmp/us_state_repo
+          mkdir -p trading_system/data
+          for f in us_qc_long6_state.json us_qc_long6_trades.csv us_qc_long6_equity_log.csv; do
+            if [ -f "${{ github.workspace }}/trading_system/data/$f" ]; then
+              cp "${{ github.workspace }}/trading_system/data/$f" "trading_system/data/$f"
+            fi
+          done
+          git add trading_system/data/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(us-qc-long6): persist daily Alpaca paper state [skip ci]"
+            git push origin state-shadow-us
+          else
+            echo "No state changes to commit."
+          fi
