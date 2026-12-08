@@ -396,6 +396,8 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
     ranked = state["lowvol_ranked"] if (state.get("risk_off") and state.get("lowvol_ranked")) else state["mom_ranked"]
     held = [s for s, q in positions.items() if q > 0 and s != "SPY"]
     selected = select_with_buffer(ranked, held)
+    if selected and not held:
+        state["rebal_pending"] = True
 
     prices = {sym: float(closes[sym].dropna().iloc[-1]) for sym in set(selected + held) if sym in closes.columns and not closes[sym].dropna().empty}
     sells, buys = compute_rebalance_orders(selected, positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
@@ -423,8 +425,7 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
             )
         if not sells:
             state["rebal_pending"] = False
-    elif dry_run and not sells:
-        state["rebal_pending"] = False
+    # Never clear rebal_pending during --dry-run (would block the next live run)
 
     hwm = max(float(state.get("hwm", 0.0)), equity)
     dd_pct = ((equity / hwm) - 1.0) * 100.0 if hwm > 0 else 0.0
