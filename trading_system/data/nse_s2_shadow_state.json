@@ -115,7 +115,7 @@
   "radar_summary": "BULL_TRENDING (^NSEI 25648 vs 200-SMA 24005, 20D Vol 18.5%, MaxExp 100%)",
   "last_bar_date": "2026-12-03",
   "days_shadowed": 5,
-  "last_updated": "2026-12-04T19:36:37.126563+00:00",
+  "last_updated": "2026-12-08T00:19:46.611230+00:00",
   "is_stale": true,
-  "stale_reason": "STALE_SESSION: NSE S2 shadow bar 2026-12-03 < expected 2026-12-04"
+  "stale_reason": "STALE_SESSION: NSE S2 shadow bar 2026-12-04 < expected 2026-12-07"
 }
