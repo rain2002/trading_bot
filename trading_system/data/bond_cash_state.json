@@ -5,26 +5,26 @@
   "strategy_id": "B0",
   "incubation_start_date": "2026-11-15T01:44:13.726023+00:00",
   "incubation_target_weeks": 13,
-  "days_incubated": 23,
+  "days_incubated": 24,
   "initial_capital": 20000.0,
-  "cash": 53.96,
+  "cash": 58.48,
   "positions": {
     "LIQUIDBEES.NS": {
       "shares": 20,
       "entry_price": 999.9995000000001,
       "entry_date": "2026-11-15",
-      "last_price": 999.99
+      "last_price": 1000.0
     }
   },
-  "nav": 20053.76,
-  "hwm": 20053.76,
+  "nav": 20058.48,
+  "hwm": 20058.48,
   "current_drawdown_pct": 0.0,
   "max_drawdown_pct": -0.07,
   "max_duration_scale": 1.0,
-  "last_run_timestamp": "2026-12-08T22:04:12.607346+00:00",
+  "last_run_timestamp": "2026-12-10T01:06:24.893499+00:00",
   "last_rebalance_date": "2026-11-19T19:09:40.053606+00:00",
-  "last_bar_date": "2026-12-08",
+  "last_bar_date": "2026-12-09",
   "status": "HEALTHY_ACTIVE",
-  "total_carry_earned": 67.64,
-  "last_carry_date": "2026-12-08"
+  "total_carry_earned": 72.16,
+  "last_carry_date": "2026-12-09"
 }
