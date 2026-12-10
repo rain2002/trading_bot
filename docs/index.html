@@ -630,11 +630,11 @@
         </header>
 
         <!-- PRIMARY STATUS STRIP (OK / STALE / DATA FAULT / HALTED) -->
-        <section class="status-strip status-ok" aria-label="Fund Telemetry Operational Status">
+        <section class="status-strip status-stale" aria-label="Fund Telemetry Operational Status">
             <div class="status-badge-main">
                 <span>STATUS:</span>
-                <span>[OK]</span>
-                <span style="font-size: 0.85rem; font-weight: normal; margin-left: 6px;">(AUTONOMOUS TRADING OPERATION NOMINAL)</span>
+                <span>[STALE]</span>
+                <span style="font-size: 0.85rem; font-weight: normal; margin-left: 6px;">(TELEMETRY AGE (17d) EXCEEDS 3-DAY LIMIT)</span>
             </div>
             <div class="status-telemetry">
                 <span>LAST SESSION: <strong class="text-amber">2026-12-08</strong></span>
@@ -660,7 +660,7 @@
                     <span class="badge-pass">DAY 23 OF 91 (25.3%)</span>
                 </div>
                 <div class="ascii-bar-row">
-                    PROGRESS: <span class="text-amber">[██████░░░░░░░░░░░░░░░░░░]</span>
+                    PROGRESS: <span class="text-amber">[██░░░░░░░░░░░░░░░░░░░░░░]</span>
                 </div>
                 <ul class="criteria-list">
                     <li>
@@ -750,7 +750,7 @@
                     <div class="metric-number text-alert">
                         -0.94%
                     </div>
-                    <div class="metric-sub">Max Recorded Drawdown: -2.83%</div>
+                    <div class="metric-sub">Max Recorded Drawdown: -2.23%</div>
                 </div>
                 <div class="metric-box">
                     <div class="metric-title">Total Issued Units</div>
@@ -978,8 +978,8 @@
             <!-- Pod A: US Momentum Shadow -->
             <div class="terminal-card" style="margin-bottom: 16px;">
                 <div class="card-header">
-                    <span>Pod A: US Non-ETF Equities Research (S&amp;P 500 Shadow Retired &bull; S&amp;P 1500 Audit) &bull; Capital: $0.00</span>
-                    <span class="badge-shadow">[RETIRED - S&P 500 DECOMMISSIONED / WIDER US FAILED GATE A] &bull; ZERO FUND CAPITAL</span>
+                    <span>Pod A: US Non-ETF Equities (QC_US_LONG6 Alpaca Paper &bull; Equity: $100,000.00)</span>
+                    <span class="badge-shadow">ALPACA PAPER LIVE &bull; MOM &bull; $100,000.00 (DD 0.00%)</span>
                 </div>
                 <div class="table-scroll">
                     <table>
@@ -998,13 +998,114 @@
                         <tbody>
                             
         <tr>
-            <td colspan="8" class="nodata-cell">
-                S&amp;P 500 SHADOW WORKFLOWS RETIRED &bull; WIDER US S&amp;P 1500 NON-ETF GATE A: FAIL
-                (Best W1_LOW_VOL_TREND: +6.13% CAGR, Yahoo Delisting Attrition: +47.48%)
-                &bull; HOLDOUT SEALED &bull; $0 CAPITAL DEPLOYED
-            </td>
+            <td><strong>SN</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
         </tr>
-    
+
+        <tr>
+            <td><strong>LFST</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>TRV</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>RGA</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>MANH</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>PAYC</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>BDX</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>TGT</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>VEEV</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
+
+        <tr>
+            <td><strong>ELF</strong></td>
+            <td>QC_US_LONG6 (MOM)</td>
+            <td>9.4% Target</td>
+            <td>Alpaca Paper</td>
+            <td>Top-10 / Buf-20</td>
+            <td>$9,400.00</td>
+            <td>2026-12-08</td>
+            <td><span class="badge-live">ALPACA PAPER</span></td>
+        </tr>
                         </tbody>
                     </table>
                 </div>

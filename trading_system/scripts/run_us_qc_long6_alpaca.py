@@ -342,14 +342,13 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
 
     if connected:
         clock = broker.get_market_clock() or {}
-        if not dry_run and not force and not clock.get("is_open", False):
-            print("US market is closed on Alpaca clock; skipping live paper orders (use --force or --dry-run).")
-            return {"status": "MARKET_CLOSED"}
+        market_open = bool(clock.get("is_open", False))
         acct = broker.get_account_details()
         equity = float(acct["equity"])
         settled_cash = float(acct["cash"])
         positions = broker.get_positions()
     else:
+        market_open = False
         equity = 100000.0
         settled_cash = 100000.0
         positions = {}
@@ -453,6 +452,7 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
     summary = {
         "status": "DRY_RUN" if dry_run else "EXECUTED",
         "connected_alpaca": connected,
+        "market_open": market_open,
         "mode": mode,
         "equity": equity,
         "settled_cash": settled_cash,
