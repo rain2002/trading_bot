@@ -939,9 +939,9 @@ if is_india_mode:
 else:
     st.sidebar.markdown("""
     <div style='background:#140F09; border:1px solid #2B1D0B; border-left:3px solid #F59E0B; border-radius:2px; padding:10px 12px; margin-bottom:14px; font-family:"IBM Plex Mono",monospace;'>
-        <div style='color:#F59E0B; font-weight:700; font-size:0.75rem; letter-spacing:0.05em;'>🇺🇸 US MOMENTUM // ALPACA SHADOW (ACTIVE 2-PHASE)</div>
-        <div style='color:#A8824B; font-size:0.68rem; margin-top:2px;'>Exploratory shadow tracking (in-sample 8-slot, 4x ATR trail). Zero fund capital.</div>
-        <div style='color:#10B981; font-size:0.66rem; margin-top:3px;'>Autonomous schedule: 09:30 EST Open Fills + 16:15 EST Close Scan on Alpaca Paper.</div>
+        <div style='color:#F59E0B; font-weight:700; font-size:0.75rem; letter-spacing:0.05em;'>🇺🇸 US QC_US_LONG6 // ALPACA PAPER</div>
+        <div style='color:#A8824B; font-size:0.68rem; margin-top:2px;'>Dual-Mode Top-10 Quality-Momentum (MOM) / Low-Vol Large-Cap (LOWVOL), 94% max equity.</div>
+        <div style='color:#10B981; font-size:0.66rem; margin-top:3px;'>Autonomous schedule: 23:19 UTC Mon–Fri EOD on Alpaca Paper.</div>
     </div>
     """, unsafe_allow_html=True)
 
