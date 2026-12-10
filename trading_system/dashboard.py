@@ -4,8 +4,8 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT_DIR)
 
 from dotenv import load_dotenv
-load_dotenv(os.path.join(ROOT_DIR, ".env"))
-load_dotenv()
+load_dotenv(os.path.join(ROOT_DIR, ".env"), override=True)
+load_dotenv(override=True)
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -945,8 +945,9 @@ else:
     </div>
     """, unsafe_allow_html=True)
 
-    api_key = settings.PAPER_API_KEY
-    api_secret = settings.PAPER_API_SECRET
+    load_dotenv(os.path.join(ROOT_DIR, ".env"), override=True)
+    api_key = os.getenv("PAPER_API_KEY") or settings.PAPER_API_KEY
+    api_secret = os.getenv("PAPER_API_SECRET") or settings.PAPER_API_SECRET
 
     if not api_key or not api_secret:
         broker = AlpacaBrokerAdapter(api_key="mock", api_secret="mock")
