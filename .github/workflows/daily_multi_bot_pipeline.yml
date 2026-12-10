@@ -25,8 +25,8 @@ concurrency:
 
 on:
   schedule:
-    # 16:13 IST (10:43 UTC) Monday through Friday - uncrowded minute to minimize GitHub runner queue lag
-    - cron: '43 10 * * 1-5'
+    # 18:17 UTC Monday-Friday (23:47 IST — off-peak same-UTC-day EOD post-NSE close)
+    - cron: '17 18 * * 1-5'
   workflow_dispatch:
 
 jobs:

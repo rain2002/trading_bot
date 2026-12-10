@@ -6,8 +6,8 @@ concurrency:
 
 on:
   schedule:
-    # 14:37 UTC Monday-Friday (09:37 ET EST / 10:37 ET EDT — uncrowded early-open slot with headroom for GH runner lag)
-    - cron: '37 14 * * 1-5'
+    # 23:19 UTC Monday-Friday (18:19 ET EST / 17:19 CST — off-peak EOD post-US close)
+    - cron: '19 23 * * 1-5'
   workflow_dispatch:
     inputs:
       dry_run:
