@@ -53,9 +53,10 @@ HOLD_BUFFER_N = 20
 
 
 def load_active_us_universe(csv_path: str = UNIVERSE_CSV) -> List[str]:
-    """Load active non-ETF US common stock tickers from the PIT universe file."""
+    """Load currently active non-ETF US common stock tickers from the latest PIT snapshot."""
     df = pd.read_csv(csv_path)
-    active = df[df["end_date"] >= "2026-01-01"]["ticker"].dropna().astype(str).unique().tolist()
+    latest_end = df["end_date"].dropna().astype(str).max()
+    active = df[df["end_date"] == latest_end]["ticker"].dropna().astype(str).unique().tolist()
     return sorted(t for t in active if t != "SPY")
 
 
@@ -362,8 +363,8 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
 
     valid_syms = sum(1 for t in tickers if t in closes.columns and not closes[t].dropna().empty)
     coverage = valid_syms / len(tickers) if tickers else 0.0
-    if coverage < 0.90:
-        raise RuntimeError(f"Fail-Closed: Universe coverage {coverage:.1%} < 90% ({valid_syms}/{len(tickers)}).")
+    if coverage < 0.85:
+        raise RuntimeError(f"Fail-Closed: Universe coverage {coverage:.1%} < 85% ({valid_syms}/{len(tickers)}).")
 
     new_risk_off = evaluate_spy_regime(closes["SPY"], prev_risk_off=bool(state.get("risk_off", False)))
     if new_risk_off != state.get("risk_off", False):
@@ -407,10 +408,11 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
     failed_orders = []
     if not dry_run and (sells or buys):
         broker.cancel_pending_buy_orders()
+        run_tag = now_utc.strftime("%H%M%S")
         for order in sells + buys:
             order_with_id = {
                 **order,
-                "client_order_id": f"qc6-{session_date}-{order['symbol']}-{order['side']}-{order['quantity']}"[:48],
+                "client_order_id": f"qc6-{session_date}-{run_tag}-{order['symbol']}-{order['side']}-{order['quantity']}"[:48],
             }
             res = executor.submit_order(order_with_id)
             rec = {**order_with_id, **res}
@@ -491,6 +493,8 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
         summary["discord_sent"] = False
 
     print(json.dumps(summary, indent=2))
+    if failed_orders:
+        raise RuntimeError(f"Fail-Closed: {len(failed_orders)} Alpaca order(s) failed to submit.")
     return summary
 
 

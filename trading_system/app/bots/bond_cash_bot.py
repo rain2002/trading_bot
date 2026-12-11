@@ -400,6 +400,15 @@ class BondCashPaperRunner:
                 if latest_bar_date is None or bar_date_str > latest_bar_date:
                     latest_bar_date = bar_date_str
 
+                # Guard against intraday runs before NSE EOD settles (15:45 IST)
+                ist_offset = timedelta(hours=5, minutes=30)
+                now_ist = now_dt + ist_offset
+                bar_ist = bar_dt + ist_offset
+                if bar_ist.date() == now_ist.date() and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute < 45)):
+                    logger.error(f"Intraday bar rejected for {sym}: {bar_ist.date()} fetched at {now_ist.strftime('%H:%M')} IST (< 15:45 IST).")
+                    stale_or_missing.append(f"{sym} (INTRADAY_BEFORE_1545_IST)")
+                    continue
+
                 days_old = (now_dt - bar_dt).days
                 if days_old > MAX_PRICE_STALENESS_DAYS:
                     logger.error(f"Stale quote detected for {sym}: Bar date {bar_dt.date()} is {days_old} days old!")

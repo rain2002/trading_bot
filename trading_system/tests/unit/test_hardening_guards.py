@@ -1,0 +1,139 @@
+import json
+from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+from trading_system.scripts import run_us_qc_long6_alpaca as us_runner
+
+
+def test_etf_and_bond_load_state_raise_on_corrupt_json(tmp_path):
+    etf_state = tmp_path / "etf_state.json"
+    etf_state.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        ETFGoldsPaperRunner(
+            state_file=str(etf_state),
+            trades_file=str(tmp_path / "etf_trades.csv"),
+            equity_log_file=str(tmp_path / "etf_eq.csv"),
+        )
+
+    bond_state = tmp_path / "bond_state.json"
+    bond_state.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        BondCashPaperRunner(
+            state_file=str(bond_state),
+            trades_file=str(tmp_path / "bond_trades.csv"),
+            equity_log_file=str(tmp_path / "bond_eq.csv"),
+        )
+
+
+def test_etf_and_bond_intraday_guard_before_1545_ist(tmp_path):
+    # 09:00 UTC == 14:30 IST (< 15:45 IST) with today's bar -> rejected
+    fake_now_utc = datetime(2026, 12, 10, 9, 0, 0, tzinfo=timezone.utc)
+    hist_df = pd.DataFrame(
+        {"Close": [100.0]},
+        index=pd.DatetimeIndex([pd.Timestamp("2026-12-10 09:00:00", tz="UTC")]),
+    )
+
+    class FakeTicker:
+        def __init__(self, sym):
+            self.fast_info = MagicMock(last_price=100.0)
+
+        def history(self, period="10d"):
+            return hist_df
+
+    etf_bot = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    bond_bot = BondCashPaperRunner(
+        state_file=str(tmp_path / "bond_state.json"),
+        trades_file=str(tmp_path / "bond_trades.csv"),
+        equity_log_file=str(tmp_path / "bond_eq.csv"),
+    )
+
+    with patch("trading_system.app.bots.etf_gold_bot.yf.Ticker", FakeTicker), \
+         patch("trading_system.app.bots.etf_gold_bot.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now_utc
+        quotes, stale = etf_bot.fetch_current_quotes(["GOLDBEES.NS"])
+        assert quotes == {}
+        assert any("INTRADAY_BEFORE_1545_IST" in s for s in stale)
+
+    with patch("trading_system.app.bots.bond_cash_bot.yf.Ticker", FakeTicker), \
+         patch("trading_system.app.bots.bond_cash_bot.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now_utc
+        _, quotes, stale = bond_bot.fetch_market_data(lookback_days=10)
+        assert quotes == {}
+        assert any("INTRADAY_BEFORE_1545_IST" in s for s in stale)
+
+
+def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(us_runner, "STATE_FILE", str(tmp_path / "us_state.json"))
+    monkeypatch.setattr(us_runner, "TRADES_CSV", str(tmp_path / "us_trades.csv"))
+    monkeypatch.setattr(us_runner, "EQUITY_LOG_CSV", str(tmp_path / "us_eq.csv"))
+
+    # 1. Coverage < 85% raises Fail-Closed
+    dates = pd.bdate_range("2025-01-01", periods=260)
+    small_close = pd.DataFrame({"SPY": np.linspace(400, 500, 260), "AAPL": np.linspace(150, 200, 260)}, index=dates)
+    small_vol = pd.DataFrame({"SPY": np.full(260, 1e6), "AAPL": np.full(260, 1e6)}, index=dates)
+    with patch.object(us_runner, "load_active_us_universe", return_value=["AAPL", "MSFT", "NVDA", "GOOG"]), \
+         patch.object(us_runner, "_download_panels", return_value=(small_close, small_vol)):
+        with pytest.raises(RuntimeError, match="Universe coverage"):
+            us_runner.run_cycle(dry_run=True, skip_fundamentals=True)
+
+    # Build 20 valid tickers for dry_run & partial failure tests
+    tickers = [f"STK{i:02d}" for i in range(20)]
+    rng = np.random.default_rng(7)
+    close_data = {"SPY": np.linspace(400, 500, 260)}
+    vol_data = {"SPY": np.full(260, 1e6)}
+    for i, sym in enumerate(tickers):
+        close_data[sym] = 50.0 * np.cumprod(1.0 + rng.normal(0.0005 + i * 0.0001, 0.01, size=260))
+        vol_data[sym] = np.full(260, 1_000_000.0)
+    full_close = pd.DataFrame(close_data, index=dates)
+    full_vol = pd.DataFrame(vol_data, index=dates)
+
+    # 2. Dry run does NOT write state or equity log
+    with patch.object(us_runner, "load_active_us_universe", return_value=tickers), \
+         patch.object(us_runner, "_download_panels", return_value=(full_close, full_vol)):
+        res = us_runner.run_cycle(dry_run=True, skip_fundamentals=True)
+        assert res["status"] == "DRY_RUN"
+        assert not (tmp_path / "us_state.json").exists()
+        assert not (tmp_path / "us_eq.csv").exists()
+
+    # 3. Partial order failure keeps rebal_pending=True, passes timestamped client_order_id, and raises
+    submitted_ids = []
+
+    class FakeBroker:
+        def __init__(self, **kwargs): pass
+        def is_connected(self): return True
+        def get_account_details(self): return {"equity": 100000.0, "cash": 100000.0}
+        def get_positions(self): return {}
+        def cancel_pending_buy_orders(self): return 0
+
+    class FakeExec:
+        def __init__(self, **kwargs):
+            self.calls = 0
+        def submit_order(self, order):
+            self.calls += 1
+            submitted_ids.append(order.get("client_order_id", ""))
+            if self.calls == 1:
+                return {"status": "REJECTED", "error": "simulated reject"}
+            return {"status": "SUBMITTED", "order_id": f"ord-{self.calls}"}
+
+    with patch.object(us_runner, "AlpacaBrokerAdapter", FakeBroker), \
+         patch.object(us_runner, "AlpacaExecutionAdapter", FakeExec), \
+         patch.object(us_runner, "load_active_us_universe", return_value=tickers), \
+         patch.object(us_runner, "_download_panels", return_value=(full_close, full_vol)), \
+         patch.dict("os.environ", {"PAPER_API_KEY": "PKTEST", "PAPER_API_SECRET": "SECTEST"}):
+        with pytest.raises(RuntimeError, match="failed to submit"):
+            us_runner.run_cycle(dry_run=False, skip_fundamentals=True)
+
+    saved = json.loads((tmp_path / "us_state.json").read_text(encoding="utf-8"))
+    assert saved["rebal_pending"] is True
+    assert len(submitted_ids) == 10
+    assert all(cid.startswith("qc6-") and len(cid) <= 48 for cid in submitted_ids)
