@@ -15,11 +15,6 @@ on:
         required: false
         default: false
         type: boolean
-      force:
-        description: 'Bypass market-closed clock guard'
-        required: false
-        default: false
-        type: boolean
 
 jobs:
   us-qc-long6-alpaca:
@@ -70,9 +65,6 @@ jobs:
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi
-          if [ "${{ github.event.inputs.force }}" = "true" ]; then
-            ARGS="$ARGS --force"
-          fi
           python trading_system/scripts/run_us_qc_long6_alpaca.py $ARGS
 
       - name: "Persist State to state-shadow-us Branch"
@@ -102,4 +94,13 @@ jobs:
             git push origin state-shadow-us
           else
             echo "No state changes to commit."
+          fi
+
+      - name: "Notify Discord on US Workflow Failure"
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ -n "$DISCORD_WEBHOOK_URL" ]; then
+            python -c "import os, requests; requests.post(os.environ['DISCORD_WEBHOOK_URL'], json={'content': '🚨 **US QC_US_LONG6 Alpaca Paper Trading FAILED** (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})'}, timeout=10)"
           fi

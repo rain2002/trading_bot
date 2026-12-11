@@ -328,7 +328,7 @@ def _append_csv(path: str, fieldnames: List[str], row: Dict[str, Any]) -> None:
         writer.writerow(row)
 
 
-def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: bool = False) -> Dict[str, Any]:
+def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[str, Any]:
     load_dotenv()
     api_key = os.getenv("PAPER_API_KEY") or os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_KEY") or ""
     api_secret = os.getenv("PAPER_API_SECRET") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_SECRET") or ""
@@ -341,14 +341,11 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
         raise RuntimeError("Fail-Closed: Alpaca Paper authentication failed (401/unreachable). Update PAPER_API_KEY/PAPER_API_SECRET.")
 
     if connected:
-        clock = broker.get_market_clock() or {}
-        market_open = bool(clock.get("is_open", False))
         acct = broker.get_account_details()
         equity = float(acct["equity"])
         settled_cash = float(acct["cash"])
         positions = broker.get_positions()
     else:
-        market_open = False
         equity = 100000.0
         settled_cash = 100000.0
         positions = {}
@@ -362,6 +359,11 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
     closes, vols = _download_panels(tickers)
     if closes.empty or "SPY" not in closes.columns:
         raise RuntimeError("Fail-Closed: Failed to download US equity panels from yfinance.")
+
+    valid_syms = sum(1 for t in tickers if t in closes.columns and not closes[t].dropna().empty)
+    coverage = valid_syms / len(tickers) if tickers else 0.0
+    if coverage < 0.90:
+        raise RuntimeError(f"Fail-Closed: Universe coverage {coverage:.1%} < 90% ({valid_syms}/{len(tickers)}).")
 
     new_risk_off = evaluate_spy_regime(closes["SPY"], prev_risk_off=bool(state.get("risk_off", False)))
     if new_risk_off != state.get("risk_off", False):
@@ -402,11 +404,19 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
     sells, buys = compute_rebalance_orders(selected, positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
 
     executed_orders = []
+    failed_orders = []
     if not dry_run and (sells or buys):
         broker.cancel_pending_buy_orders()
         for order in sells + buys:
-            res = executor.submit_order(order)
-            executed_orders.append({**order, **res})
+            order_with_id = {
+                **order,
+                "client_order_id": f"qc6-{session_date}-{order['symbol']}-{order['side']}-{order['quantity']}"[:48],
+            }
+            res = executor.submit_order(order_with_id)
+            rec = {**order_with_id, **res}
+            executed_orders.append(rec)
+            if res.get("status") != "SUBMITTED":
+                failed_orders.append(rec)
             _append_csv(
                 TRADES_CSV,
                 ["timestamp", "session_date", "mode", "symbol", "side", "quantity", "price_hint", "status", "order_id"],
@@ -422,37 +432,39 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
                     "order_id": res.get("order_id", ""),
                 },
             )
-        if not sells:
+        if not sells and not failed_orders:
             state["rebal_pending"] = False
-    # Never clear rebal_pending during --dry-run (would block the next live run)
+    elif not dry_run and not sells and not buys:
+        state["rebal_pending"] = False
 
     hwm = max(float(state.get("hwm", 0.0)), equity)
     dd_pct = ((equity / hwm) - 1.0) * 100.0 if hwm > 0 else 0.0
-    state["hwm"] = hwm
-    state["last_session_date"] = session_date
-    _save_state(state)
+    if not dry_run:
+        state["hwm"] = hwm
+        state["last_session_date"] = session_date
+        _save_state(state)
 
-    _append_csv(
-        EQUITY_LOG_CSV,
-        ["timestamp", "session_date", "mode", "equity", "cash", "hwm", "drawdown_pct", "positions_count", "selected_top10", "orders_count"],
-        {
-            "timestamp": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
-            "session_date": session_date,
-            "mode": mode,
-            "equity": round(equity, 2),
-            "cash": round(settled_cash, 2),
-            "hwm": round(hwm, 2),
-            "drawdown_pct": round(dd_pct, 2),
-            "positions_count": len(held),
-            "selected_top10": "|".join(selected),
-            "orders_count": len(sells) + len(buys),
-        },
-    )
+        _append_csv(
+            EQUITY_LOG_CSV,
+            ["timestamp", "session_date", "mode", "equity", "cash", "hwm", "drawdown_pct", "positions_count", "selected_top10", "orders_count"],
+            {
+                "timestamp": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
+                "session_date": session_date,
+                "mode": mode,
+                "equity": round(equity, 2),
+                "cash": round(settled_cash, 2),
+                "hwm": round(hwm, 2),
+                "drawdown_pct": round(dd_pct, 2),
+                "positions_count": len(held),
+                "selected_top10": "|".join(selected),
+                "orders_count": len(sells) + len(buys),
+            },
+        )
 
     summary = {
-        "status": "DRY_RUN" if dry_run else "EXECUTED",
+        "status": "DRY_RUN" if dry_run else ("PARTIAL_FAILURE" if failed_orders else "EXECUTED"),
         "connected_alpaca": connected,
-        "market_open": market_open,
+        "universe_coverage": round(coverage, 4),
         "mode": mode,
         "equity": equity,
         "settled_cash": settled_cash,
@@ -460,17 +472,19 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
         "planned_sells": len(sells),
         "planned_buys": len(buys),
         "executed_orders": executed_orders,
+        "failed_orders": len(failed_orders),
     }
 
     webhook = os.getenv("DISCORD_WEBHOOK_URL")
     if webhook:
         notifier = QuantNotifier(discord_webhook_url=webhook)
+        alert_line = f"\n• **⚠️ Failed Orders:** `{len(failed_orders)}` (rebalance kept pending)" if failed_orders else ""
         msg = (
             f"**[US QC_US_LONG6 Alpaca Paper]** `{summary['status']}` ({session_date})\n"
-            f"• **Alpaca Connected:** `{connected}` | **Mode:** `{mode}`\n"
+            f"• **Alpaca Connected:** `{connected}` | **Mode:** `{mode}` | **Coverage:** `{coverage:.1%}`\n"
             f"• **Equity:** `${equity:,.2f}` | **Cash:** `${settled_cash:,.2f}` | **DD:** `{dd_pct:.2f}%`\n"
             f"• **Top 10 Selected:** `{', '.join(selected) if selected else 'None'}`\n"
-            f"• **Orders:** `{len(sells)} sells / {len(buys)} buys`"
+            f"• **Orders:** `{len(sells)} sells / {len(buys)} buys`{alert_line}"
         )
         summary["discord_sent"] = notifier.send_discord_message(msg)
     else:
@@ -482,11 +496,10 @@ def run_cycle(dry_run: bool = False, force: bool = False, skip_fundamentals: boo
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run QC_US_LONG6 on Alpaca Paper")
-    parser.add_argument("--dry-run", action="store_true", help="Compute signals without submitting orders")
-    parser.add_argument("--force", action="store_true", help="Run even if Alpaca market clock reports closed")
+    parser.add_argument("--dry-run", action="store_true", help="Compute signals without submitting orders or logging state")
     parser.add_argument("--skip-fundamentals", action="store_true", help="Skip Yahoo fundamental info fetch")
     args = parser.parse_args()
-    run_cycle(dry_run=args.dry_run, force=args.force, skip_fundamentals=args.skip_fundamentals)
+    run_cycle(dry_run=args.dry_run, skip_fundamentals=args.skip_fundamentals)
 
 
 if __name__ == "__main__":

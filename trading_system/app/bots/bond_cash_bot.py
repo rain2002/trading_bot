@@ -230,11 +230,8 @@ class BondCashPaperRunner:
 
     def _load_state(self) -> Dict[str, Any]:
         if os.path.exists(self.state_file):
-            try:
-                with open(self.state_file, "r") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.error(f"Error reading bond cash state file: {e}. Reinitializing clean state.")
+            with open(self.state_file, "r") as f:
+                return json.load(f)
 
         now_iso = datetime.now(timezone.utc).isoformat()
         strategy_id = getattr(self.strategy, "strategy_id", "B0")

@@ -56,8 +56,12 @@ jobs:
       - name: "Restore Paper State Artifacts from State Branch"
         run: |
           mkdir -p trading_system/data
-          git fetch origin +refs/heads/state:refs/remotes/origin/state 2>/dev/null || true
-          if git show-ref --verify --quiet refs/remotes/origin/state; then
+          set +e
+          git ls-remote --exit-code --heads origin state >/dev/null 2>&1
+          ls_rc=$?
+          set -e
+          if [ "$ls_rc" -eq 0 ]; then
+            git fetch origin +refs/heads/state:refs/remotes/origin/state
             echo "Restoring state files individually from origin/state branch..."
             for f in \
               trading_system/data/etf_gold_state.json \
@@ -69,15 +73,22 @@ jobs:
               trading_system/data/manager_state.json \
               trading_system/data/manager_equity_log.csv \
               trading_system/data/unitized_nav_ledger.json; do
-              git checkout origin/state -- "$f" 2>/dev/null && echo "  Restored $f" || echo "  $f not on state branch yet (first-time initialization)"
+              if git cat-file -e "origin/state:$f" 2>/dev/null; then
+                git checkout origin/state -- "$f" || { echo "FATAL: Failed to restore $f from origin/state"; exit 1; }
+                echo "  Restored $f"
+              else
+                echo "  $f not on origin/state yet"
+              fi
             done
             echo "State restoration step complete."
-          else
+          elif [ "$ls_rc" -eq 2 ]; then
             echo "No origin/state branch found; initializing fresh incubation state."
+          else
+            echo "FATAL: git ls-remote failed with exit code $ls_rc"
+            exit 1
           fi
 
       - name: "Step 1 - Execute Bot 1 (ETF & Gold Bot)"
-        continue-on-error: true
         env:
           PYTHONPATH: .
           ENABLE_NOTIFICATIONS: "0"
@@ -88,7 +99,6 @@ jobs:
           python trading_system/scripts/run_etf_gold_bot.py
 
       - name: "Step 2 - Execute Bot 2 (Bond & Cash Bot)"
-        continue-on-error: true
         env:
           PYTHONPATH: .
           ENABLE_NOTIFICATIONS: "0"
@@ -168,4 +178,13 @@ jobs:
             echo "Pipeline state persistence complete."
           else
             echo "No state changes to commit."
+          fi
+
+      - name: "Notify Discord on Pipeline Failure"
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ -n "$DISCORD_WEBHOOK_URL" ]; then
+            python -c "import os, requests; requests.post(os.environ['DISCORD_WEBHOOK_URL'], json={'content': '🚨 **Daily Multi-Bot Paper Trading Pipeline FAILED** (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})'}, timeout=10)"
           fi
