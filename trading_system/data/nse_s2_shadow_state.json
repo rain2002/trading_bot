@@ -2,21 +2,21 @@
   "strategy_id": "NSE_S2_EXPLORATORY_SHADOW",
   "currency": "INR",
   "initial_capital": 80000.0,
-  "cash": 23497.82076616165,
+  "cash": 23503.2546973833,
   "positions": {
     "CUPID.NS": {
       "shares": 14,
       "entry_price": 367.9909,
       "entry_date": "2026-11-26",
-      "peak_price": 433.5,
-      "last_close": 429.15
+      "peak_price": 463.6,
+      "last_close": 463.6
     },
     "WELSPUNLIV.NS": {
       "shares": 19,
       "entry_price": 275.8929,
       "entry_date": "2026-11-26",
       "peak_price": 291.05,
-      "last_close": 291.05
+      "last_close": 286.7
     },
     "WELCORP.NS": {
       "shares": 2,
@@ -29,93 +29,93 @@
       "shares": 2,
       "entry_price": 2464.5362,
       "entry_date": "2026-11-26",
-      "peak_price": 2553.0,
-      "last_close": 2553.0
+      "peak_price": 2723.8999,
+      "last_close": 2723.8999
     },
     "PVRINOX.NS": {
       "shares": 3,
       "entry_price": 1714.617,
       "entry_date": "2026-11-26",
       "peak_price": 1714.617,
-      "last_close": 1665.6
+      "last_close": 1645.5
     },
     "ATHERENERG.NS": {
       "shares": 2,
       "entry_price": 1879.0598,
       "entry_date": "2026-11-26",
-      "peak_price": 1978.0,
-      "last_close": 1978.0
+      "peak_price": 2019.1,
+      "last_close": 2019.1
     },
     "SANSERA.NS": {
       "shares": 1,
       "entry_price": 4706.9744,
       "entry_date": "2026-11-26",
-      "peak_price": 5078.2998,
-      "last_close": 5078.2998
+      "peak_price": 5407.0,
+      "last_close": 5407.0
     },
     "GLAND.NS": {
       "shares": 1,
       "entry_price": 3340.6955,
       "entry_date": "2026-11-26",
       "peak_price": 3484.3999,
-      "last_close": 3471.8
+      "last_close": 3320.2
     },
     "CPPLUS.NS": {
       "shares": 1,
       "entry_price": 4204.2207,
       "entry_date": "2026-11-26",
       "peak_price": 4329.8999,
-      "last_close": 4329.8999
+      "last_close": 4321.8999
     },
     "PAYTM.NS": {
       "shares": 3,
       "entry_price": 1721.7361,
       "entry_date": "2026-11-26",
       "peak_price": 1768.9,
-      "last_close": 1762.0
+      "last_close": 1705.0
     },
     "COFORGE.NS": {
       "shares": 2,
       "entry_price": 2091.6322,
       "entry_date": "2026-11-26",
-      "peak_price": 2091.6322,
-      "last_close": 2065.0
+      "peak_price": 2262.5,
+      "last_close": 2262.5
     },
     "CYIENT.NS": {
       "shares": 4,
       "entry_price": 1156.7147,
       "entry_date": "2026-11-26",
-      "peak_price": 1320.4,
-      "last_close": 1320.4
+      "peak_price": 1434.7,
+      "last_close": 1434.7
     },
     "SAILIFE.NS": {
       "shares": 1,
       "entry_price": 1824.8138,
       "entry_date": "2026-11-26",
-      "peak_price": 1855.8,
-      "last_close": 1855.6
+      "peak_price": 2015.1,
+      "last_close": 2015.1
     }
   },
   "pending_buys": [
     {
-      "sym": "DIVISLAB.NS",
-      "target_alloc": 5553.31,
-      "score": 1.4707
+      "sym": "TBZ.NS",
+      "target_alloc": 5671.88,
+      "score": 9.0484
     },
     {
-      "sym": "PTCIL.NS",
-      "target_alloc": 5553.31,
-      "score": 1.1413
+      "sym": "RAYMOND.NS",
+      "target_alloc": 5671.88,
+      "score": 6.7266
     }
   ],
   "pending_sells": [],
-  "hwm_true": 83299.67,
+  "hwm_true": 85078.25,
   "max_drawdown_pct": -0.0,
   "macro_regime": "BULL_TRENDING",
-  "radar_summary": "BULL_TRENDING (^NSEI 25648 vs 200-SMA 24005, 20D Vol 18.5%, MaxExp 100%)",
-  "last_bar_date": "2026-12-03",
-  "days_shadowed": 5,
-  "last_updated": "2026-12-08T22:13:32.933968+00:00",
-  "is_stale": true,
-  "stale_reason": "STALE_SESSION: NSE S2 shadow bar 2026-12-07 < expected 2026-12-08"
+  "radar_summary": "BULL_TRENDING (^NSEI 25922 vs 200-SMA 24008, 20D Vol 16.2%, MaxExp 100%)",
+  "last_bar_date": "2026-12-11",
+  "days_shadowed": 6,
+  "last_updated": "2026-12-11T09:29:24.965915+00:00",
+  "is_stale": false,
+  "stale_reason": null
 }

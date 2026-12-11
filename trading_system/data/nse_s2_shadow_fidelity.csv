@@ -1,2 +1,3 @@
 week_end_date,shadow_days,shadow_trades,replay_trades,signal_match_rate_pct,shadow_nav,replay_nav,equity_gap_pct,price_source,data_faults,fidelity_passed
 2026-12-03,5,13,13,100.0,83299.67,83299.67,0.0,Yahoo Finance (.NS) + NSE CM Bhavcopy,NONE,True
+2026-12-11,6,13,15,12.0,85078.25,81889.81,3.8936,Yahoo Finance (.NS) + NSE CM Bhavcopy,BHAVCOPY_UNAVAILABLE:2026-12-11,False
