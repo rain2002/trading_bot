@@ -25,8 +25,8 @@ concurrency:
 
 on:
   schedule:
-    # 18:17 UTC Monday-Friday (23:47 IST — off-peak same-UTC-day EOD post-NSE close)
-    - cron: '17 18 * * 1-5'
+    # 10:23 UTC Monday-Friday (15:53 IST — right after 15:45 IST guard; 16h delay still lands before 09:15 IST open)
+    - cron: '23 10 * * 1-5'
   workflow_dispatch:
 
 jobs:

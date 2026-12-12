@@ -6,8 +6,8 @@ concurrency:
 
 on:
   schedule:
-    # 18:41 UTC Monday-Friday (00:11 IST — off-peak same-UTC-day EOD post-NSE close, isolated from Gate B state branch)
-    - cron: '41 18 * * 1-5'
+    # 10:37 UTC Monday-Friday (16:07 IST — right after NSE EOD; 16h delay still lands before 09:15 IST open)
+    - cron: '37 10 * * 1-5'
   workflow_dispatch:
     inputs:
       force:
