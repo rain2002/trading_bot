@@ -2,9 +2,9 @@
   "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
   "phase": "PHASE_2",
   "policy": "FIXED_SHARES_PLUS_KILL_SWITCH",
-  "unitized_nav": 99.1439,
+  "unitized_nav": 98.4042,
   "hwm_unit_nav": 100.0,
-  "current_drawdown": -0.0086,
+  "current_drawdown": -0.016,
   "max_drawdown": -0.0283,
   "throttle_level": 0,
   "consecutive_recovery_days": 0,
@@ -18,7 +18,7 @@
     "BOND_AND_CASH": 0.0,
     "CASH_SLEEVE": 0.0
   },
-  "last_update": "2026-12-11T09:14:31.813731+00:00",
+  "last_update": "2026-12-12T01:08:28.071289+00:00",
   "mode": "PAPER",
   "max_duration_scale": 1.0,
   "sleeves": {
@@ -26,8 +26,8 @@
       "bot_name": "ETF_AND_GOLD_BOT",
       "mandate": "Active Multi-Asset Equity & Gold Growth (Phase 1)",
       "target_capital": 80000.0,
-      "reported_nav": 79315.12,
-      "independent_nav": 79315.12,
+      "reported_nav": 78723.38,
+      "independent_nav": 78723.38,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -38,8 +38,8 @@
       "bot_name": "BOND_AND_CASH_BOT",
       "mandate": "Dedicated Safe Carry & Retreat Haven Partition (Phase 3 Champion B0)",
       "target_capital": 20000.0,
-      "reported_nav": 20058.48,
-      "independent_nav": 20058.48,
+      "reported_nav": 20063.0,
+      "independent_nav": 20063.0,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -47,14 +47,14 @@
       "stale": false
     }
   },
-  "combined_fund_nav": 99373.6,
+  "combined_fund_nav": 98786.38,
   "combined_target_capital": 100000.0,
   "consecutive_unverified_quote_days": 0,
   "unverified_quotes_warning": null,
   "kill_switch_active": false,
   "consecutive_reconciliation_breaches": 0,
-  "last_cycle_status": "DATA_FAULT: ETF Bot did not execute in today's session (last run: 2026-12-10T01:06:23.961502+00:00, session: 2026-12-11)",
+  "last_cycle_status": "OK",
   "is_stale": false,
   "stale_reason": null,
-  "verified_days_incubated": 24
+  "verified_days_incubated": 26
 }
