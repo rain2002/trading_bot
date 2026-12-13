@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -137,3 +137,39 @@ def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
     assert saved["rebal_pending"] is True
     assert len(submitted_ids) == 10
     assert all(cid.startswith("qc6-") and len(cid) <= 48 for cid in submitted_ids)
+
+
+def test_mon100_inav_premium_guard_blocks_high_premium_missing_and_stale(tmp_path):
+    runner = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    now_utc = datetime.now(timezone.utc)
+    quotes = {
+        "GOLDBEES.NS": 100.0,
+        "MON100.NS": 250.0,
+        "NIFTYBEES.NS": 250.0,
+        "MID150BEES.NS": 250.0,
+        "LTGILTBEES.NS": 30.0,
+    }
+
+    # 1. 26.6% premium (iNAV ~197.5 vs market 250) -> MON100.NS buy blocked, other 4 bought
+    res_high = runner.run_daily_cycle(
+        quotes=quotes,
+        inav_quotes={"MON100.NS": (197.5, now_utc)},
+    )
+    assert res_high["status"] == "SUCCESS"
+    assert "MON100.NS" not in res_high["positions"]
+    assert len(res_high["positions"]) == 4
+
+    # 2. Missing or stale iNAV (> 3d) -> check_mon100_inav_premium returns False
+    ok_missing, reason_missing = runner.check_mon100_inav_premium(250.0, inav_override=(None, None))
+    assert not ok_missing and "MISSING" in reason_missing
+
+    ok_stale, reason_stale = runner.check_mon100_inav_premium(250.0, inav_override=(249.0, now_utc - timedelta(days=5)))
+    assert not ok_stale and "STALE" in reason_stale
+
+    # 3. Fresh iNAV within 2% premium -> allowed
+    ok_fresh, _ = runner.check_mon100_inav_premium(250.0, inav_override=(247.0, now_utc))
+    assert ok_fresh

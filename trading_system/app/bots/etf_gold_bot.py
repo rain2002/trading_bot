@@ -29,6 +29,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 import pandas as pd
+import requests
 import yfinance as yf
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -353,7 +354,82 @@ class ETFGoldsPaperRunner:
 
         return False, "TARGET_WEIGHTS_ALIGNED_WITHIN_BAND"
 
-    def run_daily_cycle(self, quotes: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+    def fetch_mon100_inav(self) -> Tuple[Optional[float], Optional[datetime]]:
+        """
+        Fetch live iNAV (NSE quote-equity) or latest official EOD NAV (AMFI NAVAll.txt) for MON100.NS.
+        Returns (inav_price, as_of_utc_dt) or (None, None) on failure.
+        """
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json,text/plain,*/*",
+        }
+        # 1. Primary: NSE quote-equity live iNAV
+        try:
+            sess = requests.Session()
+            sess.get("https://www.nseindia.com", headers=headers, timeout=6)
+            resp = sess.get("https://www.nseindia.com/api/quote-equity?symbol=MON100", headers=headers, timeout=6)
+            if resp.status_code == 200:
+                data = resp.json()
+                inav_raw = data.get("priceInfo", {}).get("iNavValue")
+                ts_raw = data.get("metadata", {}).get("lastUpdateTime")
+                if inav_raw is not None and float(inav_raw) > 0:
+                    as_of = datetime.now(timezone.utc)
+                    if ts_raw:
+                        for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y"):
+                            try:
+                                parsed = datetime.strptime(str(ts_raw).strip(), fmt)
+                                as_of = parsed.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))).astimezone(timezone.utc)
+                                break
+                            except ValueError:
+                                continue
+                    return float(inav_raw), as_of
+        except Exception as e:
+            logger.warning(f"NSE MON100 iNAV fetch failed: {e}")
+
+        # 2. Fallback: AMFI official EOD NAV (INF247L01AP3 / Motilal Oswal Nasdaq 100 ETF)
+        try:
+            resp = requests.get("https://www.amfiindia.com/spages/NAVAll.txt", headers=headers, timeout=10)
+            if resp.status_code == 200:
+                for line in resp.text.splitlines():
+                    if "INF247L01AP3" in line or "Motilal Oswal Nasdaq 100 ETF" in line:
+                        parts = [p.strip() for p in line.split(";")]
+                        if len(parts) >= 6:
+                            nav_val = float(parts[4])
+                            nav_dt = datetime.strptime(parts[5], "%d-%b-%Y").replace(tzinfo=timezone.utc)
+                            if nav_val > 0:
+                                return nav_val, nav_dt
+        except Exception as e:
+            logger.warning(f"AMFI MON100 NAV fallback failed: {e}")
+
+        return None, None
+
+    def check_mon100_inav_premium(
+        self,
+        market_price: float,
+        inav_override: Optional[Tuple[Optional[float], Optional[datetime]]] = None,
+        max_premium: float = 0.02,
+        max_age_days: int = 3,
+    ) -> Tuple[bool, str]:
+        """
+        Fail-closed buy guard for MON100.NS: blocks buys if iNAV is missing, older than
+        `max_age_days`, or if market price exceeds iNAV by more than `max_premium` (default 2%).
+        """
+        inav_val, as_of_dt = inav_override if inav_override is not None else self.fetch_mon100_inav()
+        if inav_val is None or inav_val <= 0 or as_of_dt is None:
+            return False, "MON100_INAV_MISSING"
+        age_days = (datetime.now(timezone.utc) - as_of_dt).days
+        if age_days > max_age_days:
+            return False, f"MON100_INAV_STALE_{age_days}d"
+        premium = (market_price / inav_val) - 1.0
+        if premium > max_premium:
+            return False, f"MON100_PREMIUM_{premium:.2%}_GT_{max_premium:.0%}"
+        return True, f"OK_PREMIUM_{premium:.2%}"
+
+    def run_daily_cycle(
+        self,
+        quotes: Optional[Dict[str, float]] = None,
+        inav_quotes: Optional[Dict[str, Tuple[Optional[float], Optional[datetime]]]] = None,
+    ) -> Dict[str, Any]:
         """
         Executes daily evaluation, drift monitoring, rebalancing, and state persistence.
         Fails closed on any missing or stale quote.
@@ -366,6 +442,7 @@ class ETFGoldsPaperRunner:
         symbols = list(target_weights.keys())
         stale_symbols: List[str] = []
 
+        use_live_inav = (quotes is None) or (inav_quotes is not None)
         if quotes is None:
             quotes, stale_symbols = self.fetch_current_quotes(symbols)
 
@@ -451,6 +528,12 @@ class ETFGoldsPaperRunner:
 
                 if diff > 50.0 and self.state["cash"] > 100.0:
                     px = quotes[sym]
+                    if sym == "MON100.NS" and use_live_inav:
+                        override = inav_quotes.get("MON100.NS") if inav_quotes is not None else None
+                        allowed, guard_reason = self.check_mon100_inav_premium(px, inav_override=override)
+                        if not allowed:
+                            logger.warning(f"[MON100 PREMIUM GUARD] Skipping BUY for MON100.NS @ INR {px:.2f}: {guard_reason}")
+                            continue
                     alloc = min(diff, self.state["cash"] * 0.98)
                     sh_to_buy = int(alloc // (px * (1 + (SLIPPAGE_BPS + STAMP_DUTY_BUY_BPS + EXCHANGE_FEES_BPS) / 10000.0)))
                     if sh_to_buy > 0:
