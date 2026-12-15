@@ -2,120 +2,123 @@
   "strategy_id": "NSE_S2_EXPLORATORY_SHADOW",
   "currency": "INR",
   "initial_capital": 80000.0,
-  "cash": 23503.2546973833,
+  "cash": 13270.761285385866,
   "positions": {
     "CUPID.NS": {
       "shares": 14,
       "entry_price": 367.9909,
       "entry_date": "2026-11-26",
       "peak_price": 463.6,
-      "last_close": 463.6
+      "last_close": 437.75
     },
     "WELSPUNLIV.NS": {
       "shares": 19,
       "entry_price": 275.8929,
       "entry_date": "2026-11-26",
       "peak_price": 291.05,
-      "last_close": 286.7
+      "last_close": 284.6
     },
     "WELCORP.NS": {
       "shares": 2,
       "entry_price": 2132.7429,
       "entry_date": "2026-11-26",
       "peak_price": 2413.0,
-      "last_close": 2385.8999
+      "last_close": 2159.2
     },
     "LAURUSLABS.NS": {
       "shares": 2,
       "entry_price": 2464.5362,
       "entry_date": "2026-11-26",
-      "peak_price": 2723.8999,
-      "last_close": 2723.8999
+      "peak_price": 2775.0,
+      "last_close": 2775.0
     },
     "PVRINOX.NS": {
       "shares": 3,
       "entry_price": 1714.617,
       "entry_date": "2026-11-26",
       "peak_price": 1714.617,
-      "last_close": 1645.5
+      "last_close": 1689.6
     },
     "ATHERENERG.NS": {
       "shares": 2,
       "entry_price": 1879.0598,
       "entry_date": "2026-11-26",
-      "peak_price": 2019.1,
-      "last_close": 2019.1
+      "peak_price": 2030.0,
+      "last_close": 2030.0
     },
     "SANSERA.NS": {
       "shares": 1,
       "entry_price": 4706.9744,
       "entry_date": "2026-11-26",
       "peak_price": 5407.0,
-      "last_close": 5407.0
+      "last_close": 5332.2002
     },
     "GLAND.NS": {
       "shares": 1,
       "entry_price": 3340.6955,
       "entry_date": "2026-11-26",
       "peak_price": 3484.3999,
-      "last_close": 3320.2
+      "last_close": 3340.6001
     },
     "CPPLUS.NS": {
       "shares": 1,
       "entry_price": 4204.2207,
       "entry_date": "2026-11-26",
-      "peak_price": 4329.8999,
-      "last_close": 4321.8999
+      "peak_price": 4410.0,
+      "last_close": 4410.0
     },
     "PAYTM.NS": {
       "shares": 3,
       "entry_price": 1721.7361,
       "entry_date": "2026-11-26",
       "peak_price": 1768.9,
-      "last_close": 1705.0
+      "last_close": 1653.5
     },
     "COFORGE.NS": {
       "shares": 2,
       "entry_price": 2091.6322,
       "entry_date": "2026-11-26",
-      "peak_price": 2262.5,
-      "last_close": 2262.5
+      "peak_price": 2286.5,
+      "last_close": 2286.5
     },
     "CYIENT.NS": {
       "shares": 4,
       "entry_price": 1156.7147,
       "entry_date": "2026-11-26",
-      "peak_price": 1434.7,
-      "last_close": 1434.7
+      "peak_price": 1477.6,
+      "last_close": 1477.6
     },
     "SAILIFE.NS": {
       "shares": 1,
       "entry_price": 1824.8138,
       "entry_date": "2026-11-26",
-      "peak_price": 2015.1,
-      "last_close": 2015.1
+      "peak_price": 2029.5,
+      "last_close": 2029.5
+    },
+    "TBZ.NS": {
+      "shares": 10,
+      "entry_price": 564.5201,
+      "entry_date": "2026-12-15",
+      "peak_price": 564.5201,
+      "last_close": 559.1
+    },
+    "RAYMOND.NS": {
+      "shares": 4,
+      "entry_price": 1147.5901,
+      "entry_date": "2026-12-15",
+      "peak_price": 1204.7,
+      "last_close": 1204.7
     }
   },
-  "pending_buys": [
-    {
-      "sym": "TBZ.NS",
-      "target_alloc": 5671.88,
-      "score": 9.0484
-    },
-    {
-      "sym": "RAYMOND.NS",
-      "target_alloc": 5671.88,
-      "score": 6.7266
-    }
-  ],
+  "pending_buys": [],
   "pending_sells": [],
   "hwm_true": 85078.25,
-  "max_drawdown_pct": -0.0,
+  "max_drawdown_pct": -0.36,
   "macro_regime": "BULL_TRENDING",
-  "radar_summary": "BULL_TRENDING (^NSEI 25922 vs 200-SMA 24008, 20D Vol 16.2%, MaxExp 100%)",
-  "last_bar_date": "2026-12-11",
-  "days_shadowed": 6,
-  "last_updated": "2026-12-11T09:29:24.965915+00:00",
+  "radar_summary": "BULL_TRENDING (^NSEI 26017 vs 200-SMA 24012, 20D Vol 15.9%, MaxExp 100%)",
+  "last_bar_date": "2026-12-15",
+  "days_shadowed": 7,
+  "last_updated": "2026-12-15T03:44:43.489890+00:00",
   "is_stale": false,
   "stale_reason": null
 }
