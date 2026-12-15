@@ -43,7 +43,7 @@
   "hwm": 80000.0,
   "current_drawdown_pct": -1.8,
   "max_drawdown_pct": -2.83,
-  "last_run_timestamp": "2026-12-15T19:33:53.970903+00:00",
+  "last_run_timestamp": "2026-12-15T20:17:30.735130+00:00",
   "last_rebalance_date": "2026-11-15T05:46:43.345293+00:00",
   "last_bar_date": "2026-12-15",
   "status": "HEALTHY_ACTIVE"

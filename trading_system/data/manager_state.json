@@ -18,9 +18,9 @@
     "BOND_AND_CASH": 0.0,
     "CASH_SLEEVE": 0.0
   },
-  "last_update": "2026-12-15T19:33:56.373612+00:00",
+  "last_update": "2026-12-15T20:17:32.550383+00:00",
   "mode": "PAPER",
-  "max_duration_scale": 0.0,
+  "max_duration_scale": 1.0,
   "sleeves": {
     "primary_sleeve": {
       "bot_name": "ETF_AND_GOLD_BOT",
@@ -59,13 +59,11 @@
   "verified_days_incubated": 30,
   "cro_status": {
     "ladder_level": "NORMAL",
-    "exposure_scale_factor": 0.0,
-    "can_enter_new_trades": false,
+    "exposure_scale_factor": 1.0,
+    "can_enter_new_trades": true,
     "daily_circuit_breaker_active": false,
-    "boss_away_active": true,
-    "active_breaches": [
-      "BOSS_AWAY_WATCHDOG (No check-in for > 14 days)"
-    ]
+    "boss_away_active": false,
+    "active_breaches": []
   },
   "last_session_date": "2026-12-15",
   "missed_session_warning": null
