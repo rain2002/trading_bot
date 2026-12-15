@@ -28,6 +28,12 @@ on:
     # 10:23 UTC Monday-Friday (15:53 IST — right after 15:45 IST guard; 16h delay still lands before 09:15 IST open)
     - cron: '23 10 * * 1-5'
   workflow_dispatch:
+    inputs:
+      boss_ping:
+        description: 'Explicit human check-in to reset 14-day CRO Boss-Away watchdog'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   daily-paper-trading-pipeline:
@@ -120,7 +126,11 @@ jobs:
           echo ">>> PIPELINE STEP 3: EXECUTING CENTRAL PORTFOLIO MANAGER <<<"
           echo "================================================================"
           # Independently reconciles Bot 1 and Bot 2, updates ledger, publishes max_duration_scale
-          python trading_system/scripts/run_manager.py
+          BOSS_PING_ARG=""
+          if [ "${{ github.event.inputs.boss_ping }}" = "true" ]; then
+            BOSS_PING_ARG="--boss-ping"
+          fi
+          python trading_system/scripts/run_manager.py $BOSS_PING_ARG
 
       - name: "Step 4 - Persist All Paper State Artifacts to State Branch"
         if: success()
