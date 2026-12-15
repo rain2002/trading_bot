@@ -4,14 +4,14 @@
   "gate": "GATE_B_PAPER",
   "incubation_start_date": "2026-11-15T05:46:42.358561+00:00",
   "incubation_target_weeks": 13,
-  "days_incubated": 26,
+  "days_incubated": 30,
   "initial_capital": 80000.0,
   "cash": 366.3060473546193,
   "positions": {
     "GOLDBEES.NS": {
       "shares": 178,
       "entry_price": 111.91000366210938,
-      "last_price": 104.37,
+      "last_price": 103.38,
       "entry_date": "2026-11-15"
     },
     "MON100.NS": {
@@ -23,7 +23,7 @@
     "NIFTYBEES.NS": {
       "shares": 41,
       "entry_price": 286.6400146484375,
-      "last_price": 295.96,
+      "last_price": 295.81,
       "entry_date": "2026-11-15"
     },
     "MID150BEES.NS": {
@@ -35,16 +35,16 @@
     "LTGILTBEES.NS": {
       "shares": 541,
       "entry_price": 29.540000915527344,
-      "last_price": 29.899999618530273,
+      "last_price": 29.940000534057617,
       "entry_date": "2026-11-15"
     }
   },
-  "nav": 78723.38,
+  "nav": 78562.65,
   "hwm": 80000.0,
-  "current_drawdown_pct": -1.6,
+  "current_drawdown_pct": -1.8,
   "max_drawdown_pct": -2.83,
-  "last_run_timestamp": "2026-12-12T01:08:25.938617+00:00",
+  "last_run_timestamp": "2026-12-15T19:33:53.970903+00:00",
   "last_rebalance_date": "2026-11-15T05:46:43.345293+00:00",
-  "last_bar_date": "2026-12-11",
+  "last_bar_date": "2026-12-15",
   "status": "HEALTHY_ACTIVE"
 }
