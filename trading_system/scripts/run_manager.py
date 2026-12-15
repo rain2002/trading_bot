@@ -39,9 +39,10 @@ logger = logging.getLogger("CentralPortfolioManager")
 def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -> bool:
     """
     Checks if bot state is older than one full trading day (48h max threshold for weekdays).
+    Fails closed (returns True) if last_run_timestamp_str is missing or unparseable.
     """
     if not last_run_timestamp_str:
-        return False
+        return True
     try:
         ts = datetime.fromisoformat(last_run_timestamp_str)
         if ts.tzinfo is None:
@@ -52,6 +53,24 @@ def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -
         return diff > timedelta(hours=max_allowed_hours)
     except Exception:
         return True
+
+
+def check_missed_session_gap(prev_session_date: Optional[str], cur_session_date: Optional[str]) -> Optional[int]:
+    """
+    Returns the number of weekday business sessions elapsed between prev_session_date
+    and cur_session_date if > 1 (indicating missed trading session(s)), else None.
+    """
+    if not prev_session_date or not cur_session_date:
+        return None
+    try:
+        prev_d = pd.Timestamp(str(prev_session_date)[:10]).date()
+        cur_d = pd.Timestamp(str(cur_session_date)[:10]).date()
+        if cur_d <= prev_d:
+            return None
+        bdays = len(pd.bdate_range(prev_d, cur_d)) - 1
+        return bdays if bdays > 1 else None
+    except Exception:
+        return None
 
 
 # Official NSE Equity Trading Holidays
@@ -357,7 +376,7 @@ def execute_manager_cycle(
 
     reported_nav = float(etf_state.get("nav", initial_capital))
     etf_status = etf_state.get("status", "UNKNOWN")
-    stale = is_bot_state_stale(etf_state.get("last_run_timestamp"), current_time)
+    stale = False if etf_status == "INITIAL_UNSEEDED" else is_bot_state_stale(etf_state.get("last_run_timestamp"), current_time)
 
     # Load prior manager state if present to check 1-day jump and retain prior state on DATA_FAULT
     prior_manager_state = None
@@ -744,6 +763,18 @@ def execute_manager_cycle(
     status = manager.get_status()
 
     session_date = etf_state.get("last_bar_date") or (bond_state.get("last_bar_date") if bond_state else None) or current_time.strftime("%Y-%m-%d")
+    prev_session_date = prior_manager_state.get("last_session_date") if prior_manager_state else None
+    missed_bdays = check_missed_session_gap(prev_session_date, session_date)
+    missed_session_warning = None
+    if missed_bdays is not None:
+        missed_session_warning = (
+            f"MISSED_SESSION_DETECTED: {missed_bdays - 1} weekday session(s) missed "
+            f"between {prev_session_date} and {session_date}"
+        )
+        logger.warning(f"[ALERT] {missed_session_warning}")
+    manager.state["last_session_date"] = str(session_date)
+    manager.state["missed_session_warning"] = missed_session_warning
+    manager._save_state()
 
     # 6. Append to Manager Equity Log (with canonical schema migration & alignment guard)
     log_entry = {
@@ -780,6 +811,7 @@ def execute_manager_cycle(
         "sleeves": manager.state["sleeves"],
         "consecutive_unverified_quote_days": manager.state.get("consecutive_unverified_quote_days", 0),
         "unverified_quotes_warning": manager.state.get("unverified_quotes_warning"),
+        "missed_session_warning": manager.state.get("missed_session_warning"),
         "quotes_used": quotes_used,
         "max_duration_scale": status.get("max_duration_scale", 1.0),
         "etf_report": {
@@ -900,13 +932,15 @@ def send_india_discord_report(res: Dict[str, Any], data_dir: Optional[str] = Non
         halt_str = f"HALTED ({status.get('halt_reason')})" if is_halted else "HEALTHY_ACTIVE"
         color = 0xFF3333 if is_halted else 0x00D084
 
+        missed_warn = res.get("missed_session_warning")
+        missed_line = f"\n⚠️ **Session Alert:** `{missed_warn}`" if missed_warn else ""
         msg = (
             f"**Status:** `{halt_str}` | Mode: `{res.get('mode', 'PAPER')}`\n"
-            f"**Session Date:** `{session_date}` | **Incubation:** Day {days_inc} / 91\n"
+            f"**Session Date:** `{session_date}` | **Incubation:** Day {days_inc} / 91{missed_line}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 **Combined Fund NAV:** INR {res['combined_fund_nav']:,.2f}\n"
-            f"📈 **ETF Sleeve:** INR {p_sleeve['independent_nav']:,.2f} | **Bond Sleeve:** INR {r_sleeve['independent_nav']:,.2f}\n"
-            f"🏷️ **Unitized NAV:** INR {metrics['nav_per_unit']:,.4f} (Ret: {metrics['true_trading_return_pct']:+.2f}% | DD: {status['current_drawdown']*100:.2f}%)\n"
+            f"💰 **Combined Fund NAV (₹100k base):** INR {res['combined_fund_nav']:,.2f}\n"
+            f"📈 **Primary ETF Sleeve (₹80k base):** INR {p_sleeve['independent_nav']:,.2f} | **Bond Reserve (₹20k base):** INR {r_sleeve['independent_nav']:,.2f}\n"
+            f"🏷️ **Primary Unitized NAV (800 units):** INR {metrics['nav_per_unit']:,.4f} (Ret: {metrics['true_trading_return_pct']:+.2f}% | DD: {status['current_drawdown']*100:.2f}%)\n"
             f"🔍 **Recon Gap:** {status['last_reconciliation_gap_pct']:.4f}% | Throttle: {status['throttle_level']} | Scale: {res.get('max_duration_scale', 1.0):.2f}x\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🔄 **Trades Executed ({len(trades_today)}):**\n" + "\n".join(trade_lines) + "\n"

@@ -122,7 +122,7 @@ jobs:
           python trading_system/scripts/run_manager.py
 
       - name: "Step 4 - Persist All Paper State Artifacts to State Branch"
-        if: always()
+        if: success()
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
@@ -172,8 +172,8 @@ jobs:
 
           if ! git diff --staged --quiet; then
             git commit -m "chore(state): persist daily multi-bot pipeline state [skip ci]"
-            # Rebase to absorb concurrent commits conflict-free
-            git pull --rebase origin state 2>/dev/null || true
+            # Rebase cleanly; fail loudly if state branch rebase fails
+            git pull --rebase origin state
             git push origin state
             echo "Pipeline state persistence complete."
           else

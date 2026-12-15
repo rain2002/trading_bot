@@ -173,3 +173,17 @@ def test_mon100_inav_premium_guard_blocks_high_premium_missing_and_stale(tmp_pat
     # 3. Fresh iNAV within 2% premium -> allowed
     ok_fresh, _ = runner.check_mon100_inav_premium(250.0, inav_override=(247.0, now_utc))
     assert ok_fresh
+
+
+def test_manager_stale_fail_closed_and_missed_session_gap():
+    from trading_system.scripts.run_manager import check_missed_session_gap, is_bot_state_stale
+
+    now_utc = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)
+    # Missing or blank timestamp must fail closed (stale=True)
+    assert is_bot_state_stale(None, now_utc) is True
+    assert is_bot_state_stale("", now_utc) is True
+
+    # Friday -> Monday is 1 business day (normal, no missed session)
+    assert check_missed_session_gap("2026-12-11", "2026-12-14") is None
+    # Friday -> Tuesday (Monday missed) -> returns 2 elapsed business days
+    assert check_missed_session_gap("2026-12-11", "2026-12-15") == 2
