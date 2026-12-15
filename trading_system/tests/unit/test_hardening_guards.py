@@ -73,6 +73,8 @@ def test_etf_and_bond_intraday_guard_before_1545_ist(tmp_path):
 
 
 def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(us_runner, "load_dotenv", lambda *a, **kw: False)
     monkeypatch.setattr(us_runner, "STATE_FILE", str(tmp_path / "us_state.json"))
     monkeypatch.setattr(us_runner, "TRADES_CSV", str(tmp_path / "us_trades.csv"))
     monkeypatch.setattr(us_runner, "EQUITY_LOG_CSV", str(tmp_path / "us_eq.csv"))
