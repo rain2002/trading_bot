@@ -68,7 +68,7 @@ The platform is designed to operate with zero manual operational intervention th
   - **Test Suite**: Executes all 256 unit tests.
   - **Continuous Delivery**: Compiles the interactive HTML5 web dashboard (`docs/index.html`) as an artifact.
 - **Daily India Production Pipeline ([`.github/workflows/daily_multi_bot_pipeline.yml`](.github/workflows/daily_multi_bot_pipeline.yml))**:
-  - Runs at 16:13 IST (10:43 UTC) Monday–Friday.
+  - Runs at 15:53 IST (10:23 UTC) Monday–Friday (after 15:45 IST EOD cutoff).
   - Sequentially executes Bot 1 $\to$ Bot 2 $\to$ Central Manager.
   - Commits verified state directly to the isolated `origin/state` branch without dirtying code.
 - **US Shadow Forward Pipeline ([`.github/workflows/shadow_us_alpaca.yml`](.github/workflows/shadow_us_alpaca.yml))**:

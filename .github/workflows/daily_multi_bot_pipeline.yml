@@ -72,6 +72,7 @@ jobs:
               trading_system/data/bond_cash_equity_log.csv \
               trading_system/data/manager_state.json \
               trading_system/data/manager_equity_log.csv \
+              trading_system/data/cro_state.json \
               trading_system/data/unitized_nav_ledger.json; do
               if git cat-file -e "origin/state:$f" 2>/dev/null; then
                 git checkout origin/state -- "$f" || { echo "FATAL: Failed to restore $f from origin/state"; exit 1; }
@@ -150,6 +151,7 @@ jobs:
             trading_system/data/bond_cash_equity_log.csv \
             trading_system/data/manager_state.json \
             trading_system/data/manager_equity_log.csv \
+            trading_system/data/cro_state.json \
             trading_system/data/unitized_nav_ledger.json; do
             if [ -f "$f" ]; then
               cp "$f" /tmp/state_repo/trading_system/data/
@@ -168,6 +170,7 @@ jobs:
             trading_system/data/bond_cash_equity_log.csv \
             trading_system/data/manager_state.json \
             trading_system/data/manager_equity_log.csv \
+            trading_system/data/cro_state.json \
             trading_system/data/unitized_nav_ledger.json 2>/dev/null || true
 
           if ! git diff --staged --quiet; then

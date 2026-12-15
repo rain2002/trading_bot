@@ -32,6 +32,7 @@ if PROJECT_ROOT not in sys.path:
 from trading_system.app.common.interfaces import BotReport
 from trading_system.app.manager.manager import PortfolioManagerEngine, RECONCILIATION_MAX_GAP
 from trading_system.app.accounting.unitized_nav import UnitizedNAVEngine
+from trading_system.app.risk.cro import ChiefRiskOfficer
 
 logger = logging.getLogger("CentralPortfolioManager")
 
@@ -726,6 +727,25 @@ def execute_manager_cycle(
     manager.state["combined_fund_nav"] = combined_fund_nav
     manager.state["combined_target_capital"] = 100000.0
     manager.state["last_reconciliation_gap_pct"] = round(max_reconciliation_gap * 100.0, 4)
+
+    # Wire authoritative Central CRO against consolidated combined fund NAV
+    cro_state_path = os.path.join(os.path.dirname(manager_state_path), "cro_state.json")
+    cro = ChiefRiskOfficer(state_file=cro_state_path)
+    cro.register_boss_ping(current_time)
+    cro_status = cro.evaluate_daily_cycle(current_nav=combined_fund_nav, as_of_time=current_time)
+    manager.state["cro_status"] = {
+        "ladder_level": cro_status.ladder_level,
+        "exposure_scale_factor": cro_status.exposure_scale_factor,
+        "can_enter_new_trades": cro_status.can_enter_new_trades,
+        "daily_circuit_breaker_active": cro_status.daily_circuit_breaker_active,
+        "active_breaches": cro_status.active_breaches,
+    }
+    if cro_status.exposure_scale_factor < float(manager.state.get("max_duration_scale", 1.0)):
+        manager.state["max_duration_scale"] = cro_status.exposure_scale_factor
+    if cro_status.ladder_level == "EMERGENCY_HALT" or not cro_status.can_enter_new_trades:
+        if cro_status.ladder_level == "EMERGENCY_HALT":
+            manager.state["is_halted"] = True
+            manager.state["halt_reason"] = f"CRO_{cro_status.ladder_level}: {'; '.join(cro_status.active_breaches)}"
 
     # Hard reconciliation gap breach (> 0.1%) triggers trading halt
     if etf_gap > RECONCILIATION_MAX_GAP:

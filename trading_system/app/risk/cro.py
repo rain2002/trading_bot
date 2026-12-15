@@ -87,13 +87,14 @@ class ChiefRiskOfficer:
                 logger.warning(f"Could not load CRO state: {e}. Using baseline state.")
 
     def _save_state(self):
-        """Persists CRO state to disk."""
-        try:
-            os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
-            with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, indent=4)
-        except Exception as e:
-            logger.error(f"Failed to persist CRO state: {e}")
+        """Persists CRO state atomically to disk."""
+        os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
+        tmp_path = f"{self.state_file}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(self.state, f, indent=4)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, self.state_file)
 
     def register_boss_ping(self, timestamp: Optional[datetime] = None):
         """Registers a one-tap handshake ping from the Boss to refresh the 14-day watchdog."""

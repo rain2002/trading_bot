@@ -26,8 +26,8 @@ def test_staleness_detector():
     stale_ts = (now - timedelta(hours=50)).isoformat()
     assert is_bot_state_stale(stale_ts, now) is True
 
-    # None / Empty: Not stale (initial unseeded state)
-    assert is_bot_state_stale(None, now) is False
+    # None / Empty: Fail-closed (stale=True)
+    assert is_bot_state_stale(None, now) is True
 
 
 def test_manager_runner_initial_clean_run(tmp_path: Path):

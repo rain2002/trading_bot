@@ -121,8 +121,12 @@ class PortfolioManagerEngine(ManagerInterface):
     def _save_state(self):
         self.state["last_update"] = datetime.now(timezone.utc).isoformat()
         os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
-        with open(self.state_file, "w") as f:
+        tmp_path = f"{self.state_file}.tmp"
+        with open(tmp_path, "w") as f:
             json.dump(self.state, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, self.state_file)
 
     def reconcile_portfolio(
         self,

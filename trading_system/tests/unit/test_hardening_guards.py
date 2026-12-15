@@ -189,3 +189,60 @@ def test_manager_stale_fail_closed_and_missed_session_gap():
     assert check_missed_session_gap("2026-12-11", "2026-12-14") is None
     # Friday -> Tuesday (Monday missed) -> returns 2 elapsed business days
     assert check_missed_session_gap("2026-12-11", "2026-12-15") == 2
+
+
+def test_manager_wires_cro_emergency_halt_and_atomic_save(tmp_path):
+    from trading_system.scripts.run_manager import execute_manager_cycle
+
+    now_utc = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)
+    etf_state_path = str(tmp_path / "etf_gold_state.json")
+    bond_state_path = str(tmp_path / "bond_cash_state.json")
+    mgr_state_path = str(tmp_path / "manager_state.json")
+    eq_log_path = str(tmp_path / "manager_equity_log.csv")
+    ledger_path = str(tmp_path / "unitized_nav_ledger.json")
+
+    # Seed prior manager state (unitized_nav=60 -> prior_nav=48k) so 45k is -6.25% 1-day move (< 25% sanity threshold)
+    # while combined_fund_nav=65k is -35% vs CRO's 100k HWM -> triggers CRO_EMERGENCY_HALT
+    with open(mgr_state_path, "w") as f:
+        json.dump({
+            "unitized_nav": 60.0,
+            "hwm_unit_nav": 100.0,
+            "is_halted": False,
+        }, f)
+
+    with open(etf_state_path, "w") as f:
+        json.dump({
+            "bot_name": "ETF_AND_GOLD_BOT",
+            "nav": 45000.0,
+            "cash": 45000.0,
+            "positions": {},
+            "status": "HEALTHY_ACTIVE",
+            "last_run_timestamp": now_utc.isoformat(),
+            "last_bar_date": "2026-12-15",
+            "days_incubated": 5,
+        }, f)
+    with open(bond_state_path, "w") as f:
+        json.dump({
+            "bot_name": "BOND_AND_CASH_BOT",
+            "nav": 20000.0,
+            "cash": 20000.0,
+            "positions": {},
+            "status": "HEALTHY_ACTIVE",
+            "last_run_timestamp": now_utc.isoformat(),
+            "last_bar_date": "2026-12-15",
+            "days_incubated": 5,
+        }, f)
+
+    res = execute_manager_cycle(
+        etf_state_path=etf_state_path,
+        bond_cash_state_path=bond_state_path,
+        manager_state_path=mgr_state_path,
+        equity_log_path=eq_log_path,
+        ledger_path=ledger_path,
+        as_of=now_utc,
+        quotes_override={},
+    )
+    assert res["status"]["is_halted"] is True
+    assert "CRO_EMERGENCY_HALT" in str(res["status"]["halt_reason"])
+    assert (tmp_path / "cro_state.json").exists()
+    assert not (tmp_path / "manager_state.json.tmp").exists()
