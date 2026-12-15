@@ -201,11 +201,11 @@ def test_manager_wires_cro_emergency_halt_and_atomic_save(tmp_path):
     eq_log_path = str(tmp_path / "manager_equity_log.csv")
     ledger_path = str(tmp_path / "unitized_nav_ledger.json")
 
-    # Seed prior manager state (unitized_nav=60 -> prior_nav=48k) so 45k is -6.25% 1-day move (< 25% sanity threshold)
-    # while combined_fund_nav=65k is -35% vs CRO's 100k HWM -> triggers CRO_EMERGENCY_HALT
+    # Seed prior manager state (unitized_nav=65 -> prior_nav=52k) so 50k is -3.8% 1-day move (< 25% sanity, > -40% Manager kill switch)
+    # while combined_fund_nav=68k is -32% vs CRO's 100k HWM -> triggers CRO_EMERGENCY_HALT (-30%)
     with open(mgr_state_path, "w") as f:
         json.dump({
-            "unitized_nav": 60.0,
+            "unitized_nav": 65.0,
             "hwm_unit_nav": 100.0,
             "is_halted": False,
         }, f)
@@ -213,8 +213,8 @@ def test_manager_wires_cro_emergency_halt_and_atomic_save(tmp_path):
     with open(etf_state_path, "w") as f:
         json.dump({
             "bot_name": "ETF_AND_GOLD_BOT",
-            "nav": 45000.0,
-            "cash": 45000.0,
+            "nav": 50000.0,
+            "cash": 50000.0,
             "positions": {},
             "status": "HEALTHY_ACTIVE",
             "last_run_timestamp": now_utc.isoformat(),
@@ -224,8 +224,8 @@ def test_manager_wires_cro_emergency_halt_and_atomic_save(tmp_path):
     with open(bond_state_path, "w") as f:
         json.dump({
             "bot_name": "BOND_AND_CASH_BOT",
-            "nav": 20000.0,
-            "cash": 20000.0,
+            "nav": 18000.0,
+            "cash": 18000.0,
             "positions": {},
             "status": "HEALTHY_ACTIVE",
             "last_run_timestamp": now_utc.isoformat(),

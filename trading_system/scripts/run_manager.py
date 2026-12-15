@@ -742,9 +742,9 @@ def execute_manager_cycle(
     }
     if cro_status.exposure_scale_factor < float(manager.state.get("max_duration_scale", 1.0)):
         manager.state["max_duration_scale"] = cro_status.exposure_scale_factor
-    if cro_status.ladder_level == "EMERGENCY_HALT" or not cro_status.can_enter_new_trades:
-        if cro_status.ladder_level == "EMERGENCY_HALT":
-            manager.state["is_halted"] = True
+    if cro_status.ladder_level == "EMERGENCY_HALT":
+        manager.state["is_halted"] = True
+        if not manager.state.get("halt_reason"):
             manager.state["halt_reason"] = f"CRO_{cro_status.ladder_level}: {'; '.join(cro_status.active_breaches)}"
 
     # Hard reconciliation gap breach (> 0.1%) triggers trading halt
@@ -832,6 +832,7 @@ def execute_manager_cycle(
         "consecutive_unverified_quote_days": manager.state.get("consecutive_unverified_quote_days", 0),
         "unverified_quotes_warning": manager.state.get("unverified_quotes_warning"),
         "missed_session_warning": manager.state.get("missed_session_warning"),
+        "cro_status": manager.state.get("cro_status"),
         "quotes_used": quotes_used,
         "max_duration_scale": status.get("max_duration_scale", 1.0),
         "etf_report": {
