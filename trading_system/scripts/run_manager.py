@@ -346,6 +346,7 @@ def execute_manager_cycle(
     quotes_override: Optional[Dict[str, float]] = None,
     as_of: Optional[datetime] = None,
     expected_session_date: Optional[str] = None,
+    boss_ping: bool = False,
 ) -> Dict[str, Any]:
     data_dir = os.path.join(PROJECT_ROOT, "trading_system", "data")
     etf_state_path = etf_state_path or os.path.join(data_dir, "etf_gold_state.json")
@@ -731,13 +732,15 @@ def execute_manager_cycle(
     # Wire authoritative Central CRO against consolidated combined fund NAV
     cro_state_path = os.path.join(os.path.dirname(manager_state_path), "cro_state.json")
     cro = ChiefRiskOfficer(state_file=cro_state_path)
-    cro.register_boss_ping(current_time)
+    if boss_ping:
+        cro.register_boss_ping(current_time)
     cro_status = cro.evaluate_daily_cycle(current_nav=combined_fund_nav, as_of_time=current_time)
     manager.state["cro_status"] = {
         "ladder_level": cro_status.ladder_level,
         "exposure_scale_factor": cro_status.exposure_scale_factor,
         "can_enter_new_trades": cro_status.can_enter_new_trades,
         "daily_circuit_breaker_active": cro_status.daily_circuit_breaker_active,
+        "boss_away_active": cro_status.boss_away_active,
         "active_breaches": cro_status.active_breaches,
     }
     if cro_status.exposure_scale_factor < float(manager.state.get("max_duration_scale", 1.0)):
@@ -983,6 +986,7 @@ def main():
     parser.add_argument("--policy", default="FIXED_SHARES_PLUS_KILL_SWITCH", choices=["FIXED_SHARES_PLUS_KILL_SWITCH", "THROTTLE_AND_KILL_SWITCH"])
     parser.add_argument("--mode", default="PAPER", choices=["PAPER", "LIVE"], help="Execution mode (PAPER: GATE_B_PAPER eligible; LIVE: strictly LIVE_APPROVED)")
     parser.add_argument("--capital", type=float, default=80000.0)
+    parser.add_argument("--boss-ping", action="store_true", help="Explicit human check-in to reset 14-day CRO watchdog")
     args = parser.parse_args()
 
     print("=" * 80)
@@ -994,7 +998,12 @@ def main():
     print(f"Starting Capital : INR {args.capital:,.2f}")
     print("-" * 80)
 
-    res = execute_manager_cycle(policy=args.policy, mode=args.mode, initial_capital=args.capital)
+    res = execute_manager_cycle(
+        policy=args.policy,
+        mode=args.mode,
+        initial_capital=args.capital,
+        boss_ping=args.boss_ping,
+    )
 
     status = res["status"]
     if status.get("is_data_fault"):

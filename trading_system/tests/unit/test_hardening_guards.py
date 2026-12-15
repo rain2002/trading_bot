@@ -246,3 +246,83 @@ def test_manager_wires_cro_emergency_halt_and_atomic_save(tmp_path):
     assert "CRO_EMERGENCY_HALT" in str(res["status"]["halt_reason"])
     assert (tmp_path / "cro_state.json").exists()
     assert not (tmp_path / "manager_state.json.tmp").exists()
+
+
+def test_etf_bot_enforces_cro_entry_gate_and_exposure_scale(tmp_path):
+    runner = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    quotes = {
+        "GOLDBEES.NS": 100.0,
+        "MON100.NS": 200.0,
+        "NIFTYBEES.NS": 250.0,
+        "MID150BEES.NS": 250.0,
+        "LTGILTBEES.NS": 30.0,
+    }
+    res = runner.run_daily_cycle(
+        quotes=quotes,
+        inav_quotes={"MON100.NS": (200.0, datetime.now(timezone.utc))},
+        cro_can_enter=False,
+        cro_exposure_scale=0.0,
+    )
+    assert res["status"] == "SUCCESS"
+    # Risky assets must be blocked; only defensive LTGILTBEES.NS can be bought
+    for risky in ("GOLDBEES.NS", "MON100.NS", "NIFTYBEES.NS", "MID150BEES.NS"):
+        assert risky not in res["positions"]
+    assert "LTGILTBEES.NS" in res["positions"]
+
+
+def test_manager_does_not_auto_reset_boss_away_watchdog(tmp_path):
+    from trading_system.scripts.run_manager import execute_manager_cycle
+
+    now_utc = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)
+    etf_state_path = str(tmp_path / "etf_gold_state.json")
+    bond_state_path = str(tmp_path / "bond_cash_state.json")
+    mgr_state_path = str(tmp_path / "manager_state.json")
+    cro_state_path = str(tmp_path / "cro_state.json")
+
+    with open(cro_state_path, "w") as f:
+        json.dump({
+            "high_water_mark": 100000.0,
+            "start_of_day_nav": 100000.0,
+            "last_calendar_day": "2026-12-14",
+            "last_boss_ping": (now_utc - timedelta(days=15)).isoformat(),
+            "emergency_halt_active": False,
+        }, f)
+    with open(etf_state_path, "w") as f:
+        json.dump({
+            "bot_name": "ETF_AND_GOLD_BOT",
+            "nav": 80000.0,
+            "cash": 80000.0,
+            "positions": {},
+            "status": "HEALTHY_ACTIVE",
+            "last_run_timestamp": now_utc.isoformat(),
+            "last_bar_date": "2026-12-15",
+            "days_incubated": 5,
+        }, f)
+    with open(bond_state_path, "w") as f:
+        json.dump({
+            "bot_name": "BOND_AND_CASH_BOT",
+            "nav": 20000.0,
+            "cash": 20000.0,
+            "positions": {},
+            "status": "HEALTHY_ACTIVE",
+            "last_run_timestamp": now_utc.isoformat(),
+            "last_bar_date": "2026-12-15",
+            "days_incubated": 5,
+        }, f)
+
+    res = execute_manager_cycle(
+        etf_state_path=etf_state_path,
+        bond_cash_state_path=bond_state_path,
+        manager_state_path=mgr_state_path,
+        equity_log_path=str(tmp_path / "mgr_eq.csv"),
+        ledger_path=str(tmp_path / "ledger.json"),
+        as_of=now_utc,
+        quotes_override={},
+        boss_ping=False,
+    )
+    assert res["cro_status"]["boss_away_active"] is True
+    assert res["cro_status"]["can_enter_new_trades"] is False

@@ -433,6 +433,8 @@ class ETFGoldsPaperRunner:
         self,
         quotes: Optional[Dict[str, float]] = None,
         inav_quotes: Optional[Dict[str, Tuple[Optional[float], Optional[datetime]]]] = None,
+        cro_can_enter: bool = True,
+        cro_exposure_scale: float = 1.0,
     ) -> Dict[str, Any]:
         """
         Executes daily evaluation, drift monitoring, rebalancing, and state persistence.
@@ -443,6 +445,18 @@ class ETFGoldsPaperRunner:
             market_data={},
             portfolio_state=self.state
         )
+        # Apply authoritative CRO exposure scaling (e.g. 0.70 at -10% DD, 0.10 at -18% DD, 0.0 on halt)
+        scale = max(0.0, min(1.0, float(cro_exposure_scale)))
+        if scale < 1.0:
+            risky_syms = [s for s in target_weights if s != "LTGILTBEES.NS"]
+            freed = 0.0
+            for s in risky_syms:
+                orig = target_weights[s]
+                target_weights[s] = round(orig * scale, 6)
+                freed += orig - target_weights[s]
+            if "LTGILTBEES.NS" in target_weights:
+                target_weights["LTGILTBEES.NS"] = round(target_weights["LTGILTBEES.NS"] + freed, 6)
+
         symbols = list(target_weights.keys())
         stale_symbols: List[str] = []
 
@@ -531,6 +545,9 @@ class ETFGoldsPaperRunner:
                 diff = target_val - curr_val
 
                 if diff > 50.0 and self.state["cash"] > 100.0:
+                    if not cro_can_enter and sym != "LTGILTBEES.NS":
+                        logger.warning(f"[CRO ENTRY GATE] Blocking BUY for {sym}: CRO can_enter_new_trades=False")
+                        continue
                     px = quotes[sym]
                     if sym == "MON100.NS" and use_live_inav:
                         override = inav_quotes.get("MON100.NS") if inav_quotes is not None else None

@@ -20,6 +20,21 @@ if PROJECT_ROOT not in sys.path:
 from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner, ETFGoldsStrategy
 
 
+def get_pretrade_cro_limits() -> tuple[bool, float]:
+    """Read authoritative Manager & CRO risk limits before executing Bot 1."""
+    manager_path = os.path.join(PROJECT_ROOT, "trading_system", "data", "manager_state.json")
+    if not os.path.exists(manager_path):
+        return True, 1.0
+    with open(manager_path, "r") as f:
+        data = json.load(f)
+    if data.get("is_halted", False) or data.get("throttle_level", 0) >= 3:
+        return False, 0.0
+    cro_status = data.get("cro_status") or {}
+    can_enter = bool(cro_status.get("can_enter_new_trades", True))
+    scale = float(cro_status.get("exposure_scale_factor", data.get("max_duration_scale", 1.0)))
+    return can_enter, scale
+
+
 def main():
     print("=" * 80)
     print(">>> BOT 1: ETF & GOLD BOT (PHASE 1 - GATE B PAPER INCUBATION) <<<")
@@ -31,8 +46,11 @@ def main():
     print(f"Target   : 13-Week Paper Incubation Window")
     print("-" * 80)
 
+    cro_can_enter, cro_scale = get_pretrade_cro_limits()
+    print(f"Pre-Trade CRO Gate : can_enter={cro_can_enter} | exposure_scale={cro_scale:.2f}")
+
     runner = ETFGoldsPaperRunner()
-    result = runner.run_daily_cycle()
+    result = runner.run_daily_cycle(cro_can_enter=cro_can_enter, cro_exposure_scale=cro_scale)
 
     if result.get("status") == "FAIL_CLOSED":
         print(f"[FAIL-CLOSED] Execution aborted safely. Missing: {result.get('missing_quotes')} | Stale: {result.get('stale_quotes')}")
