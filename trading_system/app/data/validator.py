@@ -5,18 +5,24 @@ logger = get_logger("DataValidator")
 
 class DataValidator:
     @staticmethod
-    def validate_ohlcv(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    def validate_ohlcv(df: pd.DataFrame, symbol: str, as_of: pd.Timestamp | None = None) -> pd.DataFrame:
         """
         Validates the dataset according to rigorous quantitative standards.
-        Drops or quarantines invalid rows and logs warnings to prevent garbage-in-garbage-out.
+        Enforces chronological ordering, optional point-in-time cutoff (as_of),
+        and drops invalid OHLCV rows to prevent garbage-in-garbage-out.
         """
         original_len = len(df)
         if original_len == 0:
             logger.warning(f"Empty dataset provided for {symbol}")
             return df
-            
-        # 1. Remove duplicate timestamps
-        df = df[~df.index.duplicated(keep='first')]
+
+        # 1. Remove duplicate timestamps and enforce chronological order
+        df = df[~df.index.duplicated(keep='first')].sort_index()
+        if as_of is not None:
+            future_mask = df.index > as_of
+            if future_mask.any():
+                logger.warning(f"Dropping {future_mask.sum()} future-dated rows beyond {as_of} for {symbol}.")
+                df = df[~future_mask]
         
         # 2. Check for missing required fields
         required_cols = ['open', 'high', 'low', 'close', 'volume']

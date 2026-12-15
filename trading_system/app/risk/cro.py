@@ -96,12 +96,30 @@ class ChiefRiskOfficer:
             os.fsync(f.fileno())
         os.replace(tmp_path, self.state_file)
 
-    def register_boss_ping(self, timestamp: Optional[datetime] = None):
+    def register_boss_ping(
+        self,
+        timestamp: Optional[datetime] = None,
+        actor: Optional[str] = None,
+        run_id: Optional[str] = None,
+    ):
         """Registers a one-tap handshake ping from the Boss to refresh the 14-day watchdog."""
         ts = timestamp or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        prev_ping = self.state.get("last_boss_ping")
         self.state["last_boss_ping"] = ts.isoformat()
+        self.state["last_boss_ping_audit"] = {
+            "timestamp": ts.isoformat(),
+            "actor": actor or "manual_or_local",
+            "run_id": str(run_id) if run_id is not None else None,
+            "previous_last_boss_ping": prev_ping,
+            "new_boss_away_active": False,
+        }
         self._save_state()
-        logger.info(f"[CRO WATCHDOG] Boss handshake ping registered at {ts.isoformat()}. Watchdog reset to 14 days.")
+        logger.info(
+            f"[CRO WATCHDOG] Boss handshake ping registered at {ts.isoformat()} "
+            f"(actor={actor or 'manual_or_local'}, run_id={run_id}). Watchdog reset to 14 days."
+        )
 
     def reset_emergency_halt(self):
         """Allows manual reset of the -30% emergency halt by the Boss."""
@@ -386,3 +404,89 @@ class ChiefRiskOfficer:
             return False
 
         return True
+
+
+def read_pretrade_cro_authorization(
+    manager_path: Optional[str] = None,
+    as_of: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Shared fail-closed pre-trade CRO authorization reader for all production bots.
+    Rejects missing/corrupt files, halts, stale or future-dated timestamps,
+    and invalid/out-of-range exposure scales.
+    """
+    import math
+
+    def _deny(reason: str) -> Dict[str, Any]:
+        return {
+            "authorized": False,
+            "can_enter_new_trades": False,
+            "exposure_scale_factor": 0.0,
+            "max_duration_scale": 0.0,
+            "reason": reason,
+        }
+
+    m_path = manager_path or os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "data", "manager_state.json")
+    )
+    if not os.path.exists(m_path):
+        return _deny("MISSING_MANAGER_STATE")
+
+    try:
+        with open(m_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return _deny("CORRUPT_MANAGER_STATE")
+
+    if not isinstance(data, dict):
+        return _deny("INVALID_SCHEMA")
+
+    if data.get("is_halted", False) or data.get("is_stale", False) or int(data.get("throttle_level", 0)) >= 3:
+        return _deny("HALTED_OR_STALE")
+
+    last_update = data.get("last_update")
+    if not last_update:
+        return _deny("MISSING_TIMESTAMP")
+
+    try:
+        ts = datetime.fromisoformat(str(last_update))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        now = as_of or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        if (ts - now).total_seconds() > 300:
+            return _deny("FUTURE_TIMESTAMP")
+        max_hours = 72 if now.weekday() in (0, 6) else 48
+        if (now - ts).total_seconds() > max_hours * 3600:
+            return _deny("STALE_AUTHORIZATION")
+    except Exception:
+        return _deny("INVALID_TIMESTAMP")
+
+    cro_status = data.get("cro_status")
+    if not isinstance(cro_status, dict):
+        return _deny("MISSING_CRO_STATUS")
+    if "can_enter_new_trades" not in cro_status or "exposure_scale_factor" not in cro_status:
+        return _deny("INCOMPLETE_CRO_STATUS")
+    if not isinstance(cro_status["can_enter_new_trades"], bool):
+        return _deny("INVALID_ENTRY_FLAG")
+
+    try:
+        scale = float(cro_status["exposure_scale_factor"])
+        dur_scale = float(data.get("max_duration_scale", scale))
+    except (TypeError, ValueError):
+        return _deny("INVALID_SCALE_TYPE")
+
+    if not math.isfinite(scale) or scale < 0.0 or scale > 1.0:
+        return _deny("SCALE_OUT_OF_RANGE")
+    if not math.isfinite(dur_scale) or dur_scale < 0.0 or dur_scale > 1.0:
+        return _deny("DURATION_SCALE_OUT_OF_RANGE")
+
+    can_enter = bool(cro_status["can_enter_new_trades"])
+    return {
+        "authorized": True,
+        "can_enter_new_trades": can_enter,
+        "exposure_scale_factor": scale,
+        "max_duration_scale": min(dur_scale, scale) if can_enter else 0.0,
+        "reason": "OK",
+    }

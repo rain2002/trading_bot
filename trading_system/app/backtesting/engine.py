@@ -72,7 +72,7 @@ class EventDrivenBacktester:
                     fill = self.execution_adapter.submit_order(trade_request)
                     
                     # 7. Portfolio Update & Database Logging
-                    if fill['status'] == 'FILLED':
+                    if fill['status'] in ('FILLED', 'PARTIAL_FILL') and fill.get('filled_quantity', 0) != 0:
                         self.portfolio.update_position(symbol, fill['filled_quantity'], fill['fill_price'])
                         
                         # Log to DB

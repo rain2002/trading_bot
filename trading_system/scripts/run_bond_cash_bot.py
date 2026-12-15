@@ -22,26 +22,18 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+from trading_system.app.risk.cro import read_pretrade_cro_authorization
 
 logger = logging.getLogger("RunBondCashBot")
 
 
-def get_manager_duration_scale(manager_path: str | None = None) -> float:
-    """Fail-closed duration scale reader from manager_state.json (0.0 if missing/corrupt/halted)."""
+def get_manager_duration_scale(manager_path: str | None = None, as_of: datetime | None = None) -> float:
+    """Fail-closed duration scale reader via shared CRO authorization reader (0.0 if missing/corrupt/halted/stale)."""
     m_path = manager_path or os.path.join(PROJECT_ROOT, "trading_system", "data", "manager_state.json")
-    if not os.path.exists(m_path):
+    auth = read_pretrade_cro_authorization(manager_path=m_path, as_of=as_of)
+    if not auth["authorized"] or not auth["can_enter_new_trades"]:
         return 0.0
-    try:
-        with open(m_path, "r") as f:
-            data = json.load(f)
-        if not isinstance(data, dict) or data.get("is_halted", False) or data.get("is_stale", False) or data.get("throttle_level", 0) >= 3:
-            return 0.0
-        cro_status = data.get("cro_status")
-        if not isinstance(cro_status, dict) or not cro_status.get("can_enter_new_trades", False):
-            return 0.0
-        return min(float(data.get("max_duration_scale", 0.0)), float(cro_status.get("exposure_scale_factor", 0.0)))
-    except Exception:
-        return 0.0
+    return auth["max_duration_scale"]
 
 
 def main():

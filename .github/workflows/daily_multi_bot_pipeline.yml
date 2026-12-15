@@ -106,7 +106,7 @@ jobs:
           from trading_system.app.risk.cro import ChiefRiskOfficer
           now = datetime.now(timezone.utc)
           cro = ChiefRiskOfficer(state_file='trading_system/data/cro_state.json')
-          cro.register_boss_ping(now)
+          cro.register_boss_ping(now, actor='${{ github.actor }}', run_id='${{ github.run_id }}')
           mgr_path = 'trading_system/data/manager_state.json'
           if os.path.exists(mgr_path):
               with open(mgr_path, 'r') as f:

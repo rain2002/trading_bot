@@ -18,40 +18,19 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner, ETFGoldsStrategy
+from trading_system.app.risk.cro import read_pretrade_cro_authorization
 
 
 def get_pretrade_cro_limits(manager_path: str | None = None, as_of: datetime | None = None) -> tuple[bool, float]:
     """
-    Fail-closed pre-trade CRO authorization check.
-    Returns (False, 0.0) if manager_state.json is missing, malformed, stale, or missing cro_status.
+    Fail-closed pre-trade CRO authorization check via shared CRO reader.
+    Returns (False, 0.0) if manager_state.json is missing, malformed, stale, future-dated, or invalid.
     """
     m_path = manager_path or os.path.join(PROJECT_ROOT, "trading_system", "data", "manager_state.json")
-    if not os.path.exists(m_path):
+    auth = read_pretrade_cro_authorization(manager_path=m_path, as_of=as_of)
+    if not auth["authorized"]:
         return False, 0.0
-    try:
-        with open(m_path, "r") as f:
-            data = json.load(f)
-    except Exception:
-        return False, 0.0
-    if not isinstance(data, dict) or data.get("is_halted", False) or data.get("is_stale", False) or data.get("throttle_level", 0) >= 3:
-        return False, 0.0
-    last_update = data.get("last_update")
-    if not last_update:
-        return False, 0.0
-    try:
-        ts = datetime.fromisoformat(str(last_update))
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-        now = as_of or datetime.now(timezone.utc)
-        max_hours = 72 if now.weekday() in (0, 6) else 48
-        if (now - ts).total_seconds() > max_hours * 3600:
-            return False, 0.0
-    except Exception:
-        return False, 0.0
-    cro_status = data.get("cro_status")
-    if not isinstance(cro_status, dict) or "can_enter_new_trades" not in cro_status or "exposure_scale_factor" not in cro_status:
-        return False, 0.0
-    return bool(cro_status["can_enter_new_trades"]), float(cro_status["exposure_scale_factor"])
+    return auth["can_enter_new_trades"], auth["exposure_scale_factor"]
 
 
 def main():
