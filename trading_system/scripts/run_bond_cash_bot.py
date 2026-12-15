@@ -26,19 +26,22 @@ from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
 logger = logging.getLogger("RunBondCashBot")
 
 
-def get_manager_duration_scale() -> float:
-    """Reads max_duration_scale from manager_state.json if available."""
-    manager_path = os.path.join(PROJECT_ROOT, "trading_system", "data", "manager_state.json")
-    if os.path.exists(manager_path):
-        try:
-            with open(manager_path, "r") as f:
-                data = json.load(f)
-                if data.get("is_halted", False) or data.get("throttle_level", 0) >= 3:
-                    return 0.0
-                return float(data.get("max_duration_scale", 1.0))
-        except Exception:
-            pass
-    return 1.0
+def get_manager_duration_scale(manager_path: str | None = None) -> float:
+    """Fail-closed duration scale reader from manager_state.json (0.0 if missing/corrupt/halted)."""
+    m_path = manager_path or os.path.join(PROJECT_ROOT, "trading_system", "data", "manager_state.json")
+    if not os.path.exists(m_path):
+        return 0.0
+    try:
+        with open(m_path, "r") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("is_halted", False) or data.get("is_stale", False) or data.get("throttle_level", 0) >= 3:
+            return 0.0
+        cro_status = data.get("cro_status")
+        if not isinstance(cro_status, dict) or not cro_status.get("can_enter_new_trades", False):
+            return 0.0
+        return min(float(data.get("max_duration_scale", 0.0)), float(cro_status.get("exposure_scale_factor", 0.0)))
+    except Exception:
+        return 0.0
 
 
 def main():

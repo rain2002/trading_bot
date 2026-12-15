@@ -228,13 +228,13 @@ class ChiefRiskOfficer:
             status.ladder_level = "LADDER_STEP_3_FREEZE"
             status.active_breaches.append(f"DRAWDOWN_LADDER_STEP_3_FREEZE ({current_dd*100:.2f}% <= -24.0%)")
         elif current_dd <= self.BUFFETT_DRAWDOWN_PCT:
-            status.can_enter_new_trades = True
-            status.exposure_scale_factor = 0.10  # 90% Cash, max 10% exposure
+            # Monotonic: never loosen an already-triggered daily circuit breaker
+            status.exposure_scale_factor = min(status.exposure_scale_factor, 0.10)
             status.ladder_level = "LADDER_STEP_2_BUFFETT"
             status.active_breaches.append(f"DRAWDOWN_LADDER_STEP_2_BUFFETT ({current_dd*100:.2f}% <= -18.0%)")
         elif current_dd <= self.LYNCH_DRAWDOWN_PCT:
-            status.can_enter_new_trades = True
-            status.exposure_scale_factor = 0.70  # Cut open risk budget by 30%
+            # Monotonic: never loosen an already-triggered daily circuit breaker
+            status.exposure_scale_factor = min(status.exposure_scale_factor, 0.70)
             status.ladder_level = "LADDER_STEP_1_LYNCH"
             status.active_breaches.append(f"DRAWDOWN_LADDER_STEP_1_LYNCH ({current_dd*100:.2f}% <= -10.0%)")
         else:
@@ -248,9 +248,14 @@ class ChiefRiskOfficer:
             status.exposure_scale_factor = 0.0
             status.active_breaches.append("MACRO_RADAR_CRASH_WARNING")
 
-        # 6. Boss-Away Watchdog Mode
+        # 6. Boss-Away Watchdog Mode (fail-closed if last_boss_ping missing or unparseable)
         last_ping_str = self.state.get("last_boss_ping")
-        if last_ping_str:
+        if not last_ping_str:
+            status.boss_away_active = True
+            status.can_enter_new_trades = False
+            status.exposure_scale_factor = 0.0
+            status.active_breaches.append("BOSS_AWAY_WATCHDOG (Missing last_boss_ping)")
+        else:
             try:
                 last_ping = datetime.fromisoformat(last_ping_str)
                 # Ensure UTC aware
@@ -263,6 +268,10 @@ class ChiefRiskOfficer:
                     status.active_breaches.append(f"BOSS_AWAY_WATCHDOG (No check-in for > {self.BOSS_AWAY_TIMEOUT_DAYS} days)")
             except Exception as e:
                 logger.warning(f"Error parsing last_boss_ping: {e}")
+                status.boss_away_active = True
+                status.can_enter_new_trades = False
+                status.exposure_scale_factor = 0.0
+                status.active_breaches.append("BOSS_AWAY_WATCHDOG (Invalid last_boss_ping)")
 
         # Final action summary determination
         if status.active_breaches:

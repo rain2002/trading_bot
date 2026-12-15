@@ -95,6 +95,43 @@ jobs:
             exit 1
           fi
 
+      - name: "Preflight - Register Human Boss Check-In (if boss_ping=true)"
+        if: ${{ github.event.inputs.boss_ping == 'true' }}
+        env:
+          PYTHONPATH: .
+        run: |
+          python -c "
+          import json, os
+          from datetime import datetime, timezone
+          from trading_system.app.risk.cro import ChiefRiskOfficer
+          now = datetime.now(timezone.utc)
+          cro = ChiefRiskOfficer(state_file='trading_system/data/cro_state.json')
+          cro.register_boss_ping(now)
+          mgr_path = 'trading_system/data/manager_state.json'
+          if os.path.exists(mgr_path):
+              with open(mgr_path, 'r') as f:
+                  m = json.load(f)
+              nav = float(m.get('combined_fund_nav', 100000.0))
+              st = cro.evaluate_daily_cycle(current_nav=nav, as_of_time=now)
+              m['cro_status'] = {
+                  'ladder_level': st.ladder_level,
+                  'exposure_scale_factor': st.exposure_scale_factor,
+                  'can_enter_new_trades': st.can_enter_new_trades,
+                  'daily_circuit_breaker_active': st.daily_circuit_breaker_active,
+                  'boss_away_active': st.boss_away_active,
+                  'active_breaches': st.active_breaches,
+              }
+              m['max_duration_scale'] = st.exposure_scale_factor
+              m['last_update'] = now.isoformat()
+              tmp = mgr_path + '.tmp'
+              with open(tmp, 'w') as f:
+                  json.dump(m, f, indent=2)
+                  f.flush()
+                  os.fsync(f.fileno())
+              os.replace(tmp, mgr_path)
+              print(f'Preflight Boss check-in registered: scale={st.exposure_scale_factor}, can_enter={st.can_enter_new_trades}')
+          "
+
       - name: "Step 1 - Execute Bot 1 (ETF & Gold Bot)"
         env:
           PYTHONPATH: .
@@ -126,11 +163,7 @@ jobs:
           echo ">>> PIPELINE STEP 3: EXECUTING CENTRAL PORTFOLIO MANAGER <<<"
           echo "================================================================"
           # Independently reconciles Bot 1 and Bot 2, updates ledger, publishes max_duration_scale
-          BOSS_PING_ARG=""
-          if [ "${{ github.event.inputs.boss_ping }}" = "true" ]; then
-            BOSS_PING_ARG="--boss-ping"
-          fi
-          python trading_system/scripts/run_manager.py $BOSS_PING_ARG
+          python trading_system/scripts/run_manager.py
 
       - name: "Step 4 - Persist All Paper State Artifacts to State Branch"
         if: success()

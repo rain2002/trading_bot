@@ -326,3 +326,78 @@ def test_manager_does_not_auto_reset_boss_away_watchdog(tmp_path):
     )
     assert res["cro_status"]["boss_away_active"] is True
     assert res["cro_status"]["can_enter_new_trades"] is False
+
+
+def test_pretrade_cro_limits_and_duration_scale_fail_closed(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    import json
+    from trading_system.scripts.run_etf_gold_bot import get_pretrade_cro_limits
+    from trading_system.scripts.run_bond_cash_bot import get_manager_duration_scale
+
+    missing_path = str(tmp_path / "missing_manager.json")
+    assert get_pretrade_cro_limits(manager_path=missing_path) == (False, 0.0)
+    assert get_manager_duration_scale(manager_path=missing_path) == 0.0
+
+    corrupt_path = tmp_path / "corrupt_manager.json"
+    corrupt_path.write_text("{not valid json", encoding="utf-8")
+    assert get_pretrade_cro_limits(manager_path=str(corrupt_path)) == (False, 0.0)
+    assert get_manager_duration_scale(manager_path=str(corrupt_path)) == 0.0
+
+    now = datetime.now(timezone.utc)
+    stale_path = tmp_path / "stale_manager.json"
+    stale_payload = {
+        "is_halted": False,
+        "is_stale": False,
+        "max_duration_scale": 1.0,
+        "last_update": (now - timedelta(hours=80)).isoformat(),
+        "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
+    }
+    stale_path.write_text(json.dumps(stale_payload), encoding="utf-8")
+    assert get_pretrade_cro_limits(manager_path=str(stale_path), as_of=now) == (False, 0.0)
+
+    stale_flag_path = tmp_path / "stale_flag_manager.json"
+    stale_flag_payload = {
+        "is_halted": False,
+        "is_stale": True,
+        "max_duration_scale": 1.0,
+        "last_update": (now - timedelta(hours=1)).isoformat(),
+        "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
+    }
+    stale_flag_path.write_text(json.dumps(stale_flag_payload), encoding="utf-8")
+    assert get_manager_duration_scale(manager_path=str(stale_flag_path)) == 0.0
+
+    valid_path = tmp_path / "valid_manager.json"
+    valid_payload = {
+        "is_halted": False,
+        "is_stale": False,
+        "max_duration_scale": 1.0,
+        "last_update": (now - timedelta(hours=1)).isoformat(),
+        "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
+    }
+    valid_path.write_text(json.dumps(valid_payload), encoding="utf-8")
+    assert get_pretrade_cro_limits(manager_path=str(valid_path), as_of=now) == (True, 1.0)
+    assert get_manager_duration_scale(manager_path=str(valid_path)) == 1.0
+
+
+def test_cro_monotonic_circuit_breaker_under_drawdown_and_missing_boss_ping(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from trading_system.app.risk.cro import ChiefRiskOfficer
+
+    now = datetime(2026, 12, 15, 16, 0, 0, tzinfo=timezone.utc)
+    cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_state.json"))
+    # Missing boss ping must fail closed
+    cro.state["last_boss_ping"] = None
+    status_no_ping = cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
+    assert status_no_ping.boss_away_active is True
+    assert status_no_ping.can_enter_new_trades is False
+    assert status_no_ping.exposure_scale_factor == 0.0
+
+    # With valid boss ping, simultaneous -3% daily loss (>=2% circuit breaker) and -22.4% DD (-18% tier)
+    # must stay monotonic (can_enter_new_trades=False, exposure_scale_factor=0.0)
+    cro.register_boss_ping(now)
+    cro.evaluate_daily_cycle(current_nav=125000.0, as_of_time=now - timedelta(days=1))
+    cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
+    status_cb = cro.evaluate_daily_cycle(current_nav=97000.0, as_of_time=now + timedelta(hours=2))
+    assert status_cb.daily_circuit_breaker_active is True
+    assert status_cb.can_enter_new_trades is False
+    assert status_cb.exposure_scale_factor == 0.0
