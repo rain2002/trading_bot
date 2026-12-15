@@ -630,15 +630,15 @@
         </header>
 
         <!-- PRIMARY STATUS STRIP (OK / STALE / DATA FAULT / HALTED) -->
-        <section class="status-strip status-ok" aria-label="Fund Telemetry Operational Status">
+        <section class="status-strip status-stale" aria-label="Fund Telemetry Operational Status">
             <div class="status-badge-main">
                 <span>STATUS:</span>
-                <span>[OK]</span>
-                <span style="font-size: 0.85rem; font-weight: normal; margin-left: 6px;">(AUTONOMOUS TRADING OPERATION NOMINAL)</span>
+                <span>[STALE]</span>
+                <span style="font-size: 0.85rem; font-weight: normal; margin-left: 6px;">(TELEMETRY AGE (4d) EXCEEDS 3-DAY LIMIT)</span>
             </div>
             <div class="status-telemetry">
                 <span>LAST SESSION: <strong class="text-amber">2026-12-11</strong></span>
-                <span>DATA AGE: <strong class="text-amber">1d</strong></span>
+                <span>DATA AGE: <strong class="text-amber">4d</strong></span>
                 <span>MODE: <strong class="text-amber">PAPER</strong></span>
             </div>
         </section>
@@ -1132,8 +1132,8 @@
                             <tr>
                                 <td class="font-bold text-amber">NSE Whole-Market Candidate S2 (Non-ETF)</td>
                                 <td>₹80,000.00</td>
-                                <td>₹23,503.25</td>
-                                <td>₹85,078.25 (13 pos)</td>
+                                <td>₹13,270.76</td>
+                                <td>₹85,078.25 (15 pos)</td>
                                 <td><span class="badge-shadow">BULL_TRENDING</span></td>
                             </tr>
                         </tbody>
@@ -1353,7 +1353,7 @@
         <!-- FOOTER (ACTUAL RUN TIMES: 18:49–20:30 UTC & COMPILED TIMESTAMP) -->
         <footer class="terminal-footer" role="contentinfo">
             <div>ANTIGRAVITY // 1980s AMBER TERMINAL &bull; GATE B PAPER INCUBATION &bull; RUNNERS EXECUTE 18:49–20:30 UTC</div>
-            <div>STRICT READ-ONLY TELEMETRY &bull; PAGE COMPILED: 2026-12-12 12:26 UTC</div>
+            <div>STRICT READ-ONLY TELEMETRY &bull; PAGE COMPILED: 2026-12-15 03:45 UTC</div>
         </footer>
     </div>
 
