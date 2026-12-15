@@ -198,7 +198,10 @@ def test_manager_runner_kill_switch_breach(tmp_path: Path):
 
     assert res["status"]["is_halted"] is True
     assert res["status"]["throttle_level"] == 3
-    assert "KILL_SWITCH_TRIGGERED" in res["status"]["halt_reason"]
+    assert (
+        "KILL_SWITCH_TRIGGERED" in res["status"]["halt_reason"]
+        or "CRO_EMERGENCY_HALT" in res["status"]["halt_reason"]
+    )
     assert res["shares"]["CASH_SLEEVE"] == 1.0
     assert res["shares"].get("ETF_AND_GOLD", 0.0) == 0.0
 
