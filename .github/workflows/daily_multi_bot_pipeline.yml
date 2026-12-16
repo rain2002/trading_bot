@@ -208,7 +208,9 @@ jobs:
           cd /tmp/state_repo
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add \
+
+          STAGED_ANY=0
+          for f in \
             trading_system/data/etf_gold_state.json \
             trading_system/data/etf_gold_trades.csv \
             trading_system/data/etf_gold_equity_log.csv \
@@ -220,7 +222,27 @@ jobs:
             trading_system/data/manager_state.json \
             trading_system/data/manager_equity_log.csv \
             trading_system/data/cro_state.json \
-            trading_system/data/unitized_nav_ledger.json 2>/dev/null || true
+            trading_system/data/unitized_nav_ledger.json; do
+            if [ -f "$f" ]; then
+              git add -f "$f"
+              STAGED_ANY=1
+            fi
+          done
+
+          if [ "$STAGED_ANY" -eq 0 ]; then
+            echo "ERROR: No state artifacts found to persist."
+            exit 1
+          fi
+
+          # Verify SQLite order journals are tracked whenever their bot state exists
+          if [ -f trading_system/data/etf_gold_state.json ] && [ ! -f trading_system/data/etf_gold_orders.db ]; then
+            echo "ERROR: etf_gold_orders.db missing despite etf_gold_state.json existing."
+            exit 1
+          fi
+          if [ -f trading_system/data/bond_cash_state.json ] && [ ! -f trading_system/data/bond_cash_orders.db ]; then
+            echo "ERROR: bond_cash_orders.db missing despite bond_cash_state.json existing."
+            exit 1
+          fi
 
           if ! git diff --staged --quiet; then
             git commit -m "chore(state): persist daily multi-bot pipeline state [skip ci]"

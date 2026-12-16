@@ -3,7 +3,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from trading_system.app.common.interfaces import ExecutionAdapter
 
@@ -188,6 +188,10 @@ class PaperExecutionAdapter(ExecutionAdapter):
                 if status == "FILLED":
                     remaining_qty = 0.0
 
+                fee_bps = float(order.get("fee_bps", 0.0) or 0.0)
+                flat_fee = float(order.get("flat_fee", self.fixed_fee) if "flat_fee" in order else self.fixed_fee)
+                order_fees = round(abs(filled_qty) * fill_price * (fee_bps / 10000.0) + flat_fee, 4)
+
                 conn.execute(
                     """
                     INSERT INTO paper_orders (
@@ -204,7 +208,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
                         filled_qty,
                         remaining_qty,
                         fill_price,
-                        float(self.fixed_fee),
+                        order_fees,
                         status,
                         None,
                     ),
@@ -221,6 +225,8 @@ class PaperExecutionAdapter(ExecutionAdapter):
         order_id: str,
         fill_qty: Optional[float] = None,
         price_hint: Optional[float] = None,
+        fee_bps: float = 0.0,
+        flat_fee: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Advances a PARTIAL_FILL order by filling remaining quantity (or a slice of it)."""
         with self._connect() as conn:
@@ -247,7 +253,9 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     if total_abs > 0
                     else exec_price
                 )
-                new_fees = float(row["total_fees"]) + float(self.fixed_fee)
+                eff_flat = float(self.fixed_fee) if flat_fee is None else float(flat_fee)
+                slice_fees = round(abs(slice_qty) * exec_price * (float(fee_bps) / 10000.0) + eff_flat, 4)
+                new_fees = round(float(row["total_fees"]) + slice_fees, 4)
                 new_status = "FILLED" if abs(new_rem) <= 1e-9 else "PARTIAL_FILL"
                 if new_status == "FILLED":
                     new_rem = 0.0
@@ -266,10 +274,19 @@ class PaperExecutionAdapter(ExecutionAdapter):
                 rec = self._row_to_receipt(updated)
                 rec["last_fill_price"] = round(exec_price, 4)
                 rec["last_fill_quantity"] = slice_qty
+                rec["last_fill_fees"] = slice_fees
                 return rec
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+
+    def get_open_partial_orders(self) -> List[Dict[str, Any]]:
+        """Returns all orders currently in PARTIAL_FILL state for progression."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM paper_orders WHERE status = 'PARTIAL_FILL' ORDER BY rowid ASC"
+            ).fetchall()
+            return [self._row_to_receipt(r) for r in rows]
 
     def get_order_status(self, order_id: str) -> Optional[Dict[str, Any]]:
         """Returns persisted execution receipt for restart/retry recovery."""

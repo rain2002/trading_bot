@@ -489,6 +489,9 @@ class ETFGoldsPaperRunner:
             if sym in quotes:
                 self.state["positions"][sym]["last_price"] = quotes[sym]
 
+        now_dt = datetime.now(timezone.utc)
+        self.process_open_partial_orders(quotes, now_dt)
+
         holdings_value = sum(
             pos["shares"] * quotes[sym]
             for sym, pos in self.state["positions"].items()
@@ -503,7 +506,6 @@ class ETFGoldsPaperRunner:
             for sym in symbols
         }
 
-        now_dt = datetime.now(timezone.utc)
         should_rebal, rebal_reason = self.evaluate_rebalance_trigger(current_weights, target_weights, now_dt)
 
         if should_rebal:
@@ -516,48 +518,22 @@ class ETFGoldsPaperRunner:
                 diff = target_val - curr_val
 
                 if diff < -50.0 and sym in self.state["positions"]:  # Trim excess
-                    pos = self.state["positions"][sym]
                     sh_to_sell = int(abs(diff) // quotes[sym])
                     if sh_to_sell > 0:
+                        stt_bps = STT_EQUITY_SELL_BPS if sym in ["NIFTYBEES.NS", "MID150BEES.NS"] else 0.0
+                        sell_fee_bps = SLIPPAGE_BPS + stt_bps + EXCHANGE_FEES_BPS
                         receipt = self.order_journal.submit_order({
                             "client_order_id": f"ETF-{now_dt.strftime('%Y%m%d')}-{sym}-SELL-{sh_to_sell}",
                             "symbol": sym,
                             "quantity": -sh_to_sell,
                             "price_hint": float(quotes[sym]),
+                            "fee_bps": sell_fee_bps,
+                            "flat_fee": FLAT_DP_FEE,
                         })
-                        if receipt["status"] not in ("FILLED", "PARTIAL_FILL") or receipt.get("filled_quantity", 0) == 0:
+                        if receipt["status"] not in ("FILLED", "PARTIAL_FILL") or receipt.get("cumulative_filled_quantity", receipt.get("filled_quantity", 0)) == 0:
                             logger.warning(f"[ORDER REJECTED] SELL {sh_to_sell} {sym}: {receipt.get('reason', receipt['status'])}")
                             continue
-
-                        filled_sh = abs(int(receipt["filled_quantity"]))
-                        fill_px = float(receipt["fill_price"])
-                        trade_val = filled_sh * fill_px
-                        slip = trade_val * (SLIPPAGE_BPS / 10000.0)
-                        dp = FLAT_DP_FEE
-                        stt = trade_val * (STT_EQUITY_SELL_BPS / 10000.0) if sym in ["NIFTYBEES.NS", "MID150BEES.NS"] else 0.0
-                        exch = trade_val * (EXCHANGE_FEES_BPS / 10000.0)
-                        total_fees = slip + dp + stt + exch
-
-                        # Capital gains tax calculation
-                        entry_px = pos.get("entry_price", fill_px)
-                        gain = (fill_px - entry_px) * filled_sh
-                        tax = 0.0
-                        if gain > 0:
-                            entry_dt_str = pos.get("entry_date", now_dt.strftime("%Y-%m-%d"))
-                            try:
-                                h_days = (now_dt.date() - datetime.strptime(entry_dt_str, "%Y-%m-%d").date()).days
-                            except Exception:
-                                h_days = 0
-                            tax_rate = 0.125 if h_days >= 365 else 0.15
-                            tax = gain * tax_rate
-
-                        proceeds = trade_val - total_fees - tax
-                        self.state["cash"] += proceeds
-                        pos["shares"] -= filled_sh
-                        if pos["shares"] <= 0:
-                            del self.state["positions"][sym]
-                        self.log_trade(sym, "SELL", filled_sh, fill_px, proceeds, total_fees, tax)
-                        logger.info(f"Sold {filled_sh} shs of {sym} @ INR {fill_px:.2f} (Proceeds: INR {proceeds:.2f})")
+                        self._apply_order_fill(sym, "SELL", receipt, now_dt, is_incremental=False)
 
             # 2. Buys second using available cash
             for sym, target_w in target_weights.items():
@@ -587,39 +563,19 @@ class ETFGoldsPaperRunner:
                         total_cost = trade_val + total_fees
 
                         if self.state["cash"] >= total_cost:
+                            buy_fee_bps = SLIPPAGE_BPS + STAMP_DUTY_BUY_BPS + EXCHANGE_FEES_BPS
                             receipt = self.order_journal.submit_order({
                                 "client_order_id": f"ETF-{now_dt.strftime('%Y%m%d')}-{sym}-BUY-{sh_to_buy}",
                                 "symbol": sym,
                                 "quantity": sh_to_buy,
                                 "price_hint": float(px),
+                                "fee_bps": buy_fee_bps,
+                                "flat_fee": 0.0,
                             })
-                            if receipt["status"] not in ("FILLED", "PARTIAL_FILL") or receipt.get("filled_quantity", 0) == 0:
+                            if receipt["status"] not in ("FILLED", "PARTIAL_FILL") or receipt.get("cumulative_filled_quantity", receipt.get("filled_quantity", 0)) == 0:
                                 logger.warning(f"[ORDER REJECTED] BUY {sh_to_buy} {sym}: {receipt.get('reason', receipt['status'])}")
                                 continue
-
-                            filled_sh = abs(int(receipt["filled_quantity"]))
-                            fill_px = float(receipt["fill_price"])
-                            filled_val = filled_sh * fill_px
-                            filled_fees = filled_val * ((SLIPPAGE_BPS + STAMP_DUTY_BUY_BPS + EXCHANGE_FEES_BPS) / 10000.0)
-                            filled_cost = filled_val + filled_fees
-
-                            self.state["cash"] -= filled_cost
-                            if sym not in self.state["positions"]:
-                                self.state["positions"][sym] = {
-                                    "shares": filled_sh,
-                                    "entry_price": fill_px,
-                                    "last_price": fill_px,
-                                    "entry_date": now_dt.strftime("%Y-%m-%d")
-                                }
-                            else:
-                                pos = self.state["positions"][sym]
-                                prev_sh = pos["shares"]
-                                pos["shares"] += filled_sh
-                                pos["entry_price"] = ((prev_sh * pos["entry_price"]) + (filled_sh * fill_px)) / pos["shares"]
-                                pos["last_price"] = fill_px
-
-                            self.log_trade(sym, "BUY", filled_sh, fill_px, filled_cost, filled_fees, 0.0)
-                            logger.info(f"Bought {sh_to_buy} shs of {sym} @ INR {px:.2f} (Cost: INR {total_cost:.2f})")
+                            self._apply_order_fill(sym, "BUY", receipt, now_dt, is_incremental=False)
 
             self.state["last_rebalance_date"] = now_dt.isoformat()
 
@@ -641,3 +597,102 @@ class ETFGoldsPaperRunner:
             "weeks_incubated": round(self.state["days_incubated"] / 7.0, 1),
             "incubation_progress_pct": round(min(100.0, (self.state["days_incubated"] / INCUBATION_TARGET_DAYS) * 100.0), 1)
         }
+
+    def _apply_order_fill(
+        self,
+        sym: str,
+        side: str,
+        receipt: Dict[str, Any],
+        now_dt: datetime,
+        is_incremental: bool = False,
+    ) -> int:
+        """Applies only the un-applied fill delta from a journal receipt to portfolio state."""
+        order_id = str(receipt["order_id"])
+        applied_map = self.state.setdefault("applied_order_fills", {})
+        already_applied = float(applied_map.get(order_id, 0.0))
+        cum_filled = abs(float(receipt.get("cumulative_filled_quantity", receipt.get("filled_quantity", 0.0))))
+        delta_sh = int(round(cum_filled - already_applied))
+        if delta_sh <= 0:
+            return 0
+
+        fill_px = float(receipt["last_fill_price"]) if is_incremental and "last_fill_price" in receipt else float(receipt["fill_price"])
+        fill_fees = float(receipt["last_fill_fees"]) if is_incremental and "last_fill_fees" in receipt else float(receipt["total_fees"])
+
+        if side == "SELL":
+            pos = self.state["positions"].get(sym)
+            if not pos or pos["shares"] <= 0:
+                return 0
+            sell_sh = min(delta_sh, int(pos["shares"]))
+            trade_val = sell_sh * fill_px
+            entry_px = pos.get("entry_price", fill_px)
+            gain = (fill_px - entry_px) * sell_sh
+            tax = 0.0
+            if gain > 0:
+                entry_dt_str = pos.get("entry_date", now_dt.strftime("%Y-%m-%d"))
+                try:
+                    h_days = (now_dt.date() - datetime.strptime(entry_dt_str, "%Y-%m-%d").date()).days
+                except Exception:
+                    h_days = 0
+                tax_rate = 0.125 if h_days >= 365 else 0.15
+                tax = gain * tax_rate
+
+            proceeds = trade_val - fill_fees - tax
+            self.state["cash"] += proceeds
+            pos["shares"] -= sell_sh
+            if pos["shares"] <= 0:
+                del self.state["positions"][sym]
+            self.log_trade(sym, "SELL", sell_sh, fill_px, proceeds, fill_fees, tax)
+            logger.info(f"Sold {sell_sh} shs of {sym} @ INR {fill_px:.2f} (Proceeds: INR {proceeds:.2f})")
+            applied_map[order_id] = already_applied + sell_sh
+            return sell_sh
+
+        filled_val = delta_sh * fill_px
+        filled_cost = filled_val + fill_fees
+        self.state["cash"] -= filled_cost
+        if sym not in self.state["positions"]:
+            self.state["positions"][sym] = {
+                "shares": delta_sh,
+                "entry_price": fill_px,
+                "last_price": fill_px,
+                "entry_date": now_dt.strftime("%Y-%m-%d"),
+            }
+        else:
+            pos = self.state["positions"][sym]
+            prev_sh = pos["shares"]
+            pos["shares"] += delta_sh
+            pos["entry_price"] = ((prev_sh * pos["entry_price"]) + (delta_sh * fill_px)) / pos["shares"]
+            pos["last_price"] = fill_px
+        self.log_trade(sym, "BUY", delta_sh, fill_px, filled_cost, fill_fees, 0.0)
+        logger.info(f"Bought {delta_sh} shs of {sym} @ INR {fill_px:.2f} (Cost: INR {filled_cost:.2f})")
+        applied_map[order_id] = already_applied + delta_sh
+        return delta_sh
+
+    def process_open_partial_orders(
+        self,
+        quotes: Dict[str, float],
+        now_dt: datetime,
+        fill_qty: Optional[float] = None,
+    ) -> int:
+        """Advances any open PARTIAL_FILL orders in SQLite and applies incremental fills."""
+        progressed = 0
+        for order in self.order_journal.get_open_partial_orders():
+            sym = order["symbol"]
+            if sym not in quotes or quotes[sym] <= 0:
+                continue
+            side = "BUY" if float(order["requested_quantity"]) > 0 else "SELL"
+            if side == "BUY":
+                fee_bps = SLIPPAGE_BPS + STAMP_DUTY_BUY_BPS + EXCHANGE_FEES_BPS
+            else:
+                stt_bps = STT_EQUITY_SELL_BPS if sym in ["NIFTYBEES.NS", "MID150BEES.NS"] else 0.0
+                fee_bps = SLIPPAGE_BPS + stt_bps + EXCHANGE_FEES_BPS
+            receipt = self.order_journal.fill_remaining(
+                order["order_id"],
+                fill_qty=fill_qty,
+                price_hint=float(quotes[sym]),
+                fee_bps=fee_bps,
+                flat_fee=0.0,
+            )
+            if receipt:
+                self._apply_order_fill(sym, side, receipt, now_dt, is_incremental=True)
+                progressed += 1
+        return progressed

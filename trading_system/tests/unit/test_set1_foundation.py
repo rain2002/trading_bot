@@ -424,3 +424,159 @@ def test_set122_partial_fill_cost_basis_and_authoritative_bot_journals(tmp_path)
     )
     assert etf_runner.state["cash"] == pytest.approx(initial_cash)
     assert etf_runner.state["positions"] == {}
+
+
+def test_set123_gitignore_allows_production_order_dbs():
+    import subprocess
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[3]
+    for db_rel in ("trading_system/data/etf_gold_orders.db", "trading_system/data/bond_cash_orders.db"):
+        res = subprocess.run(["git", "check-ignore", "-v", db_rel], cwd=str(repo_root), capture_output=True, text=True)
+        # Exit 1 = no matching rule (not ignored); exit 0 with leading '!' rule = explicitly unignored
+        assert res.returncode == 1 or f"!{db_rel}" in res.stdout, f"{db_rel} is still ignored: {res.stdout}"
+
+
+def test_set123_etf_and_bond_full_fill_and_fee_reconciliation(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    # 1. ETF full buy + sell cycle with SQLite fee == trade_log fee reconciliation
+    etf = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    quotes = {"GOLDBEES.NS": 100.0, "MON100.NS": 200.0, "NIFTYBEES.NS": 250.0, "MID150BEES.NS": 200.0, "LTGILTBEES.NS": 30.0}
+    inav = {"MON100.NS": (200.0, datetime.now(timezone.utc))}
+    res = etf.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
+    assert res["status"] == "SUCCESS"
+    assert len(etf.state["positions"]) == 5
+
+    trades_df = pd.read_csv(tmp_path / "etf_trades.csv")
+    assert len(trades_df) == 5
+    for oid, applied_qty in etf.state["applied_order_fills"].items():
+        rec = etf.order_journal.get_order_status(oid)
+        assert rec is not None
+        assert rec["status"] == "FILLED"
+        assert rec["total_fees"] > 0
+        matching_rows = trades_df[trades_df["symbol"] == rec["symbol"]]
+        assert len(matching_rows) == 1
+        assert float(matching_rows.iloc[0]["fees_paid"]) == pytest.approx(rec["total_fees"], abs=1e-2)
+        assert int(matching_rows.iloc[0]["shares"]) == int(applied_qty)
+
+    # Trigger a sell by doubling GOLDBEES.NS price and moving last_rebalance_date back 35 days
+    etf.state["last_rebalance_date"] = (datetime.now(timezone.utc) - timedelta(days=35)).isoformat()
+    quotes_sell = dict(quotes)
+    quotes_sell["GOLDBEES.NS"] = 220.0
+    res2 = etf.run_daily_cycle(quotes=quotes_sell, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
+    assert res2["status"] == "SUCCESS"
+    trades_df2 = pd.read_csv(tmp_path / "etf_trades.csv")
+    assert "SELL" in set(trades_df2["side"])
+    sell_oids = [oid for oid in etf.state["applied_order_fills"] if "-SELL-" in oid]
+    assert len(sell_oids) >= 1
+    for oid in sell_oids:
+        rec = etf.order_journal.get_order_status(oid)
+        assert rec["status"] == "FILLED"
+        assert rec["total_fees"] > 0
+
+    # 2. Bond/Cash full buy + sell cycle with SQLite fee == trade_log fee reconciliation
+    bond = BondCashPaperRunner(
+        state_file=str(tmp_path / "bond_state.json"),
+        trades_file=str(tmp_path / "bond_trades.csv"),
+        equity_log_file=str(tmp_path / "bond_eq.csv"),
+    )
+    b_quotes = {"LIQUIDBEES.NS": 1000.0, "LTGILTBEES.NS": 30.0}
+    eod_dt = datetime.now(timezone.utc) - timedelta(days=1)
+    b_res = bond.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=eod_dt)
+    assert b_res["status"] == "SUCCESS"
+    assert len(bond.state["positions"]) == 1
+    b_trades = pd.read_csv(tmp_path / "bond_trades.csv")
+    assert len(b_trades) == 1
+    for oid in bond.state["applied_order_fills"]:
+        rec = bond.order_journal.get_order_status(oid)
+        assert rec["status"] == "FILLED"
+        assert rec["total_fees"] > 0
+        row = b_trades[b_trades["symbol"] == rec["symbol"]].iloc[0]
+        fee_col = "fees_paid" if "fees_paid" in b_trades.columns else "fees"
+        assert float(row[fee_col]) == pytest.approx(rec["total_fees"], abs=1e-2)
+
+
+def test_set123_partial_fill_delta_replay_and_progression(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    etf = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    etf.order_journal.max_fill_ratio = 0.5
+    now_dt = datetime.now(timezone.utc)
+
+    receipt = etf.order_journal.submit_order({
+        "client_order_id": "ETF-PARTIAL-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 100,
+        "price_hint": 100.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    assert receipt["status"] == "PARTIAL_FILL"
+    assert receipt["filled_quantity"] == pytest.approx(50.0)
+
+    applied1 = etf._apply_order_fill("GOLDBEES.NS", "BUY", receipt, now_dt, is_incremental=False)
+    assert applied1 == 50
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 50
+    cash_after_1 = etf.state["cash"]
+
+    # Replaying the exact same PARTIAL_FILL receipt must apply 0 shares (no double count!)
+    applied_replay = etf._apply_order_fill("GOLDBEES.NS", "BUY", receipt, now_dt, is_incremental=False)
+    assert applied_replay == 0
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 50
+    assert etf.state["cash"] == pytest.approx(cash_after_1)
+
+    # Progress remaining 50 shares at INR 110.0 via process_open_partial_orders
+    progressed = etf.process_open_partial_orders({"GOLDBEES.NS": 110.0}, now_dt)
+    assert progressed == 1
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 100
+    assert etf.state["positions"]["GOLDBEES.NS"]["entry_price"] == pytest.approx(105.0)
+    final_rec = etf.order_journal.get_order_status("ETF-PARTIAL-1")
+    assert final_rec["status"] == "FILLED"
+    assert final_rec["remaining_quantity"] == pytest.approx(0.0)
+
+
+def test_set123_crash_recovery_after_journal_commit(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    state_f = str(tmp_path / "etf_state.json")
+    trades_f = str(tmp_path / "etf_trades.csv")
+    eq_f = str(tmp_path / "etf_eq.csv")
+
+    runner1 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    initial_cash = runner1.state["cash"]
+
+    # Simulate crash during _save_state AFTER SQLite journal already committed
+    runner1._save_state = MagicMock(side_effect=RuntimeError("simulated disk crash"))
+    quotes = {"GOLDBEES.NS": 100.0, "MON100.NS": 200.0, "NIFTYBEES.NS": 250.0, "MID150BEES.NS": 200.0, "LTGILTBEES.NS": 30.0}
+    inav = {"MON100.NS": (200.0, datetime.now(timezone.utc))}
+    with pytest.raises(RuntimeError, match="simulated disk crash"):
+        runner1.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
+
+    # Restart from persisted JSON (still pre-trade) + existing SQLite journal (has committed orders)
+    runner2 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    assert runner2.state["cash"] == pytest.approx(initial_cash)
+    assert runner2.state["positions"] == {}
+
+    # Re-running the cycle recovers idempotently from SQLite receipts and applies fills once
+    res = runner2.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
+    assert res["status"] == "SUCCESS"
+    assert len(runner2.state["positions"]) == 5
+    assert runner2.state["cash"] < initial_cash
+
+    # A second run on the same day does not double-apply any order
+    cash_settled = runner2.state["cash"]
+    positions_settled = dict(runner2.state["positions"])
+    runner2.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
+    assert runner2.state["cash"] == pytest.approx(cash_settled)
+    assert runner2.state["positions"] == positions_settled
+
