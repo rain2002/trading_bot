@@ -135,20 +135,20 @@ def test_cro_boss_away_watchdog_mode(cro):
     now = datetime(2026, 11, 4, tzinfo=timezone.utc)
     
     # Ping 5 days ago -> GREEN
-    cro.register_boss_ping(timestamp=now - timedelta(days=5))
+    cro.register_boss_ping(timestamp=now - timedelta(days=5), actor="boss", authorized_actors=["boss"])
     s1 = cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
     assert s1.boss_away_active is False
     assert s1.can_enter_new_trades is True
 
     # Inactivity for 16 days (> 14 days) -> TRIPPED
-    cro.register_boss_ping(timestamp=now - timedelta(days=16))
+    cro.register_boss_ping(timestamp=now - timedelta(days=16), actor="boss", authorized_actors=["boss"])
     s2 = cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
     assert s2.boss_away_active is True
     assert s2.can_enter_new_trades is False
     assert s2.exposure_scale_factor == 0.0
 
     # Boss checks in -> instant restoration
-    cro.register_boss_ping(timestamp=now)
+    cro.register_boss_ping(timestamp=now, actor="boss", authorized_actors=["boss"])
     s3 = cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
     assert s3.boss_away_active is False
     assert s3.can_enter_new_trades is True

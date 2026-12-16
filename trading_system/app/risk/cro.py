@@ -109,7 +109,9 @@ class ChiefRiskOfficer:
         allowlist = authorized_actors
         if allowlist is None and env_allowlist:
             allowlist = [a.strip() for a in env_allowlist.split(",") if a.strip()]
-        if allowlist is not None and actor_name not in allowlist:
+        if not allowlist:
+            raise PermissionError("Fail-Closed: CRO_AUTHORIZED_ACTORS or explicit authorized_actors allowlist is required.")
+        if actor_name not in allowlist:
             raise PermissionError(f"Unauthorized boss_ping actor '{actor_name}'; allowed={allowlist}")
 
         ts = timestamp or datetime.now(timezone.utc)

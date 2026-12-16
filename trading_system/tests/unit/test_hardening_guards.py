@@ -397,7 +397,7 @@ def test_cro_monotonic_circuit_breaker_under_drawdown_and_missing_boss_ping(tmp_
 
     # With valid boss ping, simultaneous -3% daily loss (>=2% circuit breaker) and -22.4% DD (-18% tier)
     # must stay monotonic (can_enter_new_trades=False, exposure_scale_factor=0.0)
-    cro.register_boss_ping(now)
+    cro.register_boss_ping(now, actor="boss", authorized_actors=["boss"])
     cro.evaluate_daily_cycle(current_nav=125000.0, as_of_time=now - timedelta(days=1))
     cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
     status_cb = cro.evaluate_daily_cycle(current_nav=97000.0, as_of_time=now + timedelta(hours=2))

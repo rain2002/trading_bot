@@ -142,17 +142,21 @@ class MultiAssetBacktester:
                 if qty_to_trade != 0:
                     exec_price = current_price
                     if self.execute_next_bar:
-                        if t_idx + 1 >= len(timeline):
-                            continue
-                        next_time = timeline[t_idx + 1]
                         sym_df = universe_data.get(sym)
-                        if sym_df is None or next_time not in sym_df.index:
+                        if sym_df is None:
                             continue
-                        next_row = sym_df.loc[next_time]
-                        if isinstance(next_row, pd.DataFrame):
-                            next_row = next_row.iloc[0]
+                        future_bars = sym_df[sym_df.index > current_time]
+                        if future_bars.empty:
+                            continue
+                        next_row = future_bars.iloc[0]
                         exec_price = float(next_row["open"]) if "open" in next_row.index else float(next_row["close"])
                         if math.isnan(exec_price) or exec_price <= 0:
+                            continue
+
+                    # Re-check buying power at actual execution price (open of next bar)
+                    if qty_to_trade > 0 and (qty_to_trade * exec_price) > self.portfolio.cash:
+                        qty_to_trade = int(self.portfolio.cash / exec_price)
+                        if qty_to_trade <= 0:
                             continue
 
                     side = "BUY" if qty_to_trade > 0 else "SELL"

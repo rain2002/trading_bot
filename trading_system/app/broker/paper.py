@@ -132,9 +132,13 @@ class PaperBrokerAdapter(BrokerAdapter):
         if side_norm not in ("BUY", "SELL"):
             return {"success": False, "error": f"Unsupported order side: {side_norm}"}
 
+        import hashlib
         coid = client_order_id or f"BOT-PAPER-{uuid.uuid4().hex[:10]}"
+        fingerprint = hashlib.sha256(f"{symbol}|{side_norm}|{abs_qty:.8f}".encode("utf-8")).hexdigest()
         for existing in self.orders:
             if existing.get("client_order_id") == coid:
+                if existing.get("request_fingerprint") != fingerprint:
+                    return {"success": False, "error": f"Idempotency conflict for client_order_id={coid}"}
                 return {"success": True, "message": f"Idempotent replay for {coid}", "order": dict(existing)}
 
         val = abs_qty * price
@@ -149,6 +153,7 @@ class PaperBrokerAdapter(BrokerAdapter):
         order_record = {
             "id": order_id,
             "client_order_id": coid,
+            "request_fingerprint": fingerprint,
             "symbol": symbol,
             "qty": abs_qty,
             "side": side_norm,

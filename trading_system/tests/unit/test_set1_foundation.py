@@ -61,7 +61,7 @@ def test_shared_cro_authorization_rejects_future_and_out_of_range_scales(tmp_pat
 def test_cro_boss_ping_records_audit_trail(tmp_path):
     now = datetime(2026, 12, 15, 20, 0, 0, tzinfo=timezone.utc)
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_state.json"))
-    cro.register_boss_ping(timestamp=now, actor="rain2002", run_id="49637509064")
+    cro.register_boss_ping(timestamp=now, actor="rain2002", run_id="49637509064", authorized_actors=["rain2002"])
 
     audit = cro.state.get("last_boss_ping_audit")
     assert isinstance(audit, dict)
@@ -251,3 +251,96 @@ def test_cro_strict_schema_and_append_only_audit_log(tmp_path):
 
     with pytest.raises(PermissionError):
         cro.register_boss_ping(timestamp=now, actor="intruder", run_id="999", authorized_actors=["rain2002"])
+
+
+def test_set12_sqlite_journal_partial_lifecycle_and_idempotency_conflict(tmp_path):
+    from trading_system.app.broker.paper import PaperBrokerAdapter
+
+    # require_durable=True without journal_path fails closed
+    with pytest.raises(ValueError):
+        PaperExecutionAdapter(require_durable=True)
+
+    db_path = str(tmp_path / "orders.db")
+    adapter = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=2.0, max_fill_ratio=0.4, journal_path=db_path)
+
+    # Partial fill tracks requested, cumulative filled, remaining, avg price, and fees
+    p1 = adapter.submit_order({"client_order_id": "life-1", "symbol": "NVDA", "quantity": 10, "price_hint": 100.0})
+    assert p1["status"] == "PARTIAL_FILL"
+    assert p1["requested_quantity"] == pytest.approx(10.0)
+    assert p1["cumulative_filled_quantity"] == pytest.approx(4.0)
+    assert p1["remaining_quantity"] == pytest.approx(6.0)
+    assert p1["total_fees"] == pytest.approx(2.0)
+
+    # Conflicting reuse of client_order_id -> REJECTED with IDEMPOTENCY_CONFLICT
+    conflict = adapter.submit_order({"client_order_id": "life-1", "symbol": "AAPL", "quantity": 10, "price_hint": 100.0})
+    assert conflict["status"] == "REJECTED"
+    assert conflict["reason"] == "IDEMPOTENCY_CONFLICT"
+
+    # Progress partial fill to completion after simulated restart
+    adapter_restarted = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=2.0, max_fill_ratio=0.4, journal_path=db_path)
+    p2 = adapter_restarted.fill_remaining("life-1", price_hint=110.0)
+    assert p2["status"] == "FILLED"
+    assert p2["cumulative_filled_quantity"] == pytest.approx(10.0)
+    assert p2["remaining_quantity"] == pytest.approx(0.0)
+    assert p2["avg_fill_price"] == pytest.approx(106.0)  # (4*100 + 6*110) / 10
+    assert p2["total_fees"] == pytest.approx(4.0)
+
+    # PaperBrokerAdapter idempotency conflict check
+    broker = PaperBrokerAdapter(initial_capital=10000.0)
+    ok = broker.place_order(symbol="AAPL", qty=5, side="BUY", price=100.0, client_order_id="brk-1")
+    assert ok["success"] is True
+    bad = broker.place_order(symbol="MSFT", qty=5, side="BUY", price=100.0, client_order_id="brk-1")
+    assert bad["success"] is False
+    assert "Idempotency conflict" in bad["error"]
+
+
+def test_set12_cro_requires_allowlist_and_multi_asset_respects_symbol_calendar(tmp_path, monkeypatch):
+    from trading_system.app.backtesting.multi_asset_engine import MultiAssetBacktester
+    from trading_system.app.portfolio.basic import BasicPortfolio
+
+    monkeypatch.delenv("CRO_AUTHORIZED_ACTORS", raising=False)
+    cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_no_allow.json"))
+    with pytest.raises(PermissionError):
+        cro.register_boss_ping(actor="rain2002")
+
+    # Symbol A trades on Day 0 and Day 2 (skips Day 1 holiday); Symbol B trades Day 0 and Day 1
+    d0 = pd.Timestamp("2026-12-10", tz="UTC")
+    d1 = pd.Timestamp("2026-12-11", tz="UTC")
+    d2 = pd.Timestamp("2026-12-14", tz="UTC")
+
+    df_a = pd.DataFrame(
+        {"open": [100.0, 105.0], "high": [102.0, 108.0], "low": [99.0, 104.0], "close": [101.0, 106.0], "volume": [100, 100]},
+        index=[d0, d2],
+    )
+    df_b = pd.DataFrame(
+        {"open": [50.0, 52.0], "high": [51.0, 53.0], "low": [49.0, 51.0], "close": [50.0, 52.0], "volume": [100, 100]},
+        index=[d0, d1],
+    )
+
+    data_provider = MagicMock()
+    data_provider.fetch_historical_data.side_effect = lambda sym, s, e: df_a if sym == "SYM_A" else df_b
+
+    strategy = MagicMock()
+    strategy.generate_signals.return_value = {"SYM_A": 1, "SYM_B": 1}
+
+    constructor = MagicMock()
+    constructor.generate_target_weights.return_value = {"SYM_A": 0.4, "SYM_B": 0.4}
+
+    risk_engine = MagicMock()
+    risk_engine.evaluate_trade.return_value = True
+
+    portfolio = BasicPortfolio(initial_cash=10000.0)
+    adapter = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=1.0)
+    bt = MultiAssetBacktester(
+        data_provider=data_provider,
+        strategy=strategy,
+        portfolio=portfolio,
+        risk_engine=risk_engine,
+        portfolio_constructor=constructor,
+        execution_adapter=adapter,
+        execute_next_bar=True,
+    )
+    bt.run(["SYM_A", "SYM_B"], d0, d2, experiment_id="EXP-CAL")
+    # SYM_A executes on its own next bar (d2 open = 105) even though d1 is a holiday for SYM_A
+    assert portfolio.positions.get("SYM_A", 0.0) > 0.0
+    assert portfolio.positions.get("SYM_B", 0.0) > 0.0
