@@ -53,7 +53,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         conn = sqlite3.connect(self.journal_path, timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         return conn
 
     def _init_db(self) -> None:
@@ -78,9 +78,15 @@ class PaperExecutionAdapter(ExecutionAdapter):
             conn.execute("COMMIT;")
 
     @staticmethod
-    def _fingerprint(symbol: Any, quantity: Any) -> str:
+    def _fingerprint(order: Any) -> str:
+        symbol = order.get("symbol")
+        quantity = order.get("quantity")
         side = "BUY" if (quantity or 0) > 0 else "SELL"
-        raw = f"{symbol}|{side}|{abs(float(quantity or 0.0)):.8f}"
+        price_hint = order.get("price_hint")
+        price_str = f"{float(price_hint):.6f}" if price_hint is not None else "NONE"
+        order_type = str(order.get("order_type", "MARKET")).upper()
+        tif = str(order.get("time_in_force", "DAY")).upper()
+        raw = f"{symbol}|{side}|{abs(float(quantity or 0.0)):.8f}|{price_str}|{order_type}|{tif}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -118,7 +124,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         intended_price = order.get("price_hint")
         quantity = order.get("quantity")
         symbol = order.get("symbol")
-        fingerprint = self._fingerprint(symbol, quantity)
+        fingerprint = self._fingerprint(order)
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")

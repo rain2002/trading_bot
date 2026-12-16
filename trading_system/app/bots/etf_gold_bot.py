@@ -106,12 +106,21 @@ class ETFGoldsPaperRunner:
         initial_capital: float = DEFAULT_CAPITAL,
         state_file: Optional[str] = None,
         trades_file: Optional[str] = None,
-        equity_log_file: Optional[str] = None
+        equity_log_file: Optional[str] = None,
+        order_journal_file: Optional[str] = None,
     ):
+        from trading_system.app.execution.paper import PaperExecutionAdapter
         data_dir = os.path.join(PROJECT_ROOT, "trading_system", "data")
         self.state_file = state_file or os.path.join(data_dir, "etf_gold_state.json")
         self.trades_file = trades_file or os.path.join(data_dir, "etf_gold_trades.csv")
         self.equity_log_file = equity_log_file or os.path.join(data_dir, "etf_gold_equity_log.csv")
+        self.order_journal_file = order_journal_file or os.path.join(os.path.dirname(self.state_file), "etf_gold_orders.db")
+        self.order_journal = PaperExecutionAdapter(
+            slippage_bps=0.0,
+            fixed_fee=0.0,
+            journal_path=self.order_journal_file,
+            require_durable=True,
+        )
         self.initial_capital = initial_capital
         self.strategy = strategy or ETFGoldsStrategy()
         self.state = self._load_state()
@@ -536,6 +545,12 @@ class ETFGoldsPaperRunner:
                         if pos["shares"] <= 0:
                             del self.state["positions"][sym]
                         self.log_trade(sym, "SELL", sh_to_sell, quotes[sym], proceeds, total_fees, tax)
+                        self.order_journal.submit_order({
+                            "client_order_id": f"ETF-{now_dt.strftime('%Y%m%d')}-{sym}-SELL-{sh_to_sell}",
+                            "symbol": sym,
+                            "quantity": -sh_to_sell,
+                            "price_hint": float(quotes[sym]),
+                        })
                         logger.info(f"Sold {sh_to_sell} shs of {sym} @ INR {quotes[sym]:.2f} (Proceeds: INR {proceeds:.2f})")
 
             # 2. Buys second using available cash
@@ -582,6 +597,12 @@ class ETFGoldsPaperRunner:
                                 pos["last_price"] = px
 
                             self.log_trade(sym, "BUY", sh_to_buy, px, total_cost, total_fees, 0.0)
+                            self.order_journal.submit_order({
+                                "client_order_id": f"ETF-{now_dt.strftime('%Y%m%d')}-{sym}-BUY-{sh_to_buy}",
+                                "symbol": sym,
+                                "quantity": sh_to_buy,
+                                "price_hint": float(px),
+                            })
                             logger.info(f"Bought {sh_to_buy} shs of {sym} @ INR {px:.2f} (Cost: INR {total_cost:.2f})")
 
             self.state["last_rebalance_date"] = now_dt.isoformat()

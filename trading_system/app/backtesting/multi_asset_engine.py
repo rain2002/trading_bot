@@ -149,6 +149,16 @@ class MultiAssetBacktester:
                         if future_bars.empty:
                             continue
                         next_row = future_bars.iloc[0]
+                        for ohlc_col in ("open", "high", "low", "close"):
+                            if ohlc_col in next_row.index:
+                                v = float(next_row[ohlc_col])
+                                if math.isnan(v) or v <= 0:
+                                    exec_price = -1.0
+                                    break
+                        if exec_price <= 0:
+                            continue
+                        if "low" in next_row.index and "high" in next_row.index and float(next_row["low"]) > float(next_row["high"]):
+                            continue
                         exec_price = float(next_row["open"]) if "open" in next_row.index else float(next_row["close"])
                         if math.isnan(exec_price) or exec_price <= 0:
                             continue
@@ -183,6 +193,23 @@ class MultiAssetBacktester:
                                 fill['fill_price'],
                                 fees=fill.get('fees', 0.0),
                             )
+
+                        # Progress partial fills to completion if supported by adapter
+                        if fill['status'] == 'PARTIAL_FILL' and hasattr(self.execution_adapter, 'fill_remaining'):
+                            prev_cum = float(fill.get('cumulative_filled_quantity', fill.get('filled_quantity', 0.0)))
+                            prev_fees = float(fill.get('total_fees', fill.get('fees', 0.0)))
+                            fill2 = self.execution_adapter.fill_remaining(fill['order_id'], price_hint=exec_price)
+                            if fill2 is not None:
+                                delta_qty = float(fill2.get('cumulative_filled_quantity', 0.0)) - prev_cum
+                                delta_fees = float(fill2.get('total_fees', 0.0)) - prev_fees
+                                if delta_qty != 0:
+                                    self.portfolio.update_position(
+                                        sym,
+                                        delta_qty,
+                                        fill2.get('avg_fill_price', exec_price),
+                                        fees=max(0.0, delta_fees),
+                                    )
+                                fill = fill2
 
                         if self.db:
                             db_order = Order(

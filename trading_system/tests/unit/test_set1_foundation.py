@@ -217,9 +217,9 @@ def test_backtesters_deduct_fees_handle_partial_fills_and_execute_next_bar():
     )
     bt.run(["AAPL"], dates[0], dates[-1], experiment_id="EXP-SET11")
 
-    # Bar 0 signal executes at Bar 1 open (120.0) with 50% partial fill and $5 fee deducted
+    # Bar 0 signal executes at Bar 1 open (120.0) and progresses partial fill to completion ($5 * 2 = $10 fees)
     assert portfolio.positions.get("AAPL", 0.0) > 0.0
-    assert portfolio.total_fees == pytest.approx(5.0)
+    assert portfolio.total_fees == pytest.approx(10.0)
     assert db.add.called
 
 
@@ -344,3 +344,31 @@ def test_set12_cro_requires_allowlist_and_multi_asset_respects_symbol_calendar(t
     # SYM_A executes on its own next bar (d2 open = 105) even though d1 is a holiday for SYM_A
     assert portfolio.positions.get("SYM_A", 0.0) > 0.0
     assert portfolio.positions.get("SYM_B", 0.0) > 0.0
+
+
+def test_set121_price_fingerprint_conflict_synchronous_full_and_etf_journal(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    db_path = str(tmp_path / "sync_full.db")
+    adapter = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=1.0, journal_path=db_path, require_durable=True)
+    with adapter._connect() as conn:
+        sync_mode = conn.execute("PRAGMA synchronous;").fetchone()[0]
+    assert sync_mode == 2  # FULL
+
+    ok = adapter.submit_order({"client_order_id": "px-1", "symbol": "AAPL", "quantity": 5, "price_hint": 100.0})
+    assert ok["status"] == "FILLED"
+    # Same symbol/qty/side but different price_hint -> must reject as IDEMPOTENCY_CONFLICT
+    diff_px = adapter.submit_order({"client_order_id": "px-1", "symbol": "AAPL", "quantity": 5, "price_hint": 105.0})
+    assert diff_px["status"] == "REJECTED"
+    assert diff_px["reason"] == "IDEMPOTENCY_CONFLICT"
+
+    # ETFGoldsPaperRunner wires a durable SQLite order journal
+    runner = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    assert runner.order_journal.journal_path.endswith("etf_gold_orders.db")
+    assert runner.order_journal.submit_order(
+        {"client_order_id": "etf-test-1", "symbol": "GOLDBEES.NS", "quantity": 10, "price_hint": 103.0}
+    )["status"] == "FILLED"
