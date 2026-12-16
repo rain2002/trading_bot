@@ -125,14 +125,30 @@ class PaperBrokerAdapter(BrokerAdapter):
             raise OrderExecutionError("Fail-Closed: PaperBrokerAdapter is disconnected. Cannot place order.")
         
         abs_qty = abs(qty)
-        if abs_qty <= 0:
-            return {"success": False, "error": "Order quantity must be positive"}
+        if abs_qty <= 0 or price is None or not math.isfinite(price) or price <= 0:
+            return {"success": False, "error": "Order quantity and price must be positive"}
 
         side_norm = side.upper()
+        if side_norm not in ("BUY", "SELL"):
+            return {"success": False, "error": f"Unsupported order side: {side_norm}"}
+
+        coid = client_order_id or f"BOT-PAPER-{uuid.uuid4().hex[:10]}"
+        for existing in self.orders:
+            if existing.get("client_order_id") == coid:
+                return {"success": True, "message": f"Idempotent replay for {coid}", "order": dict(existing)}
+
+        val = abs_qty * price
+        if side_norm == "BUY" and val > self.cash + 1e-9:
+            return {"success": False, "error": f"Insufficient cash: need {val:.2f}, have {self.cash:.2f}"}
+        if side_norm == "SELL":
+            held_qty = self.positions.get(symbol, {}).get("qty", 0.0)
+            if abs_qty > held_qty + 1e-9:
+                return {"success": False, "error": f"Insufficient holdings for {symbol}: sell {abs_qty}, held {held_qty}"}
+
         order_id = f"PAPER-ORD-{int(time.time() % 100000):05d}"
         order_record = {
             "id": order_id,
-            "client_order_id": client_order_id or f"BOT-{order_id}",
+            "client_order_id": coid,
             "symbol": symbol,
             "qty": abs_qty,
             "side": side_norm,
@@ -142,9 +158,8 @@ class PaperBrokerAdapter(BrokerAdapter):
         }
         self.orders.append(order_record)
 
-        val = abs_qty * price
         if side_norm == "BUY":
-            self.cash = max(0.0, self.cash - val)
+            self.cash -= val
             if symbol in self.positions:
                 old_qty = self.positions[symbol]["qty"]
                 old_p = self.positions[symbol]["avg_entry_price"]
@@ -162,12 +177,11 @@ class PaperBrokerAdapter(BrokerAdapter):
                 }
         elif side_norm == "SELL":
             self.cash += val
-            if symbol in self.positions:
-                rem = self.positions[symbol]["qty"] - abs_qty
-                if rem <= 0:
-                    del self.positions[symbol]
-                else:
-                    self.positions[symbol]["qty"] = rem
-                    self.positions[symbol]["current_price"] = price
+            rem = self.positions[symbol]["qty"] - abs_qty
+            if rem <= 1e-9:
+                del self.positions[symbol]
+            else:
+                self.positions[symbol]["qty"] = rem
+                self.positions[symbol]["current_price"] = price
 
         return {"success": True, "message": f"Simulated {side_norm} {abs_qty} {symbol} executed", "order": order_record}

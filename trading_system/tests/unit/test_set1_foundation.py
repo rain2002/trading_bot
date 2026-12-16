@@ -23,6 +23,7 @@ def test_shared_cro_authorization_rejects_future_and_out_of_range_scales(tmp_pat
             {
                 "is_halted": False,
                 "is_stale": False,
+                "throttle_level": 0,
                 "last_update": (now + timedelta(hours=2)).isoformat(),
                 "max_duration_scale": 1.0,
                 "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
@@ -43,6 +44,7 @@ def test_shared_cro_authorization_rejects_future_and_out_of_range_scales(tmp_pat
                 {
                     "is_halted": False,
                     "is_stale": False,
+                    "throttle_level": 0,
                     "last_update": (now - timedelta(minutes=10)).isoformat(),
                     "max_duration_scale": 1.0,
                     "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": bad_scale},
@@ -140,3 +142,112 @@ def test_point_in_time_data_validator_sorts_and_blocks_future_rows():
     cleaned = DataValidator.validate_ohlcv(df, "NIFTYBEES.NS", as_of=t2)
     assert list(cleaned.index) == [t1, t2]
     assert cleaned.index.is_monotonic_increasing
+
+
+def test_durable_order_journal_persists_across_restarts(tmp_path):
+    journal_file = str(tmp_path / "order_journal.json")
+    adapter1 = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=2.5, journal_path=journal_file)
+    rec1 = adapter1.submit_order({"client_order_id": "persist-1", "symbol": "MSFT", "quantity": 10, "price_hint": 200.0})
+    assert rec1["status"] == "FILLED"
+
+    # Simulate process restart with a brand new adapter instance
+    adapter2 = PaperExecutionAdapter(slippage_bps=50.0, fixed_fee=99.0, journal_path=journal_file)
+    rec2 = adapter2.submit_order({"client_order_id": "persist-1", "symbol": "MSFT", "quantity": 10, "price_hint": 200.0})
+    assert rec2 == rec1
+    assert adapter2.get_order_status("persist-1")["fees"] == 2.5
+
+
+def test_paper_broker_rejects_oversized_buy_and_uncovered_sell():
+    from trading_system.app.broker.paper import PaperBrokerAdapter
+
+    broker = PaperBrokerAdapter(initial_capital=1000.0)
+    # Buy exceeding cash -> rejected, cash and positions unchanged
+    bad_buy = broker.place_order(symbol="AAPL", qty=20, side="BUY", price=100.0)
+    assert bad_buy["success"] is False
+    assert broker.cash == 1000.0
+    assert broker.get_positions() == {}
+
+    # Sell without holding -> rejected, cash unchanged
+    bad_sell = broker.place_order(symbol="AAPL", qty=5, side="SELL", price=100.0)
+    assert bad_sell["success"] is False
+    assert broker.cash == 1000.0
+
+
+def test_backtesters_deduct_fees_handle_partial_fills_and_execute_next_bar():
+    from trading_system.app.backtesting.multi_asset_engine import MultiAssetBacktester
+    from trading_system.app.portfolio.basic import BasicPortfolio
+
+    portfolio = BasicPortfolio(initial_cash=10000.0)
+    dates = pd.to_datetime(["2026-12-10", "2026-12-11"], utc=True)
+    df = pd.DataFrame(
+        {
+            "open": [100.0, 120.0],
+            "high": [105.0, 125.0],
+            "low": [99.0, 118.0],
+            "close": [102.0, 122.0],
+            "volume": [1000, 1000],
+        },
+        index=dates,
+    )
+
+    data_provider = MagicMock()
+    data_provider.fetch_historical_data.return_value = df
+
+    strategy = MagicMock()
+    strategy.generate_signals.return_value = {"AAPL": 1}
+
+    constructor = MagicMock()
+    constructor.generate_target_weights.return_value = {"AAPL": 0.5}
+
+    risk_engine = MagicMock()
+    risk_engine.evaluate_trade.return_value = True
+
+    adapter = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=5.0, max_fill_ratio=0.5)
+    db = MagicMock()
+
+    bt = MultiAssetBacktester(
+        data_provider=data_provider,
+        strategy=strategy,
+        portfolio=portfolio,
+        risk_engine=risk_engine,
+        portfolio_constructor=constructor,
+        execution_adapter=adapter,
+        db_session=db,
+        execute_next_bar=True,
+    )
+    bt.run(["AAPL"], dates[0], dates[-1], experiment_id="EXP-SET11")
+
+    # Bar 0 signal executes at Bar 1 open (120.0) with 50% partial fill and $5 fee deducted
+    assert portfolio.positions.get("AAPL", 0.0) > 0.0
+    assert portfolio.total_fees == pytest.approx(5.0)
+    assert db.add.called
+
+
+def test_cro_strict_schema_and_append_only_audit_log(tmp_path):
+    now = datetime(2026, 12, 15, 16, 0, 0, tzinfo=timezone.utc)
+
+    # Missing is_halted / throttle_level -> fail closed
+    incomplete_path = tmp_path / "incomplete_manager.json"
+    incomplete_path.write_text(
+        json.dumps(
+            {
+                "last_update": (now - timedelta(minutes=5)).isoformat(),
+                "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = read_pretrade_cro_authorization(manager_path=str(incomplete_path), as_of=now)
+    assert res["authorized"] is False
+    assert res["reason"] == "MISSING_OR_INVALID_SAFETY_FLAGS"
+
+    # Append-only audit log + actor allowlist
+    cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_audit.json"))
+    cro.register_boss_ping(timestamp=now, actor="rain2002", run_id="101", authorized_actors=["rain2002"])
+    cro.register_boss_ping(timestamp=now + timedelta(minutes=5), actor="rain2002", run_id="102", authorized_actors=["rain2002"])
+    assert len(cro.state["boss_ping_audit_log"]) == 2
+    assert cro.state["boss_ping_audit_log"][0]["run_id"] == "101"
+    assert cro.state["boss_ping_audit_log"][1]["run_id"] == "102"
+
+    with pytest.raises(PermissionError):
+        cro.register_boss_ping(timestamp=now, actor="intruder", run_id="999", authorized_actors=["rain2002"])

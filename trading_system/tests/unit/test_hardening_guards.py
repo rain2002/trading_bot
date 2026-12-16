@@ -348,6 +348,7 @@ def test_pretrade_cro_limits_and_duration_scale_fail_closed(tmp_path):
     stale_payload = {
         "is_halted": False,
         "is_stale": False,
+        "throttle_level": 0,
         "max_duration_scale": 1.0,
         "last_update": (now - timedelta(hours=80)).isoformat(),
         "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
@@ -359,6 +360,7 @@ def test_pretrade_cro_limits_and_duration_scale_fail_closed(tmp_path):
     stale_flag_payload = {
         "is_halted": False,
         "is_stale": True,
+        "throttle_level": 0,
         "max_duration_scale": 1.0,
         "last_update": (now - timedelta(hours=1)).isoformat(),
         "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
@@ -370,6 +372,7 @@ def test_pretrade_cro_limits_and_duration_scale_fail_closed(tmp_path):
     valid_payload = {
         "is_halted": False,
         "is_stale": False,
+        "throttle_level": 0,
         "max_duration_scale": 1.0,
         "last_update": (now - timedelta(hours=1)).isoformat(),
         "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},

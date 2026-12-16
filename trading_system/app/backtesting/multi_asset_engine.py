@@ -14,7 +14,7 @@ class MultiAssetBacktester:
     Advanced backtesting engine handling an entire universe of stocks simultaneously, 
     maintaining strict point-in-time constraints across all assets.
     """
-    def __init__(self, data_provider, strategy, portfolio, risk_engine, portfolio_constructor, execution_adapter, db_session: Session = None):
+    def __init__(self, data_provider, strategy, portfolio, risk_engine, portfolio_constructor, execution_adapter, db_session: Session = None, execute_next_bar: bool = True):
         self.data_provider = data_provider
         self.strategy = strategy
         self.portfolio = portfolio
@@ -22,6 +22,7 @@ class MultiAssetBacktester:
         self.portfolio_constructor = portfolio_constructor
         self.execution_adapter = execution_adapter
         self.db = db_session
+        self.execute_next_bar = execute_next_bar
         
     def run(self, symbols: List[str], start_date: datetime, end_date: datetime, experiment_id: str = None):
         if not experiment_id:
@@ -139,6 +140,21 @@ class MultiAssetBacktester:
                 qty_to_trade = int(value_to_trade / current_price)
                 
                 if qty_to_trade != 0:
+                    exec_price = current_price
+                    if self.execute_next_bar:
+                        if t_idx + 1 >= len(timeline):
+                            continue
+                        next_time = timeline[t_idx + 1]
+                        sym_df = universe_data.get(sym)
+                        if sym_df is None or next_time not in sym_df.index:
+                            continue
+                        next_row = sym_df.loc[next_time]
+                        if isinstance(next_row, pd.DataFrame):
+                            next_row = next_row.iloc[0]
+                        exec_price = float(next_row["open"]) if "open" in next_row.index else float(next_row["close"])
+                        if math.isnan(exec_price) or exec_price <= 0:
+                            continue
+
                     side = "BUY" if qty_to_trade > 0 else "SELL"
                     # V2 Idempotency: Deterministic Order Hash
                     import hashlib
@@ -149,24 +165,29 @@ class MultiAssetBacktester:
                         "client_order_id": deterministic_id,
                         "symbol": sym,
                         "quantity": qty_to_trade,
-                        "price_hint": current_price
+                        "price_hint": exec_price
                     }
                     
                     # 6. Global Risk Check (e.g., Prop Firm Drawdown limits)
                     if self.risk_engine.evaluate_trade(trade_request, current_positions):
                         # 7. Execute with slippage
                         fill = self.execution_adapter.submit_order(trade_request)
-                        if fill['status'] == 'FILLED':
-                            self.portfolio.update_position(sym, fill['filled_quantity'], fill['fill_price'])
-                            
+                        if fill['status'] in ('FILLED', 'PARTIAL_FILL') and fill.get('filled_quantity', 0) != 0:
+                            self.portfolio.update_position(
+                                sym,
+                                fill['filled_quantity'],
+                                fill['fill_price'],
+                                fees=fill.get('fees', 0.0),
+                            )
+
+                        if self.db:
                             db_order = Order(
                                 client_order_id=fill['order_id'],
                                 symbol=sym,
-                                quantity=fill['filled_quantity'],
-                                price=float(fill['fill_price']),
+                                quantity=fill.get('filled_quantity', 0),
+                                price=float(fill.get('fill_price', 0.0)),
                                 status=fill['status']
                             )
-                        if self.db:
                             self.db.add(db_order)
                             
         # Attempt to capture the exact git commit for reproducibility

@@ -101,24 +101,39 @@ class ChiefRiskOfficer:
         timestamp: Optional[datetime] = None,
         actor: Optional[str] = None,
         run_id: Optional[str] = None,
+        authorized_actors: Optional[list] = None,
     ):
-        """Registers a one-tap handshake ping from the Boss to refresh the 14-day watchdog."""
+        """Registers an auditable handshake ping from an authorized Boss to refresh the 14-day watchdog."""
+        actor_name = actor or "manual_or_local"
+        env_allowlist = os.environ.get("CRO_AUTHORIZED_ACTORS", "").strip()
+        allowlist = authorized_actors
+        if allowlist is None and env_allowlist:
+            allowlist = [a.strip() for a in env_allowlist.split(",") if a.strip()]
+        if allowlist is not None and actor_name not in allowlist:
+            raise PermissionError(f"Unauthorized boss_ping actor '{actor_name}'; allowed={allowlist}")
+
         ts = timestamp or datetime.now(timezone.utc)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         prev_ping = self.state.get("last_boss_ping")
-        self.state["last_boss_ping"] = ts.isoformat()
-        self.state["last_boss_ping_audit"] = {
+        audit_entry = {
             "timestamp": ts.isoformat(),
-            "actor": actor or "manual_or_local",
+            "actor": actor_name,
             "run_id": str(run_id) if run_id is not None else None,
             "previous_last_boss_ping": prev_ping,
             "new_boss_away_active": False,
         }
+        self.state["last_boss_ping"] = ts.isoformat()
+        self.state["last_boss_ping_audit"] = audit_entry
+        history = self.state.get("boss_ping_audit_log")
+        if not isinstance(history, list):
+            history = []
+        history.append(audit_entry)
+        self.state["boss_ping_audit_log"] = history
         self._save_state()
         logger.info(
             f"[CRO WATCHDOG] Boss handshake ping registered at {ts.isoformat()} "
-            f"(actor={actor or 'manual_or_local'}, run_id={run_id}). Watchdog reset to 14 days."
+            f"(actor={actor_name}, run_id={run_id}). Watchdog reset to 14 days."
         )
 
     def reset_emergency_halt(self):
@@ -441,8 +456,19 @@ def read_pretrade_cro_authorization(
     if not isinstance(data, dict):
         return _deny("INVALID_SCHEMA")
 
-    if data.get("is_halted", False) or data.get("is_stale", False) or int(data.get("throttle_level", 0)) >= 3:
+    if not isinstance(data.get("is_halted"), bool) or not isinstance(data.get("is_stale"), bool):
+        return _deny("MISSING_OR_INVALID_SAFETY_FLAGS")
+    if data["is_halted"] or data["is_stale"]:
         return _deny("HALTED_OR_STALE")
+
+    if "throttle_level" not in data:
+        return _deny("MISSING_THROTTLE_LEVEL")
+    try:
+        throttle_level = int(data["throttle_level"])
+    except (TypeError, ValueError):
+        return _deny("INVALID_THROTTLE_LEVEL")
+    if throttle_level < 0 or throttle_level >= 3:
+        return _deny("THROTTLE_HALT")
 
     last_update = data.get("last_update")
     if not last_update:

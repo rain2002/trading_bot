@@ -14,7 +14,7 @@ class EventDrivenBacktester:
     Production-grade event-driven backtesting engine ensuring strict point-in-time logic.
     Pipelines data through: Strategy -> Risk -> PositionSizer -> Execution -> Portfolio -> Database.
     """
-    def __init__(self, data_provider, strategy, portfolio, risk_engine, position_sizer, execution_adapter, db_session: Session):
+    def __init__(self, data_provider, strategy, portfolio, risk_engine, position_sizer, execution_adapter, db_session: Session, execute_next_bar: bool = True):
         self.data_provider = data_provider
         self.strategy = strategy
         self.portfolio = portfolio
@@ -22,6 +22,7 @@ class EventDrivenBacktester:
         self.position_sizer = position_sizer
         self.execution_adapter = execution_adapter
         self.db = db_session
+        self.execute_next_bar = execute_next_bar
         
     def run(self, symbol: str, start_date: datetime, end_date: datetime, experiment_id: str = None):
         if not experiment_id:
@@ -49,8 +50,14 @@ class EventDrivenBacktester:
             signal = signal_obj.get("signal", 0)
             
             if signal != 0:
-                current_price = point_in_time_data['close'].iloc[-1]
-                
+                if self.execute_next_bar:
+                    if i + 1 >= len(full_data):
+                        continue
+                    next_bar = full_data.iloc[i + 1]
+                    exec_price = float(next_bar["open"]) if "open" in next_bar.index else float(next_bar["close"])
+                else:
+                    exec_price = float(point_in_time_data['close'].iloc[-1])
+
                 # 4. Position Sizing
                 trade_qty = self.position_sizer.calculate_size(
                     signal=signal, 
@@ -62,7 +69,7 @@ class EventDrivenBacktester:
                     "client_order_id": str(uuid.uuid4()),
                     "symbol": symbol,
                     "quantity": trade_qty,
-                    "price_hint": current_price
+                    "price_hint": exec_price
                 }
                 
                 # 5. Independent Risk Engine Evaluation
@@ -73,16 +80,22 @@ class EventDrivenBacktester:
                     
                     # 7. Portfolio Update & Database Logging
                     if fill['status'] in ('FILLED', 'PARTIAL_FILL') and fill.get('filled_quantity', 0) != 0:
-                        self.portfolio.update_position(symbol, fill['filled_quantity'], fill['fill_price'])
-                        
-                        # Log to DB
-                        side = "buy" if fill['filled_quantity'] > 0 else "sell"
+                        self.portfolio.update_position(
+                            symbol,
+                            fill['filled_quantity'],
+                            fill['fill_price'],
+                            fees=fill.get('fees', 0.0),
+                        )
+
+                    if self.db is not None:
+                        qty_logged = fill.get('filled_quantity', 0) or trade_qty
+                        side = "buy" if qty_logged > 0 else "sell"
                         db_order = Order(
                             client_order_id=fill['order_id'],
                             symbol=symbol,
-                            quantity=abs(fill['filled_quantity']),
+                            quantity=abs(qty_logged),
                             side=side,
-                            price=fill['fill_price'],
+                            price=fill.get('fill_price', 0.0),
                             status=fill['status']
                         )
                         self.db.add(db_order)
