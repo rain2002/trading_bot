@@ -52,7 +52,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.journal_path, timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA journal_mode=DELETE;")
         conn.execute("PRAGMA synchronous=FULL;")
         return conn
 
@@ -263,7 +263,10 @@ class PaperExecutionAdapter(ExecutionAdapter):
                 )
                 updated = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (order_id,)).fetchone()
                 conn.execute("COMMIT;")
-                return self._row_to_receipt(updated)
+                rec = self._row_to_receipt(updated)
+                rec["last_fill_price"] = round(exec_price, 4)
+                rec["last_fill_quantity"] = slice_qty
+                return rec
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise

@@ -206,7 +206,7 @@ class MultiAssetBacktester:
                                     self.portfolio.update_position(
                                         sym,
                                         delta_qty,
-                                        fill2.get('avg_fill_price', exec_price),
+                                        fill2.get('last_fill_price', exec_price),
                                         fees=max(0.0, delta_fees),
                                     )
                                 fill = fill2

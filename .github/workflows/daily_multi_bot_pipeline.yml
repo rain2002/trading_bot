@@ -73,9 +73,11 @@ jobs:
               trading_system/data/etf_gold_state.json \
               trading_system/data/etf_gold_trades.csv \
               trading_system/data/etf_gold_equity_log.csv \
+              trading_system/data/etf_gold_orders.db \
               trading_system/data/bond_cash_state.json \
               trading_system/data/bond_cash_trades.csv \
               trading_system/data/bond_cash_equity_log.csv \
+              trading_system/data/bond_cash_orders.db \
               trading_system/data/manager_state.json \
               trading_system/data/manager_equity_log.csv \
               trading_system/data/cro_state.json \
@@ -189,9 +191,11 @@ jobs:
             trading_system/data/etf_gold_state.json \
             trading_system/data/etf_gold_trades.csv \
             trading_system/data/etf_gold_equity_log.csv \
+            trading_system/data/etf_gold_orders.db \
             trading_system/data/bond_cash_state.json \
             trading_system/data/bond_cash_trades.csv \
             trading_system/data/bond_cash_equity_log.csv \
+            trading_system/data/bond_cash_orders.db \
             trading_system/data/manager_state.json \
             trading_system/data/manager_equity_log.csv \
             trading_system/data/cro_state.json \
@@ -208,9 +212,11 @@ jobs:
             trading_system/data/etf_gold_state.json \
             trading_system/data/etf_gold_trades.csv \
             trading_system/data/etf_gold_equity_log.csv \
+            trading_system/data/etf_gold_orders.db \
             trading_system/data/bond_cash_state.json \
             trading_system/data/bond_cash_trades.csv \
             trading_system/data/bond_cash_equity_log.csv \
+            trading_system/data/bond_cash_orders.db \
             trading_system/data/manager_state.json \
             trading_system/data/manager_equity_log.csv \
             trading_system/data/cro_state.json \

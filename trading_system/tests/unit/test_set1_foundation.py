@@ -372,3 +372,55 @@ def test_set121_price_fingerprint_conflict_synchronous_full_and_etf_journal(tmp_
     assert runner.order_journal.submit_order(
         {"client_order_id": "etf-test-1", "symbol": "GOLDBEES.NS", "quantity": 10, "price_hint": 103.0}
     )["status"] == "FILLED"
+
+
+def test_set122_partial_fill_cost_basis_and_authoritative_bot_journals(tmp_path):
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+    from trading_system.app.portfolio.basic import BasicPortfolio
+
+    # 1. Partial-fill cost basis across different fill prices (4 @ 100 + 6 @ 110 = 1060)
+    db_path = str(tmp_path / "cost_basis.db")
+    adapter = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=2.0, max_fill_ratio=0.4, journal_path=db_path)
+    portfolio = BasicPortfolio(initial_cash=2000.0)
+
+    f1 = adapter.submit_order({"client_order_id": "cb-1", "symbol": "AAPL", "quantity": 10, "price_hint": 100.0})
+    portfolio.update_position("AAPL", f1["filled_quantity"], f1["fill_price"], fees=f1["fees"])
+
+    f2 = adapter.fill_remaining("cb-1", price_hint=110.0)
+    delta_qty = f2["cumulative_filled_quantity"] - f1["cumulative_filled_quantity"]
+    delta_fees = f2["total_fees"] - f1["fees"]
+    assert f2["last_fill_price"] == pytest.approx(110.0)
+    portfolio.update_position("AAPL", delta_qty, f2["last_fill_price"], fees=delta_fees)
+
+    assert portfolio.positions["AAPL"] == pytest.approx(10.0)
+    assert portfolio.cash == pytest.approx(2000.0 - (4 * 100.0 + 6 * 110.0 + 4.0))
+
+    # 2. BondCashPaperRunner wires durable SQLite journal and authoritative order execution
+    bond_runner = BondCashPaperRunner(
+        state_file=str(tmp_path / "bond_state.json"),
+        trades_file=str(tmp_path / "bond_trades.csv"),
+        equity_log_file=str(tmp_path / "bond_eq.csv"),
+    )
+    assert bond_runner.order_journal.journal_path.endswith("bond_cash_orders.db")
+
+    # 3. Rejected order from authoritative journal cannot mutate ETF bot cash/positions
+    etf_runner = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    initial_cash = etf_runner.state["cash"]
+    etf_runner.order_journal.submit_order = MagicMock(
+        return_value={"order_id": "rej", "status": "REJECTED", "filled_quantity": 0.0, "fill_price": 0.0, "reason": "TEST_REJECT"}
+    )
+    quotes = {"GOLDBEES.NS": 100.0, "MON100.NS": 200.0, "NIFTYBEES.NS": 250.0, "MID150BEES.NS": 200.0, "LTGILTBEES.NS": 30.0}
+    inav = {"MON100.NS": (200.0, datetime.now(timezone.utc))}
+    etf_runner.run_daily_cycle(
+        quotes=quotes,
+        inav_quotes=inav,
+        cro_can_enter=True,
+        cro_exposure_scale=1.0,
+    )
+    assert etf_runner.state["cash"] == pytest.approx(initial_cash)
+    assert etf_runner.state["positions"] == {}

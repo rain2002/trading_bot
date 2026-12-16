@@ -519,7 +519,19 @@ class ETFGoldsPaperRunner:
                     pos = self.state["positions"][sym]
                     sh_to_sell = int(abs(diff) // quotes[sym])
                     if sh_to_sell > 0:
-                        trade_val = sh_to_sell * quotes[sym]
+                        receipt = self.order_journal.submit_order({
+                            "client_order_id": f"ETF-{now_dt.strftime('%Y%m%d')}-{sym}-SELL-{sh_to_sell}",
+                            "symbol": sym,
+                            "quantity": -sh_to_sell,
+                            "price_hint": float(quotes[sym]),
+                        })
+                        if receipt["status"] not in ("FILLED", "PARTIAL_FILL") or receipt.get("filled_quantity", 0) == 0:
+                            logger.warning(f"[ORDER REJECTED] SELL {sh_to_sell} {sym}: {receipt.get('reason', receipt['status'])}")
+                            continue
+
+                        filled_sh = abs(int(receipt["filled_quantity"]))
+                        fill_px = float(receipt["fill_price"])
+                        trade_val = filled_sh * fill_px
                         slip = trade_val * (SLIPPAGE_BPS / 10000.0)
                         dp = FLAT_DP_FEE
                         stt = trade_val * (STT_EQUITY_SELL_BPS / 10000.0) if sym in ["NIFTYBEES.NS", "MID150BEES.NS"] else 0.0
@@ -527,8 +539,8 @@ class ETFGoldsPaperRunner:
                         total_fees = slip + dp + stt + exch
 
                         # Capital gains tax calculation
-                        entry_px = pos.get("entry_price", quotes[sym])
-                        gain = (quotes[sym] - entry_px) * sh_to_sell
+                        entry_px = pos.get("entry_price", fill_px)
+                        gain = (fill_px - entry_px) * filled_sh
                         tax = 0.0
                         if gain > 0:
                             entry_dt_str = pos.get("entry_date", now_dt.strftime("%Y-%m-%d"))
@@ -541,17 +553,11 @@ class ETFGoldsPaperRunner:
 
                         proceeds = trade_val - total_fees - tax
                         self.state["cash"] += proceeds
-                        pos["shares"] -= sh_to_sell
+                        pos["shares"] -= filled_sh
                         if pos["shares"] <= 0:
                             del self.state["positions"][sym]
-                        self.log_trade(sym, "SELL", sh_to_sell, quotes[sym], proceeds, total_fees, tax)
-                        self.order_journal.submit_order({
-                            "client_order_id": f"ETF-{now_dt.strftime('%Y%m%d')}-{sym}-SELL-{sh_to_sell}",
-                            "symbol": sym,
-                            "quantity": -sh_to_sell,
-                            "price_hint": float(quotes[sym]),
-                        })
-                        logger.info(f"Sold {sh_to_sell} shs of {sym} @ INR {quotes[sym]:.2f} (Proceeds: INR {proceeds:.2f})")
+                        self.log_trade(sym, "SELL", filled_sh, fill_px, proceeds, total_fees, tax)
+                        logger.info(f"Sold {filled_sh} shs of {sym} @ INR {fill_px:.2f} (Proceeds: INR {proceeds:.2f})")
 
             # 2. Buys second using available cash
             for sym, target_w in target_weights.items():
@@ -581,28 +587,38 @@ class ETFGoldsPaperRunner:
                         total_cost = trade_val + total_fees
 
                         if self.state["cash"] >= total_cost:
-                            self.state["cash"] -= total_cost
-                            if sym not in self.state["positions"]:
-                                self.state["positions"][sym] = {
-                                    "shares": sh_to_buy,
-                                    "entry_price": px,
-                                    "last_price": px,
-                                    "entry_date": now_dt.strftime("%Y-%m-%d")
-                                }
-                            else:
-                                pos = self.state["positions"][sym]
-                                prev_sh = pos["shares"]
-                                pos["shares"] += sh_to_buy
-                                pos["entry_price"] = ((prev_sh * pos["entry_price"]) + (sh_to_buy * px)) / pos["shares"]
-                                pos["last_price"] = px
-
-                            self.log_trade(sym, "BUY", sh_to_buy, px, total_cost, total_fees, 0.0)
-                            self.order_journal.submit_order({
+                            receipt = self.order_journal.submit_order({
                                 "client_order_id": f"ETF-{now_dt.strftime('%Y%m%d')}-{sym}-BUY-{sh_to_buy}",
                                 "symbol": sym,
                                 "quantity": sh_to_buy,
                                 "price_hint": float(px),
                             })
+                            if receipt["status"] not in ("FILLED", "PARTIAL_FILL") or receipt.get("filled_quantity", 0) == 0:
+                                logger.warning(f"[ORDER REJECTED] BUY {sh_to_buy} {sym}: {receipt.get('reason', receipt['status'])}")
+                                continue
+
+                            filled_sh = abs(int(receipt["filled_quantity"]))
+                            fill_px = float(receipt["fill_price"])
+                            filled_val = filled_sh * fill_px
+                            filled_fees = filled_val * ((SLIPPAGE_BPS + STAMP_DUTY_BUY_BPS + EXCHANGE_FEES_BPS) / 10000.0)
+                            filled_cost = filled_val + filled_fees
+
+                            self.state["cash"] -= filled_cost
+                            if sym not in self.state["positions"]:
+                                self.state["positions"][sym] = {
+                                    "shares": filled_sh,
+                                    "entry_price": fill_px,
+                                    "last_price": fill_px,
+                                    "entry_date": now_dt.strftime("%Y-%m-%d")
+                                }
+                            else:
+                                pos = self.state["positions"][sym]
+                                prev_sh = pos["shares"]
+                                pos["shares"] += filled_sh
+                                pos["entry_price"] = ((prev_sh * pos["entry_price"]) + (filled_sh * fill_px)) / pos["shares"]
+                                pos["last_price"] = fill_px
+
+                            self.log_trade(sym, "BUY", filled_sh, fill_px, filled_cost, filled_fees, 0.0)
                             logger.info(f"Bought {sh_to_buy} shs of {sym} @ INR {px:.2f} (Cost: INR {total_cost:.2f})")
 
             self.state["last_rebalance_date"] = now_dt.isoformat()
