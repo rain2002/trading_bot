@@ -231,10 +231,14 @@ class PurgedWalkForwardValidator:
 
         for w_idx, (tr_idx, oos_idx) in enumerate(splits, start=1):
             self.assert_not_holdout(oos_idx.max())
+            if tr_idx.max() >= oos_idx.min():
+                raise RuntimeError("FAIL_CLOSED: Train window leaked into OOS window.")
             best_params = None
             best_train_sharpe = -float("inf")
             for params in param_grid:
                 tr_rets = evaluate_window_fn(tr_idx, params).dropna().astype(float)
+                if len(tr_rets) > 0 and tr_rets.index.max() > tr_idx.max():
+                    raise RuntimeError("FAIL_CLOSED: Train evaluation returned future timestamps beyond train window.")
                 std = float(tr_rets.std()) if len(tr_rets) > 1 else 0.0
                 sr = float((tr_rets.mean() / std) * math.sqrt(252.0)) if std > 1e-9 else -float("inf")
                 if sr > best_train_sharpe:
@@ -244,6 +248,8 @@ class PurgedWalkForwardValidator:
             if best_params is None:
                 raise RuntimeError(f"FAIL_CLOSED: No valid parameter set on train window {w_idx}.")
             oos_rets = evaluate_window_fn(oos_idx, best_params).dropna().astype(float)
+            if len(oos_rets) > 0 and (oos_rets.index.min() < oos_idx.min() or oos_rets.index.max() >= self.holdout_start):
+                raise RuntimeError("FAIL_CLOSED: OOS evaluation leaked outside OOS window or into holdout.")
             oos_segments.append(oos_rets)
             windows.append(
                 {
@@ -460,6 +466,7 @@ class RobustnessReport:
     deflated_sharpe: float
     passed: bool
     reasons: List[str] = field(default_factory=list)
+    mc_block_sensitivity: Dict[int, float] = field(default_factory=dict)
 
 
 def compute_deflated_sharpe_ratio(daily_returns: pd.Series, trial_count: int = 1) -> float:
@@ -508,22 +515,27 @@ def evaluate_net_robustness(
     annual_turnover: float = 1.0,
     cost_bps_one_way: float = 15.0,
     trial_count: int = 1,
+    registry: Optional[ExperimentRegistry] = None,
     mc_paths: int = 500,
     block_size: int = 10,
+    block_sizes: Optional[Tuple[int, ...]] = None,
     order_costs: Optional[pd.Series] = None,
     seed: int = 42,
 ) -> RobustnessReport:
     """
-    Evaluates net-of-cost performance (from actual order costs if provided, or turnover model),
-    50% slippage stress, Bailey-López de Prado Deflated Sharpe Ratio, and moving-block
-    bootstrap Monte Carlo 5th-percentile drawdown.
+    Evaluates net-of-cost performance (failing closed on incomplete `order_costs`),
+    50% slippage stress, Bailey-López de Prado Deflated Sharpe Ratio (linked to
+    `registry.total_trials()` when provided), and block-length sensitivity Monte Carlo.
     """
     rets = daily_returns.dropna().astype(float)
     if len(rets) < 60:
         return RobustnessReport(0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, False, ["INSUFFICIENT_SAMPLE"])
 
     if order_costs is not None:
-        aligned_costs = order_costs.reindex(rets.index).fillna(0.0).astype(float)
+        aligned_costs = order_costs.reindex(rets.index)
+        if aligned_costs.isna().any() or not np.isfinite(aligned_costs.to_numpy(dtype=float)).all():
+            raise ValueError("FAIL_CLOSED: order_costs contains missing or non-finite values for return dates.")
+        aligned_costs = aligned_costs.astype(float)
         net_rets = rets - aligned_costs
         stressed_rets = rets - (aligned_costs * 1.5)
     else:
@@ -549,22 +561,27 @@ def evaluate_net_robustness(
     dd_series = (equity / equity.cummax()) - 1.0
     max_dd = float(dd_series.min())
 
-    dsr = compute_deflated_sharpe_ratio(net_rets, trial_count=trial_count)
+    eff_trials = max(int(trial_count), registry.total_trials() if registry is not None else 1)
+    dsr = compute_deflated_sharpe_ratio(net_rets, trial_count=eff_trials)
 
-    # Moving-block bootstrap preserving serial dependence & volatility clustering
+    # Moving-block bootstrap with block-length sensitivity
     rng = np.random.default_rng(seed)
     arr = net_rets.to_numpy()
     n_obs = len(arr)
-    b_len = max(2, min(int(block_size), n_obs))
-    n_blocks = max(1, math.ceil(n_obs / b_len))
-    mc_dds: List[float] = []
-    for _ in range(mc_paths):
-        starts = rng.integers(0, n_obs - b_len + 1, size=n_blocks)
-        sample = np.concatenate([arr[s : s + b_len] for s in starts])[:n_obs]
-        eq = np.cumprod(1.0 + sample)
-        peak = np.maximum.accumulate(eq)
-        mc_dds.append(float(np.min((eq / peak) - 1.0)))
-    mc_5th_dd = float(np.percentile(mc_dds, 5))
+    candidate_blocks = block_sizes if block_sizes is not None else (max(2, block_size // 2), block_size, block_size * 2)
+    sensitivity: Dict[int, float] = {}
+    for bs in candidate_blocks:
+        b_len = max(2, min(int(bs), n_obs))
+        n_blocks = max(1, math.ceil(n_obs / b_len))
+        mc_dds: List[float] = []
+        for _ in range(mc_paths):
+            starts = rng.integers(0, n_obs - b_len + 1, size=n_blocks)
+            sample = np.concatenate([arr[s : s + b_len] for s in starts])[:n_obs]
+            eq = np.cumprod(1.0 + sample)
+            peak = np.maximum.accumulate(eq)
+            mc_dds.append(float(np.min((eq / peak) - 1.0)))
+        sensitivity[int(bs)] = round(float(np.percentile(mc_dds, 5)), 4)
+    mc_5th_dd = min(sensitivity.values())
 
     reasons: List[str] = []
     if net_sharpe < 0.5:
@@ -586,6 +603,7 @@ def evaluate_net_robustness(
         deflated_sharpe=round(dsr, 4),
         passed=len(reasons) == 0,
         reasons=reasons,
+        mc_block_sensitivity=sensitivity,
     )
 
 

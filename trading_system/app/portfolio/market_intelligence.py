@@ -63,14 +63,23 @@ class ProbabilisticRegimeEngine:
 
     @staticmethod
     def compute_brier_score(predicted: List[Dict[str, float]], realized_regimes: List[str]) -> float:
-        """Multi-class Brier calibration score (lower is better; 0.0 is perfect)."""
+        """Multi-class Brier calibration score with strict probability-distribution validation."""
         if not predicted or len(predicted) != len(realized_regimes):
             raise ValueError("FAIL_CLOSED: predicted and realized_regimes must be non-empty and equal length.")
         total_err = 0.0
         for probs, actual in zip(predicted, realized_regimes):
+            if actual not in REGIMES:
+                raise ValueError(f"FAIL_CLOSED: Unknown realized regime {actual!r}.")
+            p_sum = 0.0
             for r in REGIMES:
+                val = probs.get(r, 0.0)
+                if val is None or not math.isfinite(float(val)) or float(val) < 0.0 or float(val) > 1.0:
+                    raise ValueError(f"FAIL_CLOSED: Invalid probability for {r}: {val!r}")
+                p_sum += float(val)
                 y = 1.0 if r == actual else 0.0
-                total_err += (float(probs.get(r, 0.0)) - y) ** 2
+                total_err += (float(val) - y) ** 2
+            if abs(p_sum - 1.0) > 1e-3:
+                raise ValueError(f"FAIL_CLOSED: Regime probabilities must sum to 1.0 (got {p_sum:.6f}).")
         return round(total_err / len(predicted), 6)
 
 
@@ -81,19 +90,60 @@ class ProbabilisticRegimeEngine:
 class RegimeTransitionController:
     """Smooths regime probabilities via EMA and enforces minimum dwell-time & margin hysteresis."""
 
-    def __init__(self, ema_alpha: float = 0.25, switch_margin: float = 0.10, min_dwell_bars: int = 3):
+    def __init__(
+        self,
+        ema_alpha: float = 0.25,
+        switch_margin: float = 0.10,
+        min_dwell_bars: int = 3,
+        state_file: Optional[str] = None,
+    ):
         self.ema_alpha = float(ema_alpha)
         self.switch_margin = float(switch_margin)
         self.min_dwell_bars = max(1, int(min_dwell_bars))
+        self.state_file = state_file
         self.smoothed: Optional[Dict[str, float]] = None
         self.dominant_regime: Optional[str] = None
         self.bars_in_regime: int = 0
+        if self.state_file:
+            self._load()
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "smoothed": self.smoothed,
+            "dominant_regime": self.dominant_regime,
+            "bars_in_regime": self.bars_in_regime,
+        }
+
+    def load_dict(self, data: Dict[str, object]) -> None:
+        self.smoothed = dict(data["smoothed"]) if data.get("smoothed") else None
+        self.dominant_regime = str(data["dominant_regime"]) if data.get("dominant_regime") else None
+        self.bars_in_regime = int(data.get("bars_in_regime", 0) or 0)
+
+    def _load(self) -> None:
+        import json
+        import os
+        if self.state_file and os.path.exists(self.state_file) and os.path.getsize(self.state_file) > 0:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                self.load_dict(json.load(f))
+
+    def _save(self) -> None:
+        import json
+        import os
+        if self.state_file:
+            os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
+            tmp = f"{self.state_file}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.state_file)
 
     def update(self, raw_probs: Dict[str, float]) -> Tuple[Dict[str, float], str]:
         if self.smoothed is None:
             self.smoothed = dict(raw_probs)
             self.dominant_regime = max(self.smoothed, key=self.smoothed.get)
             self.bars_in_regime = 1
+            self._save()
             return dict(self.smoothed), self.dominant_regime
 
         updated = {
@@ -120,6 +170,7 @@ class RegimeTransitionController:
                 self.bars_in_regime += 1
         else:
             self.bars_in_regime += 1
+        self._save()
         return dict(self.smoothed), self.dominant_regime
 
 
@@ -186,8 +237,10 @@ def allocate_multi_strategy_portfolio(
     penalizes highly correlated pairs (> max_pair_corr), and enforces weight caps
     even in short-history fallbacks.
     """
-    if not (math.isfinite(max_strategy_weight) and math.isfinite(gross_cap)):
-        raise ValueError("FAIL_CLOSED: max_strategy_weight and gross_cap must be finite.")
+    if not (math.isfinite(max_strategy_weight) and math.isfinite(gross_cap) and math.isfinite(max_pair_corr)):
+        raise ValueError("FAIL_CLOSED: max_strategy_weight, gross_cap, and max_pair_corr must be finite.")
+    if not (-1.0 <= float(max_pair_corr) <= 1.0):
+        raise ValueError(f"FAIL_CLOSED: max_pair_corr={max_pair_corr} must be in [-1.0, 1.0].")
     active = [
         s for s, w in strategy_budgets.items()
         if w is not None and math.isfinite(float(w)) and float(w) > 0 and s in strategy_returns.columns
@@ -233,6 +286,8 @@ def apply_portfolio_risk_and_liquidity_overlay(
     Applies CRO exposure scaling and per-asset ADV liquidity participation caps.
     Fails closed (zeroes weight) if ADV is missing, non-finite, or <= 0.
     """
+    if not (math.isfinite(float(max_adv_participation)) and 0.0 < float(max_adv_participation) <= 1.0):
+        raise ValueError(f"FAIL_CLOSED: max_adv_participation={max_adv_participation} must be in (0.0, 1.0].")
     if not (math.isfinite(float(portfolio_nav)) and math.isfinite(float(cro_exposure_scale)) and portfolio_nav > 0):
         return {}
     scale = max(0.0, min(1.0, float(cro_exposure_scale)))

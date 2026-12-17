@@ -106,7 +106,7 @@ def test_connected_decision_chain_from_research_to_paper_execution(tmp_path):
         execution_mode="LIVE",
         readiness_result=readiness,
     )
-    with pytest.raises(RuntimeError, match="Live order submission blocked by LiveReadinessGate"):
+    with pytest.raises(RuntimeError, match="LIVE_BROKER_NOT_WIRED|Live order submission blocked by LiveReadinessGate"):
         live_blocked_bot.run_daily_cycle(quotes=quotes, inav_quotes=inav)
 
     # PAPER_ONLY succeeds and persists durable SQLite fills

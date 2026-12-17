@@ -174,4 +174,11 @@ def test_task8_and_task11_full_wfa_loop_dsr_and_block_bootstrap():
 
     rep = evaluate_net_robustness(base_rets, block_size=10, order_costs=pd.Series(0.00005, index=dates), mc_paths=100)
     assert np.isfinite(rep.mc_5th_pct_dd)
+    assert set(rep.mc_block_sensitivity.keys()) == {5, 10, 20}
+
+    # Missing order_costs for return dates must fail closed
+    partial_costs = pd.Series(0.00005, index=dates[:10])
+    with pytest.raises(ValueError, match="FAIL_CLOSED: order_costs contains missing"):
+        evaluate_net_robustness(base_rets, order_costs=partial_costs, mc_paths=50)
+
 

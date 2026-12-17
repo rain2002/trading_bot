@@ -106,3 +106,26 @@ def test_set3_hardening_dwell_short_fallback_and_brier():
     brier = ProbabilisticRegimeEngine.compute_brier_score([p_bull], ["BULL_TREND"])
     assert 0.0 <= brier < 0.1
 
+    # Invalid probabilities and invalid bounds must fail closed
+    with pytest.raises(ValueError, match="must sum to 1.0"):
+        ProbabilisticRegimeEngine.compute_brier_score([{"BULL_TREND": 0.5}], ["BULL_TREND"])
+    with pytest.raises(ValueError, match="max_pair_corr"):
+        allocate_multi_strategy_portfolio({"A": 1.0}, short_df, max_pair_corr=1.5)
+    with pytest.raises(ValueError, match="max_adv_participation"):
+        apply_portfolio_risk_and_liquidity_overlay({"A": 1.0}, {"A": 1000.0}, 100.0, max_adv_participation=1.5)
+
+    # RegimeTransitionController state persistence across restarts
+    import tempfile
+    import os
+    tf = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+    tf.close()
+    try:
+        c1 = RegimeTransitionController(state_file=tf.name, min_dwell_bars=3)
+        c1.update(p_bull)
+        c2 = RegimeTransitionController(state_file=tf.name, min_dwell_bars=3)
+        assert c2.dominant_regime == "BULL_TREND"
+        assert c2.bars_in_regime == 1
+    finally:
+        os.unlink(tf.name)
+
+

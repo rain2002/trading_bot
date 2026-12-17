@@ -127,30 +127,33 @@ def audit_execution_quality(
             "reason": "NO_ORDERS_EVIDENCE",
         }
 
+    valid_statuses = {"FILLED", "PARTIAL_FILL", "REJECTED", "CANCELLED"}
     total = len(orders)
+    invalid_records = 0
+    for o in orders:
+        if o.get("status") not in valid_statuses:
+            invalid_records += 1
+            continue
+        for num_k in ("avg_fill_price", "remaining_quantity"):
+            if num_k in o and o[num_k] is not None and not _is_finite_num(o[num_k]):
+                invalid_records += 1
+                break
+
     full_fills = sum(1 for o in orders if o.get("status") == "FILLED")
     partial_fills = sum(1 for o in orders if o.get("status") == "PARTIAL_FILL")
     rejected = sum(1 for o in orders if o.get("status") == "REJECTED")
     cancelled = sum(1 for o in orders if o.get("status") == "CANCELLED")
     outstanding = sum(
-        1 for o in orders if o.get("status") == "PARTIAL_FILL" or float(o.get("remaining_quantity", 0.0) or 0.0) != 0.0
+        1 for o in orders
+        if o.get("status") == "PARTIAL_FILL"
+        or (_is_finite_num(o.get("remaining_quantity", 0.0)) and float(o.get("remaining_quantity", 0.0) or 0.0) != 0.0)
     )
 
     rej_rate = rejected / total
     full_fill_rate = full_fills / total
     fill_rate = (full_fills + partial_fills) / total
 
-    slippages: List[float] = []
-    executed_orders = [o for o in orders if o.get("status") in ("FILLED", "PARTIAL_FILL")]
-    if intended_prices and executed_orders:
-        for o in executed_orders:
-            oid = o.get("order_id")
-            if oid in intended_prices and float(o.get("avg_fill_price", 0) or 0) > 0 and float(intended_prices[oid]) > 0:
-                ref = float(intended_prices[oid])
-                fill_px = float(o["avg_fill_price"])
-                slippages.append(abs(fill_px - ref) / ref * 10000.0)
-
-    if executed_orders and not slippages:
+    if invalid_records > 0:
         return {
             "total_orders": total,
             "full_fills": full_fills,
@@ -163,11 +166,44 @@ def audit_execution_quality(
             "rejection_rate": round(rej_rate, 4),
             "avg_slippage_bps": None,
             "healthy": False,
-            "reason": "MISSING_INTENDED_PRICES",
+            "reason": f"INVALID_ORDER_RECORDS ({invalid_records})",
         }
 
-    avg_slip = float(np.mean(slippages)) if slippages else 0.0
-    healthy = (rej_rate <= max_rejection_rate) and (avg_slip <= max_avg_slippage_bps)
+    executed_orders = [o for o in orders if o.get("status") in ("FILLED", "PARTIAL_FILL")]
+    weighted_slip_num = 0.0
+    weighted_slip_den = 0.0
+    missing_ref = False
+    for o in executed_orders:
+        oid = o.get("order_id")
+        ref = intended_prices.get(oid) if intended_prices else None
+        fill_px = o.get("avg_fill_price")
+        if not (_is_finite_num(ref) and float(ref) > 0 and _is_finite_num(fill_px) and float(fill_px) > 0):
+            missing_ref = True
+            break
+        qty = abs(float(o.get("cumulative_filled_quantity", o.get("filled_quantity", 1.0)) or 1.0))
+        notional = qty * float(ref)
+        slip_bps = abs(float(fill_px) - float(ref)) / float(ref) * 10000.0
+        weighted_slip_num += notional * slip_bps
+        weighted_slip_den += notional
+
+    if executed_orders and (missing_ref or weighted_slip_den <= 0):
+        return {
+            "total_orders": total,
+            "full_fills": full_fills,
+            "partial_fills": partial_fills,
+            "rejected": rejected,
+            "cancelled": cancelled,
+            "outstanding": outstanding,
+            "full_fill_rate": round(full_fill_rate, 4),
+            "fill_rate": round(fill_rate, 4),
+            "rejection_rate": round(rej_rate, 4),
+            "avg_slippage_bps": None,
+            "healthy": False,
+            "reason": "INCOMPLETE_INTENDED_PRICES",
+        }
+
+    avg_slip = (weighted_slip_num / weighted_slip_den) if weighted_slip_den > 0 else 0.0
+    healthy = (rej_rate <= max_rejection_rate) and (avg_slip <= max_avg_slippage_bps) and (outstanding == 0)
     return {
         "total_orders": total,
         "full_fills": full_fills,
@@ -252,6 +288,16 @@ def evaluate_live_readiness_gate(
         if not _is_finite_num(val):
             blockers.append(f"INVALID_OR_NON_FINITE_INPUT:{name}")
 
+    bool_checks = {
+        "cro_is_halted": cro_is_halted,
+        "is_stale": is_stale,
+        "execution_healthy": execution_healthy,
+        "human_signed_off": human_signed_off,
+    }
+    for bname, bval in bool_checks.items():
+        if not isinstance(bval, bool):
+            blockers.append(f"INVALID_BOOLEAN_INPUT:{bname}")
+
     if blockers:
         return LiveReadinessResult(ready=False, mode="PAPER_ONLY", blockers=blockers)
 
@@ -283,14 +329,62 @@ def evaluate_live_readiness_gate(
 def enforce_execution_mode_gate(
     execution_mode: str,
     readiness_result: Optional[LiveReadinessResult] = None,
+    has_live_broker: bool = False,
 ) -> None:
-    """Enforces LiveReadinessGate at order-submission time; blocks LIVE unless explicitly eligible."""
+    """Enforces LiveReadinessGate & broker-adapter separation at every order-submission path."""
     mode = str(execution_mode or "").upper()
     if mode in ("PAPER", "PAPER_ONLY"):
         return
+    if not has_live_broker:
+        raise RuntimeError("FAIL_CLOSED: LIVE_BROKER_NOT_WIRED (cannot submit LIVE orders via PaperExecutionAdapter).")
     if readiness_result is None or not readiness_result.ready or readiness_result.mode != "LIVE_ELIGIBLE":
         reasons = readiness_result.blockers if readiness_result else ["NO_READINESS_RESULT"]
         raise RuntimeError(f"FAIL_CLOSED: Live order submission blocked by LiveReadinessGate: {reasons}")
+
+
+class CapitalRampLedger:
+    """Durable JSON-backed sequential capital-ramp stage tracker."""
+
+    def __init__(self, state_file: str):
+        self.state_file = state_file
+        self.state = self._load()
+
+    def _load(self) -> Dict[str, Any]:
+        import json
+        import os
+        if os.path.exists(self.state_file):
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return {"current_stage": "STAGE_0_PAPER", "capital_pct": 0.0, "clean_days": 0, "history": []}
+
+    def _save(self) -> None:
+        import json
+        import os
+        os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
+        tmp = f"{self.state_file}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.state, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.state_file)
+
+    def advance(self, clean_live_days: int, readiness: LiveReadinessResult) -> Tuple[str, float]:
+        prev = self.state["current_stage"]
+        nxt_stage, nxt_pct = compute_next_capital_stage(prev, clean_live_days, readiness)
+        self.state["current_stage"] = nxt_stage
+        self.state["capital_pct"] = nxt_pct
+        self.state["clean_days"] = int(clean_live_days) if _is_finite_num(clean_live_days) else 0
+        self.state["history"].append(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "from_stage": prev,
+                "to_stage": nxt_stage,
+                "capital_pct": nxt_pct,
+                "ready": readiness.ready,
+            }
+        )
+        self._save()
+        return nxt_stage, nxt_pct
 
 
 # ---------------------------------------------------------------------------

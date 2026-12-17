@@ -114,9 +114,40 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert nan_gate.ready is False
     assert nan_gate.mode == "PAPER_ONLY"
 
-    # Execution audit fails closed on empty orders or missing intended prices
+    # Execution audit fails closed on empty orders, missing intended prices, partial-missing prices, or outstanding orders
     assert audit_execution_quality([])["healthy"] is False
     assert audit_execution_quality([{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0}])["healthy"] is False
+    assert audit_execution_quality(
+        [{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0}, {"order_id": "o2", "status": "FILLED", "avg_fill_price": 100.0}],
+        intended_prices={"o1": 100.0},
+    )["healthy"] is False
+    assert audit_execution_quality(
+        [{"order_id": "o1", "status": "PARTIAL_FILL", "avg_fill_price": 100.0, "remaining_quantity": 5.0}],
+        intended_prices={"o1": 100.0},
+    )["healthy"] is False
+
+    # Non-boolean inputs must fail closed in readiness gate
+    non_bool_gate = evaluate_live_readiness_gate(
+        verified_incubation_days=91,
+        missed_sessions=0,
+        worst_reconciliation_gap_pct=0.0,
+        cro_is_halted=False,
+        is_stale=False,
+        execution_healthy=True,
+        oos_net_sharpe=1.05,
+        oos_max_dd=-0.15,
+        human_signed_off=1,  # type: ignore[arg-type]
+    )
+    assert non_bool_gate.ready is False
+    assert any("INVALID_BOOLEAN_INPUT" in b for b in non_bool_gate.blockers)
+
+    # Durable CapitalRampLedger sequential progression
+    from trading_system.app.monitoring.readiness import CapitalRampLedger
+    ramp = CapitalRampLedger(str(tmp_path / "ramp.json"))
+    assert ramp.advance(35, ready) == ("STAGE_1_10PCT", 0.10)
+    ramp2 = CapitalRampLedger(str(tmp_path / "ramp.json"))
+    assert ramp2.state["current_stage"] == "STAGE_1_10PCT"
+    assert ramp2.advance(35, ready) == ("STAGE_2_25PCT", 0.25)
 
     # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))
