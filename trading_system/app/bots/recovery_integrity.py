@@ -63,12 +63,56 @@ def _get_thread_lock(lock_path: str) -> threading.RLock:
         return _THREAD_LOCKS[lock_path]
 
 
+class _FenceLease:
+    """Represents an active lock lease with fencing-token validation."""
+
+    def __init__(self, lock_path: str, host: str, pid: int, fence_token: str, stale_after_s: float):
+        self.lock_path = lock_path
+        self.host = host
+        self.pid = pid
+        self.fence_token = fence_token
+        self.stale_after_s = stale_after_s
+
+    def read_owner(self) -> Tuple[str, int, float, str]:
+        with open(self.lock_path, "r", encoding="utf-8") as lf:
+            parts = lf.read().strip().split("|")
+        host = parts[0] if len(parts) >= 2 else ""
+        pid = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
+        exp = float(parts[2]) if len(parts) >= 3 else 0.0
+        tok = parts[3] if len(parts) >= 4 else ""
+        return host, pid, exp, tok
+
+    def assert_valid(self) -> None:
+        """Fails closed if this lock lease was lost or stolen by another process."""
+        try:
+            _, _, _, tok = self.read_owner()
+        except OSError as exc:
+            raise RuntimeError(f"FAIL_CLOSED: Lock lease missing before protected write: {exc}") from exc
+        if tok != self.fence_token:
+            raise RuntimeError(
+                f"FAIL_CLOSED: Lock fencing token lost (expected={self.fence_token}, actual={tok})."
+            )
+
+    def renew(self) -> bool:
+        """Extends lease expiration only if this lease still owns the fencing token."""
+        try:
+            _, _, _, tok = self.read_owner()
+            if tok != self.fence_token:
+                return False
+            new_exp = time.time() + self.stale_after_s
+            with open(self.lock_path, "w", encoding="utf-8") as lf:
+                lf.write(f"{self.host}|{self.pid}|{new_exp:.3f}|{self.fence_token}")
+                lf.flush()
+            return True
+        except OSError:
+            return False
+
+
 @contextmanager
 def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float = 60.0):
     """
-    Lease-based ownership-aware exclusive lockfile guard for atomic CSV read-check-write.
-    - Same-host locks: never reclaimed while owning PID is alive; dead PIDs are reclaimed atomically.
-    - Remote-host locks: reclaimed atomically only after explicit lease expiration (`lease_expires_at`).
+    Lease-based ownership-aware exclusive lockfile guard with background lease renewal
+    and fencing-token validation before protected writes.
     """
     lock_path = f"{target_path}.lock"
     tlock = _get_thread_lock(os.path.abspath(lock_path))
@@ -77,6 +121,9 @@ def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float =
     deadline = time.monotonic() + timeout_s
     local_host = socket.gethostname()
     fd = None
+    lease = None
+    stop_renew = threading.Event()
+    renew_thread = None
     try:
         while True:
             try:
@@ -84,6 +131,9 @@ def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float =
                 lease_expires = time.time() + stale_after_s
                 fence_token = uuid.uuid4().hex[:8]
                 os.write(fd, f"{local_host}|{os.getpid()}|{lease_expires:.3f}|{fence_token}".encode("utf-8"))
+                os.close(fd)
+                fd = None
+                lease = _FenceLease(lock_path, local_host, os.getpid(), fence_token, stale_after_s)
                 break
             except FileExistsError:
                 try:
@@ -114,18 +164,36 @@ def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float =
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"FAIL_CLOSED: Timed out acquiring trade log lock {lock_path}")
                 time.sleep(0.02)
-        yield
+
+        def _renew_loop():
+            interval = max(0.02, stale_after_s / 3.0)
+            while not stop_renew.wait(interval):
+                if not lease.renew():
+                    break
+
+        renew_thread = threading.Thread(target=_renew_loop, daemon=True)
+        renew_thread.start()
+        yield lease
     finally:
+        stop_renew.set()
+        if renew_thread is not None:
+            renew_thread.join(timeout=0.5)
         if fd is not None:
             os.close(fd)
-            for _ in range(10):
-                try:
-                    os.unlink(lock_path)
-                    break
-                except PermissionError:
-                    time.sleep(0.01)
-                except OSError:
-                    break
+        if lease is not None:
+            try:
+                _, _, _, tok = lease.read_owner()
+                if tok == lease.fence_token:
+                    for _ in range(10):
+                        try:
+                            os.unlink(lock_path)
+                            break
+                        except PermissionError:
+                            time.sleep(0.01)
+                        except OSError:
+                            break
+            except OSError:
+                pass
         tlock.release()
 
 
@@ -171,7 +239,7 @@ def append_trade_idempotent(
         "fill_id": fill_id or "",
     }
 
-    with _file_lock(trades_file):
+    with _file_lock(trades_file) as lease:
         if os.path.exists(trades_file) and os.path.getsize(trades_file) > 0:
             existing_df = pd.read_csv(trades_file, dtype={"fill_id": str})
             if "fill_id" not in existing_df.columns:
@@ -181,6 +249,7 @@ def append_trade_idempotent(
             new_df = pd.concat([existing_df, pd.DataFrame([record])], ignore_index=True)
         else:
             new_df = pd.DataFrame([record])
+        lease.assert_valid()
         _atomic_write_df(new_df, trades_file)
         return True
 
@@ -393,7 +462,7 @@ def ensure_journal_integrity_and_replay(
                 fees=0.0,
                 tax=0.0,
                 fill_id=eid,
-                trade_timestamp=parse_fill_timestamp(ev.get("created_at")),
+                trade_timestamp=parse_fill_timestamp(ev.get("event_date") or ev.get("created_at")),
             )
             replayed_cash += 1
 
@@ -494,8 +563,18 @@ def _reconcile_cash_events_1to1(all_cash_events: List[Dict[str, Any]], cash_csv_
             raise RuntimeError(f"FAIL_CLOSED: Trade log has unexpected cash event_id(s): {sorted(unexpected)}")
         for eid, ev in journal_by_id.items():
             tr = csv_by_id[eid]
-            j_key = (str(ev["event_type"]).upper(), str(ev.get("symbol") or ""), round(float(ev["amount"]), 2))
-            c_key = (str(tr["side"]).upper(), str(tr.get("symbol") or ""), round(-float(tr.get("net_cash_impact", 0.0) or 0.0), 2))
+            j_key = (
+                str(ev["event_type"]).upper(),
+                str(ev.get("symbol") or ""),
+                round(float(ev["amount"]), 2),
+                str(ev.get("event_date") or "")[:10],
+            )
+            c_key = (
+                str(tr["side"]).upper(),
+                str(tr.get("symbol") or ""),
+                round(-float(tr.get("net_cash_impact", 0.0) or 0.0), 2),
+                str(tr.get("timestamp") or "")[:10],
+            )
             if j_key != c_key:
                 raise RuntimeError(f"FAIL_CLOSED: Cash event mismatch for {eid}: journal={j_key}, csv={c_key}")
         return
@@ -506,10 +585,20 @@ def _reconcile_cash_events_1to1(all_cash_events: List[Dict[str, Any]], cash_csv_
         )
     unmatched = list(cash_csv_records)
     for ev in all_cash_events:
-        j_key = (str(ev["event_type"]).upper(), str(ev.get("symbol") or ""), round(float(ev["amount"]), 2))
+        j_key = (
+            str(ev["event_type"]).upper(),
+            str(ev.get("symbol") or ""),
+            round(float(ev["amount"]), 2),
+            str(ev.get("event_date") or "")[:10],
+        )
         match_idx = None
         for idx, tr in enumerate(unmatched):
-            c_key = (str(tr["side"]).upper(), str(tr.get("symbol") or ""), round(-float(tr.get("net_cash_impact", 0.0) or 0.0), 2))
+            c_key = (
+                str(tr["side"]).upper(),
+                str(tr.get("symbol") or ""),
+                round(-float(tr.get("net_cash_impact", 0.0) or 0.0), 2),
+                str(tr.get("timestamp") or "")[:10],
+            )
             if c_key == j_key:
                 match_idx = idx
                 break

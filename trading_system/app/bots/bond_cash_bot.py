@@ -607,6 +607,7 @@ class BondCashPaperRunner:
                     fees=0.0,
                     tax=0.0,
                     fill_id=carry_event_id,
+                    trade_timestamp=datetime.strptime(session_date, "%Y-%m-%d").replace(tzinfo=timezone.utc),
                 )
         elif last_run_ts is None and last_carry_date is None:
             # First initialization run: anchor carry date without back-crediting

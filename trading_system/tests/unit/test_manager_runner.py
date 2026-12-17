@@ -1123,6 +1123,16 @@ def test_get_latest_nse_trading_day_holiday_calendar(caplog):
         assert not (logged & NSE_HOLIDAYS), f"Logged trading dates overlap NSE_HOLIDAYS: {logged & NSE_HOLIDAYS}"
 
 
+def test_set1211_manager_missed_session_uses_nse_calendar():
+    from trading_system.scripts.run_manager import check_missed_session_gap
+
+    # Tuesday 2026-10-20 is in NSE_HOLIDAYS -> Monday 2026-10-19 to Wednesday 2026-10-21 is 1 NSE session (no gap)
+    assert check_missed_session_gap("2026-10-19", "2026-10-21") is None
+    # Monday 2026-10-19 to Thursday 2026-10-22 is 2 NSE sessions (Wednesday missed)
+    assert check_missed_session_gap("2026-10-19", "2026-10-22") == 2
+
+
+
 
 
 

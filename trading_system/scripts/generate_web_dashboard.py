@@ -213,12 +213,16 @@ def count_missed_nse_trading_days(
     """Counts NSE trading sessions strictly after `session_date` up to `now_dt` (after 10:30 UTC EOD)."""
     from trading_system.scripts.run_manager import is_nse_trading_day
 
-    ref_date = now_dt.date() if isinstance(now_dt, datetime) else now_dt
+    if isinstance(now_dt, datetime):
+        now_utc = now_dt.astimezone(timezone.utc) if now_dt.tzinfo else now_dt.replace(tzinfo=timezone.utc)
+        ref_date = now_utc.date()
+        is_after_eod = now_utc.hour > 10 or (now_utc.hour == 10 and now_utc.minute >= 30)
+    else:
+        ref_date = now_dt
+        is_after_eod = False
+
     missed = 0
     cur_d = session_date + timedelta(days=1)
-    is_after_eod = isinstance(now_dt, datetime) and (
-        now_dt.hour > 10 or (now_dt.hour == 10 and now_dt.minute >= 30)
-    )
     while cur_d <= ref_date:
         if is_nse_trading_day(cur_d, holidays=holidays, special_sessions=special_sessions):
             if cur_d < ref_date or is_after_eod:
@@ -245,6 +249,8 @@ def generate_dashboard_html(
         output_path = OUTPUT_HTML
     if now_dt is None:
         now_dt = datetime.now(timezone.utc)
+    elif isinstance(now_dt, datetime):
+        now_dt = now_dt.astimezone(timezone.utc) if now_dt.tzinfo else now_dt.replace(tzinfo=timezone.utc)
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
@@ -371,10 +377,19 @@ def generate_dashboard_html(
             else f"TELEMETRY AGE ({data_age_days}d) EXCEEDS 3-DAY LIMIT"
         )
     else:
-        top_status = "OK"
-        top_status_class = "status-ok"
-        top_status_badge = "[OK]"
-        top_status_desc = "AUTONOMOUS TRADING OPERATION NOMINAL"
+        from trading_system.scripts.run_manager import NSE_HOLIDAYS_COVERAGE_END
+        ref_d = now_dt.date() if isinstance(now_dt, datetime) else now_dt
+        cov_end_d = date.fromisoformat(NSE_HOLIDAYS_COVERAGE_END)
+        if holidays is None and ref_d > cov_end_d:
+            top_status = "STALE"
+            top_status_class = "status-stale"
+            top_status_badge = "[STALE]"
+            top_status_desc = f"NSE HOLIDAY CALENDAR COVERAGE EXPIRED ({NSE_HOLIDAYS_COVERAGE_END})"
+        else:
+            top_status = "OK"
+            top_status_class = "status-ok"
+            top_status_badge = "[OK]"
+            top_status_desc = "AUTONOMOUS TRADING OPERATION NOMINAL"
 
     # -------------------------------------------------------------
     # 3. COMPUTE FUND METRICS (NO FALLBACK NUMBERS)

@@ -1368,6 +1368,47 @@ def test_set1210_remote_host_expired_lease_reclamation(tmp_path):
     assert not os.path.exists(lock_path)
 
 
+def test_set1211_lease_renewal_and_fencing_token_check(tmp_path):
+    import time
+    from trading_system.app.bots.recovery_integrity import _file_lock
+
+    target = str(tmp_path / "lease.csv")
+    with _file_lock(target, timeout_s=1.0, stale_after_s=0.15) as lease:
+        _, _, exp1, _ = lease.read_owner()
+        time.sleep(0.25)
+        _, _, exp2, _ = lease.read_owner()
+        assert exp2 > exp1
+        lease.assert_valid()
+
+        # Simulate fencing token stolen by a competing writer
+        with open(lease.lock_path, "w", encoding="utf-8") as lf:
+            lf.write(f"other-host|999|{time.time() + 60.0:.3f}|STOLENTOK")
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED: Lock fencing token lost"):
+            lease.assert_valid()
+
+
+def test_set1211_cash_event_date_reconciliation(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+
+    s_f = str(tmp_path / "b_state.json")
+    t_f = str(tmp_path / "b_trades.csv")
+    e_f = str(tmp_path / "b_eq.csv")
+
+    b1 = BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    b_quotes = {"LIQUIDBEES.NS": 1000.0, "LTGILTBEES.NS": 30.0}
+    b1.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=datetime(2026, 12, 14, 10, 30, tzinfo=timezone.utc))
+    b1.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=datetime(2026, 12, 15, 10, 30, tzinfo=timezone.utc))
+
+    # Tamper CSV cash-event date while keeping amount/type/symbol identical -> fails closed
+    df = pd.read_csv(t_f, dtype={"fill_id": str})
+    df.loc[df["fill_id"] == "CARRY-2026-12-15", "timestamp"] = "2026-12-10 00:00:00"
+    df.to_csv(t_f, index=False)
+    with pytest.raises(RuntimeError, match="Cash event mismatch"):
+        BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+
+
 
 
 

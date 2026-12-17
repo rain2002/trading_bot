@@ -210,6 +210,22 @@ def test_nse_calendar_freshness_edge_cases(tmp_path):
     generate_dashboard_html(data_dir=str(d4), output_path=str(h4), now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc))
     assert "[DATA FAULT]" in h4.read_text(encoding="utf-8")
 
+    # 5. Non-UTC timezone conversion (IST +05:30): 15:30 IST = 10:00 UTC (< 10:30 UTC -> OK), 16:30 IST = 11:00 UTC (>= 10:30 UTC -> STALE)
+    from datetime import timedelta as _td
+    ist = timezone(_td(hours=5, minutes=30))
+    d5, h5 = _write_session("ist_tz", "2026-12-16")
+    generate_dashboard_html(data_dir=str(d5), output_path=str(h5), now_dt=datetime(2026, 12, 17, 15, 30, tzinfo=ist))
+    assert "[OK]" in h5.read_text(encoding="utf-8")
+    generate_dashboard_html(data_dir=str(d5), output_path=str(h5), now_dt=datetime(2026, 12, 17, 16, 30, tzinfo=ist))
+    assert "[STALE]" in h5.read_text(encoding="utf-8")
+
+    # 6. Expired NSE holiday calendar coverage (> NSE_HOLIDAYS_COVERAGE_END) -> STALE
+    d6, h6 = _write_session("cal_exp", "2027-03-05")
+    generate_dashboard_html(data_dir=str(d6), output_path=str(h6), now_dt=datetime(2027, 3, 5, 12, 0, tzinfo=timezone.utc))
+    txt6 = h6.read_text(encoding="utf-8")
+    assert "[STALE]" in txt6
+    assert "NSE HOLIDAY CALENDAR COVERAGE EXPIRED" in txt6
+
 
 def test_halted(tmp_path):
     """

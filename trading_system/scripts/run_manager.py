@@ -56,20 +56,32 @@ def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -
         return True
 
 
-def check_missed_session_gap(prev_session_date: Optional[str], cur_session_date: Optional[str]) -> Optional[int]:
+def check_missed_session_gap(
+    prev_session_date: Optional[str],
+    cur_session_date: Optional[str],
+    holidays: Optional[set] = None,
+    special_sessions: Optional[set] = None,
+) -> Optional[int]:
     """
-    Returns the number of weekday business sessions elapsed between prev_session_date
+    Returns the number of NSE trading sessions elapsed between prev_session_date
     and cur_session_date if > 1 (indicating missed trading session(s)), else None.
+    Uses `is_nse_trading_day` (holidays + special sessions) rather than plain weekdays.
     """
     if not prev_session_date or not cur_session_date:
         return None
     try:
+        from datetime import timedelta as _td
         prev_d = pd.Timestamp(str(prev_session_date)[:10]).date()
         cur_d = pd.Timestamp(str(cur_session_date)[:10]).date()
         if cur_d <= prev_d:
             return None
-        bdays = len(pd.bdate_range(prev_d, cur_d)) - 1
-        return bdays if bdays > 1 else None
+        nse_days = 0
+        d = prev_d + _td(days=1)
+        while d <= cur_d:
+            if is_nse_trading_day(d, holidays=holidays, special_sessions=special_sessions):
+                nse_days += 1
+            d += _td(days=1)
+        return nse_days if nse_days > 1 else None
     except Exception:
         return None
 
