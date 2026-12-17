@@ -1,8 +1,8 @@
 {
     "high_water_mark": 102618.17,
     "start_of_day_nav": 98150.89,
-    "last_calendar_day": "2026-12-16",
-    "last_boss_ping": "2026-12-15T20:17:28.614994+00:00",
+    "last_calendar_day": "2026-12-17",
+    "last_boss_ping": "2026-12-17T01:17:08.406895+00:00",
     "confirmed_regime": "TRENDING_BULL",
     "last_regime_flip_date": null,
     "emergency_halt_active": false,
@@ -13,5 +13,21 @@
         "timestamp": "2026-11-05T01:58:17.587401+00:00",
         "drill_status": "VERIFIED",
         "drill_type": "GATE_B_EMERGENCY_KILL_SWITCH_DRILL"
-    }
+    },
+    "last_boss_ping_audit": {
+        "timestamp": "2026-12-17T01:17:08.406895+00:00",
+        "actor": "rain2002",
+        "run_id": "49949120738",
+        "previous_last_boss_ping": "2026-12-15T20:17:28.614994+00:00",
+        "new_boss_away_active": false
+    },
+    "boss_ping_audit_log": [
+        {
+            "timestamp": "2026-12-17T01:17:08.406895+00:00",
+            "actor": "rain2002",
+            "run_id": "49949120738",
+            "previous_last_boss_ping": "2026-12-15T20:17:28.614994+00:00",
+            "new_boss_away_active": false
+        }
+    ]
 }
