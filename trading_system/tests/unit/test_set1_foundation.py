@@ -1115,6 +1115,115 @@ def test_set127_locked_atomic_csv_logging(tmp_path):
     assert not (tmp_path / "concurrent_trades.csv.lock").exists()
 
 
+def test_set128_swapped_per_fill_tax_and_record_fill_tax_rowcount(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    s_f = str(tmp_path / "s.json")
+    t_f = str(tmp_path / "t.csv")
+    e_f = str(tmp_path / "e.csv")
+    r1 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+    # record_fill_tax on nonexistent fill_id must fail closed
+    with pytest.raises(RuntimeError, match="record_fill_tax expected 1 updated row"):
+        r1.order_journal.record_fill_tax("NONEXISTENT#fill-1", 10.0)
+
+    buy_rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-SWAP-BUY",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 20,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    r1._apply_order_fill("GOLDBEES.NS", "BUY", buy_rec, datetime(2025, 1, 1, tzinfo=timezone.utc))
+
+    # Two sells with different taxes
+    s1 = r1.order_journal.submit_order({"client_order_id": "ETF-SWAP-S1", "symbol": "GOLDBEES.NS", "quantity": -10, "price_hint": 150.0, "fee_bps": 0.0, "flat_fee": 0.0})
+    r1._apply_order_fill("GOLDBEES.NS", "SELL", s1, datetime(2025, 3, 1, tzinfo=timezone.utc))
+    s2 = r1.order_journal.submit_order({"client_order_id": "ETF-SWAP-S2", "symbol": "GOLDBEES.NS", "quantity": -10, "price_hint": 200.0, "fee_bps": 0.0, "flat_fee": 0.0})
+    r1._apply_order_fill("GOLDBEES.NS", "SELL", s2, datetime(2025, 4, 1, tzinfo=timezone.utc))
+    r1._save_state()
+
+    # Swap tax_paid between S1 and S2 in CSV (aggregate total unchanged!) -> per-fill check MUST fail closed
+    df = pd.read_csv(t_f, dtype={"fill_id": str})
+    t1 = float(df.loc[df["fill_id"] == "ETF-SWAP-S1#fill-1", "tax_paid"].iloc[0])
+    t2 = float(df.loc[df["fill_id"] == "ETF-SWAP-S2#fill-1", "tax_paid"].iloc[0])
+    df.loc[df["fill_id"] == "ETF-SWAP-S1#fill-1", "tax_paid"] = t2
+    df.loc[df["fill_id"] == "ETF-SWAP-S2#fill-1", "tax_paid"] = t1
+    df.to_csv(t_f, index=False)
+
+    with pytest.raises(RuntimeError, match="Content mismatch for fill_id="):
+        ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+
+def test_set128_stale_lock_recovery_and_active_lock_timeout(tmp_path):
+    import os
+    import time
+    from trading_system.app.bots.recovery_integrity import _file_lock
+
+    target = str(tmp_path / "trades.csv")
+    lock_path = f"{target}.lock"
+
+    # 1. Stale lock older than stale_after_s is recovered cleanly
+    with open(lock_path, "w") as f:
+        f.write("99999|0.0")
+    old_ts = time.time() - 120.0
+    os.utime(lock_path, (old_ts, old_ts))
+    with _file_lock(target, timeout_s=0.5, stale_after_s=1.0):
+        assert os.path.exists(lock_path)
+    assert not os.path.exists(lock_path)
+
+    # 2. Fresh active lock times out fail-closed
+    with open(lock_path, "w") as f:
+        f.write("99999|now")
+    with pytest.raises(TimeoutError, match="FAIL_CLOSED: Timed out acquiring trade log lock"):
+        with _file_lock(target, timeout_s=0.1, stale_after_s=60.0):
+            pass
+
+
+def test_set128_crash_after_tax_before_csv_and_double_recovery_both_bots(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    for RunnerCls, sym, qty, px_buy, px_sell in (
+        (ETFGoldsPaperRunner, "GOLDBEES.NS", 10, 100.0, 200.0),
+        (BondCashPaperRunner, "LTGILTBEES.NS", 10, 100.0, 200.0),
+    ):
+        sub = tmp_path / sym.replace(".", "_")
+        sub.mkdir()
+        s_f = str(sub / "state.json")
+        t_f = str(sub / "trades.csv")
+        e_f = str(sub / "eq.csv")
+
+        r1 = RunnerCls(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+        b_rec = r1.order_journal.submit_order({"client_order_id": f"{sym}-B", "symbol": sym, "quantity": qty, "price_hint": px_buy, "fee_bps": 0.0, "flat_fee": 0.0})
+        r1._apply_order_fill(sym, "BUY", b_rec, datetime(2025, 1, 1, tzinfo=timezone.utc))
+        r1._save_state()
+
+        # Simulate SELL where record_fill_tax succeeds, then crash BEFORE CSV/state save
+        s_rec = r1.order_journal.submit_order({"client_order_id": f"{sym}-S", "symbol": sym, "quantity": -qty, "price_hint": px_sell, "fee_bps": 0.0, "flat_fee": 0.0})
+        with r1.order_journal._conn_ctx() as conn:
+            conn.execute("UPDATE paper_fills SET created_at = '2025-06-01 10:00:00' WHERE order_id = ?", (f"{sym}-S",))
+        r1.log_trade = MagicMock(side_effect=RuntimeError("crash after tax before csv"))
+        with pytest.raises(RuntimeError, match="crash after tax before csv"):
+            r1._apply_order_fill(sym, "SELL", s_rec, datetime(2025, 6, 1, 10, 0, 0, tzinfo=timezone.utc))
+
+        # Restart recovers cleanly (including SQLite fill_tax and CSV)
+        r2 = RunnerCls(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+        assert sym not in r2.state["positions"]
+        assert len(pd.read_csv(t_f)) == 2
+        cash_r2 = r2.state["cash"]
+
+        # Second restart changes nothing
+        r3 = RunnerCls(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+        assert r3.state["cash"] == pytest.approx(cash_r2)
+        assert r3.state["positions"] == r2.state["positions"]
+        assert len(pd.read_csv(t_f)) == 2
+
+
+
 
 
 

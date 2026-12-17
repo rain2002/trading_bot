@@ -23,16 +23,27 @@ def parse_fill_timestamp(raw_ts: Any) -> datetime:
 
 
 @contextmanager
-def _file_lock(target_path: str, timeout_s: float = 10.0):
-    """Cross-platform exclusive lockfile guard for atomic CSV read-check-write."""
+def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float = 60.0):
+    """
+    Cross-platform exclusive lockfile guard for atomic CSV read-check-write.
+    Recovers orphaned stale locks older than `stale_after_s` without disturbing active locks.
+    """
     lock_path = f"{target_path}.lock"
     deadline = time.monotonic() + timeout_s
     fd = None
     while True:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}|{time.time():.3f}".encode("utf-8"))
             break
         except FileExistsError:
+            try:
+                age_s = time.time() - os.path.getmtime(lock_path)
+                if age_s > stale_after_s:
+                    os.unlink(lock_path)
+                    continue
+            except OSError:
+                pass
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"FAIL_CLOSED: Timed out acquiring trade log lock {lock_path}")
             time.sleep(0.02)
@@ -117,8 +128,17 @@ def _load_executed_trade_rows(trades_file: str) -> Tuple[List[Dict[str, Any]], f
     return rows, total_tax
 
 
-def _fill_content_key(symbol: str, side: str, shares: float, price: float, fees: float) -> Tuple[str, str, int, float, float]:
-    return (str(symbol), str(side).upper(), int(round(abs(float(shares)))), round(float(price), 2), round(float(fees), 2))
+def _fill_content_key(
+    symbol: str, side: str, shares: float, price: float, fees: float, tax: float = 0.0
+) -> Tuple[str, str, int, float, float, float]:
+    return (
+        str(symbol),
+        str(side).upper(),
+        int(round(abs(float(shares)))),
+        round(float(price), 2),
+        round(float(fees), 2),
+        round(float(tax), 2),
+    )
 
 
 def _reconcile_journal_and_trades_1to1(all_fills: List[Dict[str, Any]], trades_records: List[Dict[str, Any]]) -> None:
@@ -143,9 +163,16 @@ def _reconcile_journal_and_trades_1to1(all_fills: List[Dict[str, Any]], trades_r
         for fid, f in journal_by_id.items():
             tr = csv_by_id[fid]
             f_side = "BUY" if float(f["fill_qty"]) > 0 else "SELL"
-            f_key = _fill_content_key(f["symbol"], f_side, f["fill_qty"], f["fill_price"], f["fill_fees"])
+            f_key = _fill_content_key(
+                f["symbol"], f_side, f["fill_qty"], f["fill_price"], f["fill_fees"], f.get("fill_tax", 0.0) or 0.0
+            )
             t_key = _fill_content_key(
-                tr["symbol"], tr["side"], tr["shares"], tr["price"], tr.get("fees_paid", tr.get("fees", 0.0)) or 0.0
+                tr["symbol"],
+                tr["side"],
+                tr["shares"],
+                tr["price"],
+                tr.get("fees_paid", tr.get("fees", 0.0)) or 0.0,
+                tr.get("tax_paid", 0.0) or 0.0,
             )
             if f_key != t_key:
                 raise RuntimeError(f"FAIL_CLOSED: Content mismatch for fill_id={fid}: journal={f_key}, csv={t_key}")
@@ -159,11 +186,18 @@ def _reconcile_journal_and_trades_1to1(all_fills: List[Dict[str, Any]], trades_r
     unmatched = list(trades_records)
     for f in all_fills:
         f_side = "BUY" if float(f["fill_qty"]) > 0 else "SELL"
-        f_key = _fill_content_key(f["symbol"], f_side, f["fill_qty"], f["fill_price"], f["fill_fees"])
+        f_key = _fill_content_key(
+            f["symbol"], f_side, f["fill_qty"], f["fill_price"], f["fill_fees"], f.get("fill_tax", 0.0) or 0.0
+        )
         match_idx = None
         for idx, tr in enumerate(unmatched):
             t_key = _fill_content_key(
-                tr["symbol"], tr["side"], tr["shares"], tr["price"], tr.get("fees_paid", tr.get("fees", 0.0)) or 0.0
+                tr["symbol"],
+                tr["side"],
+                tr["shares"],
+                tr["price"],
+                tr.get("fees_paid", tr.get("fees", 0.0)) or 0.0,
+                tr.get("tax_paid", 0.0) or 0.0,
             )
             if t_key == f_key:
                 match_idx = idx
@@ -205,11 +239,18 @@ def ensure_journal_integrity_and_replay(
         unmatched_trades = list(trades_records)
         for f in all_fills:
             f_side = "BUY" if float(f["fill_qty"]) > 0 else "SELL"
-            f_key = _fill_content_key(f["symbol"], f_side, f["fill_qty"], f["fill_price"], f["fill_fees"])
+            f_key = _fill_content_key(
+                f["symbol"], f_side, f["fill_qty"], f["fill_price"], f["fill_fees"], f.get("fill_tax", 0.0) or 0.0
+            )
             match_idx = None
             for idx, tr in enumerate(unmatched_trades):
                 t_key = _fill_content_key(
-                    tr["symbol"], tr["side"], tr["shares"], tr["price"], tr.get("fees_paid", tr.get("fees", 0.0)) or 0.0
+                    tr["symbol"],
+                    tr["side"],
+                    tr["shares"],
+                    tr["price"],
+                    tr.get("fees_paid", tr.get("fees", 0.0)) or 0.0,
+                    tr.get("tax_paid", 0.0) or 0.0,
                 )
                 if t_key == f_key:
                     match_idx = idx

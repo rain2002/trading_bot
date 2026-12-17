@@ -374,10 +374,14 @@ class PaperExecutionAdapter(ExecutionAdapter):
         with self._conn_ctx() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE paper_fills SET fill_tax = ? WHERE fill_id = ?",
                     (round(float(fill_tax), 4), fill_id),
                 )
+                if cur.rowcount != 1:
+                    raise RuntimeError(
+                        f"FAIL_CLOSED: record_fill_tax expected 1 updated row for fill_id={fill_id}, got {cur.rowcount}."
+                    )
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
