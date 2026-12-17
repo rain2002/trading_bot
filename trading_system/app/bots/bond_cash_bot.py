@@ -220,6 +220,8 @@ class BondCashPaperRunner:
         trades_file: Optional[str] = None,
         equity_log_file: Optional[str] = None,
         order_journal_file: Optional[str] = None,
+        execution_mode: str = "PAPER_ONLY",
+        readiness_result: Optional[Any] = None,
     ):
         from trading_system.app.execution.paper import PaperExecutionAdapter
         data_dir = os.path.join(PROJECT_ROOT, "trading_system", "data")
@@ -234,6 +236,8 @@ class BondCashPaperRunner:
             require_durable=True,
         )
         self.initial_capital = float(initial_capital)
+        self.execution_mode = execution_mode
+        self.readiness_result = readiness_result
         self.strategy = strategy or BondCashB0Strategy()
         self.state = self._load_state()
         self._ensure_journal_integrity()
@@ -641,6 +645,8 @@ class BondCashPaperRunner:
 
         trades_executed = []
         if should_rebal:
+            from trading_system.app.monitoring.readiness import enforce_execution_mode_gate
+            enforce_execution_mode_gate(self.execution_mode, self.readiness_result)
             logger.info(f"Rebalance triggered: {rebal_reason}")
 
             # 1. Sells first to free cash

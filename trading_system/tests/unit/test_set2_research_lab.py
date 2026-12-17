@@ -145,3 +145,33 @@ def test_task11_and_task12_robustness_and_human_approved_promotion(tmp_path):
     assert ok_good is True
     assert reg.get("EXP-PROMOTE-1")["status"] == "PAPER_SHADOW"
     assert reg.get("EXP-PROMOTE-1")["approved_by"] == "rain2002"
+
+    # Empty/None authorized_approvers must fail closed; non-PASSED_WFA status must fail closed
+    ok_empty, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", None)
+    assert ok_empty is False
+    ok_already, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    assert ok_already is False  # Already PAPER_SHADOW, not PASSED_WFA
+
+
+def test_task8_and_task11_full_wfa_loop_dsr_and_block_bootstrap():
+    from trading_system.app.research.research_lab import compute_deflated_sharpe_ratio
+
+    dates = pd.bdate_range("2020-01-01", "2024-12-31")
+    rng = np.random.default_rng(123)
+    base_rets = pd.Series(0.0005 + rng.normal(0, 0.008, size=len(dates)), index=dates)
+
+    def _eval_win(idx: pd.DatetimeIndex, params: dict) -> pd.Series:
+        return base_rets.loc[idx] * params["scale"]
+
+    wfa = PurgedWalkForwardValidator(holdout_start=pd.Timestamp("2024-06-01"), embargo_days=5)
+    out = wfa.run_walk_forward_backtest(dates, [{"scale": 0.8}, {"scale": 1.0}], _eval_win, train_bars=252, oos_bars=63)
+    assert len(out["windows"]) >= 3
+    assert out["oos_returns"].index.max() < pd.Timestamp("2024-06-01")
+
+    dsr_1 = compute_deflated_sharpe_ratio(base_rets, trial_count=1)
+    dsr_500 = compute_deflated_sharpe_ratio(base_rets, trial_count=500)
+    assert 0.0 <= dsr_500 <= dsr_1 <= 1.0
+
+    rep = evaluate_net_robustness(base_rets, block_size=10, order_costs=pd.Series(0.00005, index=dates), mc_paths=100)
+    assert np.isfinite(rep.mc_5th_pct_dd)
+

@@ -95,12 +95,35 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     )
     assert ready.ready is True
     assert ready.mode == "LIVE_ELIGIBLE"
+    # Sequential stage enforcement: STAGE_0_PAPER -> STAGE_1_10PCT (cannot jump straight to STAGE_2_25PCT!)
+    assert compute_next_capital_stage("STAGE_0_PAPER", 35, ready) == ("STAGE_1_10PCT", 0.10)
     assert compute_next_capital_stage("STAGE_1_10PCT", 35, ready) == ("STAGE_2_25PCT", 0.25)
 
-    # Kill-switch drill on isolated CRO state file
+    # NaN / invalid numeric inputs must fail closed in readiness gate
+    nan_gate = evaluate_live_readiness_gate(
+        verified_incubation_days=91,
+        missed_sessions=0,
+        worst_reconciliation_gap_pct=float("nan"),
+        cro_is_halted=False,
+        is_stale=False,
+        execution_healthy=True,
+        oos_net_sharpe=1.05,
+        oos_max_dd=-0.15,
+        human_signed_off=True,
+    )
+    assert nan_gate.ready is False
+    assert nan_gate.mode == "PAPER_ONLY"
+
+    # Execution audit fails closed on empty orders or missing intended prices
+    assert audit_execution_quality([])["healthy"] is False
+    assert audit_execution_quality([{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0}])["healthy"] is False
+
+    # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))
+    orig_hwm = cro.state["high_water_mark"]
     drill = run_kill_switch_drill(cro, current_nav=100_000.0, hwm_nav=100_000.0)
     assert drill["drill_passed"] is True
     assert drill["is_halted"] is True
-    assert drill["can_enter_new_trades"] is False
-    assert drill["exposure_scale_factor"] == 0.0
+    assert cro.state["high_water_mark"] == orig_hwm
+    assert cro.state.get("emergency_halt_active", False) is False
+

@@ -107,28 +107,75 @@ def audit_execution_quality(
     max_rejection_rate: float = 0.05,
     max_avg_slippage_bps: float = 25.0,
 ) -> Dict[str, Any]:
-    """Audits fill rate, rejection rate, and realized slippage across journal orders."""
+    """
+    Audits execution quality across journal orders.
+    Fails closed on empty order evidence or missing intended reference prices for executed orders.
+    """
     if not orders:
-        return {"total_orders": 0, "fill_rate": 1.0, "rejection_rate": 0.0, "avg_slippage_bps": 0.0, "healthy": True}
+        return {
+            "total_orders": 0,
+            "full_fills": 0,
+            "partial_fills": 0,
+            "rejected": 0,
+            "cancelled": 0,
+            "outstanding": 0,
+            "full_fill_rate": 0.0,
+            "fill_rate": 0.0,
+            "rejection_rate": 0.0,
+            "avg_slippage_bps": None,
+            "healthy": False,
+            "reason": "NO_ORDERS_EVIDENCE",
+        }
 
     total = len(orders)
+    full_fills = sum(1 for o in orders if o.get("status") == "FILLED")
+    partial_fills = sum(1 for o in orders if o.get("status") == "PARTIAL_FILL")
     rejected = sum(1 for o in orders if o.get("status") == "REJECTED")
-    filled = sum(1 for o in orders if o.get("status") in ("FILLED", "PARTIAL_FILL"))
+    cancelled = sum(1 for o in orders if o.get("status") == "CANCELLED")
+    outstanding = sum(
+        1 for o in orders if o.get("status") == "PARTIAL_FILL" or float(o.get("remaining_quantity", 0.0) or 0.0) != 0.0
+    )
+
     rej_rate = rejected / total
-    fill_rate = filled / total
+    full_fill_rate = full_fills / total
+    fill_rate = (full_fills + partial_fills) / total
 
     slippages: List[float] = []
-    if intended_prices:
-        for o in orders:
+    executed_orders = [o for o in orders if o.get("status") in ("FILLED", "PARTIAL_FILL")]
+    if intended_prices and executed_orders:
+        for o in executed_orders:
             oid = o.get("order_id")
-            if oid in intended_prices and o.get("avg_fill_price", 0) > 0 and intended_prices[oid] > 0:
+            if oid in intended_prices and float(o.get("avg_fill_price", 0) or 0) > 0 and float(intended_prices[oid]) > 0:
                 ref = float(intended_prices[oid])
                 fill_px = float(o["avg_fill_price"])
                 slippages.append(abs(fill_px - ref) / ref * 10000.0)
+
+    if executed_orders and not slippages:
+        return {
+            "total_orders": total,
+            "full_fills": full_fills,
+            "partial_fills": partial_fills,
+            "rejected": rejected,
+            "cancelled": cancelled,
+            "outstanding": outstanding,
+            "full_fill_rate": round(full_fill_rate, 4),
+            "fill_rate": round(fill_rate, 4),
+            "rejection_rate": round(rej_rate, 4),
+            "avg_slippage_bps": None,
+            "healthy": False,
+            "reason": "MISSING_INTENDED_PRICES",
+        }
+
     avg_slip = float(np.mean(slippages)) if slippages else 0.0
     healthy = (rej_rate <= max_rejection_rate) and (avg_slip <= max_avg_slippage_bps)
     return {
         "total_orders": total,
+        "full_fills": full_fills,
+        "partial_fills": partial_fills,
+        "rejected": rejected,
+        "cancelled": cancelled,
+        "outstanding": outstanding,
+        "full_fill_rate": round(full_fill_rate, 4),
         "fill_rate": round(fill_rate, 4),
         "rejection_rate": round(rej_rate, 4),
         "avg_slippage_bps": round(avg_slip, 2),
@@ -170,6 +217,15 @@ class LiveReadinessResult:
     blockers: List[str] = field(default_factory=list)
 
 
+def _is_finite_num(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
 def evaluate_live_readiness_gate(
     verified_incubation_days: int,
     missed_sessions: int,
@@ -182,22 +238,37 @@ def evaluate_live_readiness_gate(
     human_signed_off: bool,
     min_incubation_days: int = 60,
 ) -> LiveReadinessResult:
-    """Fail-closed readiness gate; any failed criterion locks the system in PAPER_ONLY."""
+    """Fail-closed readiness gate; any missing, non-finite, or unmet criterion locks PAPER_ONLY."""
     blockers: List[str] = []
-    if verified_incubation_days < min_incubation_days:
+    numeric_checks = {
+        "verified_incubation_days": verified_incubation_days,
+        "missed_sessions": missed_sessions,
+        "worst_reconciliation_gap_pct": worst_reconciliation_gap_pct,
+        "oos_net_sharpe": oos_net_sharpe,
+        "oos_max_dd": oos_max_dd,
+        "min_incubation_days": min_incubation_days,
+    }
+    for name, val in numeric_checks.items():
+        if not _is_finite_num(val):
+            blockers.append(f"INVALID_OR_NON_FINITE_INPUT:{name}")
+
+    if blockers:
+        return LiveReadinessResult(ready=False, mode="PAPER_ONLY", blockers=blockers)
+
+    if int(verified_incubation_days) < int(min_incubation_days):
         blockers.append(f"INCUBATION_INCOMPLETE ({verified_incubation_days}/{min_incubation_days}d)")
-    if missed_sessions > 2:
-        blockers.append(f"EXCESS_MISSED_SESSIONS ({missed_sessions} > 2)")
-    if abs(worst_reconciliation_gap_pct) > 0.1:
-        blockers.append(f"RECONCILIATION_GAP ({worst_reconciliation_gap_pct:.4f}% > 0.1%)")
+    if int(missed_sessions) < 0 or int(missed_sessions) > 2:
+        blockers.append(f"EXCESS_OR_INVALID_MISSED_SESSIONS ({missed_sessions})")
+    if abs(float(worst_reconciliation_gap_pct)) > 0.1:
+        blockers.append(f"RECONCILIATION_GAP ({float(worst_reconciliation_gap_pct):.4f}% > 0.1%)")
     if cro_is_halted or is_stale:
         blockers.append("CRO_HALTED_OR_STALE")
     if not execution_healthy:
         blockers.append("EXECUTION_QUALITY_DEGRADED")
-    if oos_net_sharpe < 0.75:
-        blockers.append(f"WEAK_OOS_SHARPE ({oos_net_sharpe:.2f} < 0.75)")
-    if oos_max_dd < -0.25:
-        blockers.append(f"OOS_DRAWDOWN_BREACH ({oos_max_dd:.2%} < -25%)")
+    if float(oos_net_sharpe) < 0.75:
+        blockers.append(f"WEAK_OOS_SHARPE ({float(oos_net_sharpe):.2f} < 0.75)")
+    if float(oos_max_dd) < -0.25 or float(oos_max_dd) > 0.0:
+        blockers.append(f"OOS_DRAWDOWN_BREACH ({float(oos_max_dd):.2%})")
     if not human_signed_off:
         blockers.append("MISSING_HUMAN_SIGN_OFF")
 
@@ -207,6 +278,19 @@ def evaluate_live_readiness_gate(
         mode="LIVE_ELIGIBLE" if ready else "PAPER_ONLY",
         blockers=blockers,
     )
+
+
+def enforce_execution_mode_gate(
+    execution_mode: str,
+    readiness_result: Optional[LiveReadinessResult] = None,
+) -> None:
+    """Enforces LiveReadinessGate at order-submission time; blocks LIVE unless explicitly eligible."""
+    mode = str(execution_mode or "").upper()
+    if mode in ("PAPER", "PAPER_ONLY"):
+        return
+    if readiness_result is None or not readiness_result.ready or readiness_result.mode != "LIVE_ELIGIBLE":
+        reasons = readiness_result.blockers if readiness_result else ["NO_READINESS_RESULT"]
+        raise RuntimeError(f"FAIL_CLOSED: Live order submission blocked by LiveReadinessGate: {reasons}")
 
 
 # ---------------------------------------------------------------------------
@@ -227,38 +311,71 @@ def compute_next_capital_stage(
     clean_live_days: int,
     readiness: LiveReadinessResult,
 ) -> Tuple[str, float]:
-    """Determines the allowed capital allocation fraction; immediately drops to 0.0 if not ready."""
-    if not readiness.ready:
+    """
+    Advances capital allocation strictly sequentially (at most +1 stage per transition)
+    only when `readiness.ready` is True and `clean_live_days` meets the next stage's requirement.
+    """
+    if not readiness.ready or not _is_finite_num(clean_live_days) or int(clean_live_days) < 0:
         return "STAGE_0_PAPER", 0.0
-    allowed_stage, allowed_pct = "STAGE_1_10PCT", 0.10
-    for st_name, pct, req_days in CAPITAL_RAMP_STAGES[1:]:
-        if clean_live_days >= req_days:
-            allowed_stage, allowed_pct = st_name, pct
-    return allowed_stage, allowed_pct
+
+    stage_names = [s[0] for s in CAPITAL_RAMP_STAGES]
+    if current_stage not in stage_names:
+        return "STAGE_0_PAPER", 0.0
+    cur_idx = stage_names.index(current_stage)
+    next_idx = min(cur_idx + 1, len(CAPITAL_RAMP_STAGES) - 1)
+    next_name, next_pct, req_days = CAPITAL_RAMP_STAGES[next_idx]
+    if int(clean_live_days) >= req_days:
+        return next_name, next_pct
+    cur_name, cur_pct, _ = CAPITAL_RAMP_STAGES[cur_idx]
+    return cur_name, cur_pct
 
 
 def run_kill_switch_drill(cro: Any, current_nav: float, hwm_nav: float) -> Dict[str, Any]:
     """
-    Runs a non-destructive kill-switch drill against a ChiefRiskOfficer instance
-    (without mutating live persisted production files) to verify emergency halt behavior.
+    Runs a strictly non-destructive kill-switch drill using an isolated in-memory clone
+    of `cro.state` (never mutating `cro.state` or persisted disk state).
     """
-    # Force HWM and evaluate at -35% drawdown (beyond -30% CRO emergency halt)
-    cro.state["high_water_mark"] = float(hwm_nav)
-    halted_nav = float(hwm_nav) * 0.65
-    status = cro.evaluate_daily_cycle(
-        current_nav=halted_nav,
-        as_of_time=datetime.now(timezone.utc),
-    )
-    is_halted = status.ladder_level == "EMERGENCY_HALT"
-    drill_passed = (
-        is_halted
-        and (not bool(status.can_enter_new_trades))
-        and float(status.exposure_scale_factor) == 0.0
-    )
-    return {
-        "drill_passed": drill_passed,
-        "is_halted": is_halted,
-        "ladder_level": status.ladder_level,
-        "can_enter_new_trades": status.can_enter_new_trades,
-        "exposure_scale_factor": status.exposure_scale_factor,
-    }
+    import copy
+    import tempfile
+    import os
+    from trading_system.app.risk.cro import ChiefRiskOfficer
+
+    saved_state = copy.deepcopy(cro.state)
+    tf = tempfile.NamedTemporaryFile(prefix="cro_drill_", suffix=".json", delete=False)
+    tf.close()
+    try:
+        drill_cro = ChiefRiskOfficer(state_file=tf.name)
+        drill_cro.state = copy.deepcopy(saved_state)
+        drill_cro.state["high_water_mark"] = float(hwm_nav)
+
+        # Evaluate normal baseline at current_nav first
+        baseline_status = drill_cro.evaluate_daily_cycle(
+            current_nav=float(current_nav),
+            as_of_time=datetime.now(timezone.utc),
+        )
+        # Then inject -35% drawdown beyond -30% CRO emergency halt
+        halted_nav = float(hwm_nav) * 0.65
+        status = drill_cro.evaluate_daily_cycle(
+            current_nav=halted_nav,
+            as_of_time=datetime.now(timezone.utc),
+        )
+        is_halted = status.ladder_level == "EMERGENCY_HALT"
+        drill_passed = (
+            is_halted
+            and (not bool(status.can_enter_new_trades))
+            and float(status.exposure_scale_factor) == 0.0
+        )
+        return {
+            "drill_passed": drill_passed,
+            "baseline_ladder": baseline_status.ladder_level,
+            "is_halted": is_halted,
+            "ladder_level": status.ladder_level,
+            "can_enter_new_trades": status.can_enter_new_trades,
+            "exposure_scale_factor": status.exposure_scale_factor,
+        }
+    finally:
+        cro.state = saved_state
+        try:
+            os.unlink(tf.name)
+        except OSError:
+            pass

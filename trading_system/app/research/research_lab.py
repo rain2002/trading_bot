@@ -211,6 +211,55 @@ class PurgedWalkForwardValidator:
                 f"FAIL_CLOSED: Attempted to touch locked holdout window (>= {self.holdout_start.date()})."
             )
 
+    def run_walk_forward_backtest(
+        self,
+        index: pd.DatetimeIndex,
+        param_grid: List[Dict[str, Any]],
+        evaluate_window_fn: Callable[[pd.DatetimeIndex, Dict[str, Any]], pd.Series],
+        train_bars: int = 252,
+        oos_bars: int = 63,
+    ) -> Dict[str, Any]:
+        """
+        Complete Train-window parameter selection and strict Out-of-Sample evaluation loop.
+        Returns concatenated pure-OOS returns and per-window parameter selections.
+        """
+        if not param_grid:
+            raise ValueError("FAIL_CLOSED: param_grid cannot be empty.")
+        splits = self.generate_splits(index, train_bars=train_bars, oos_bars=oos_bars)
+        oos_segments: List[pd.Series] = []
+        windows: List[Dict[str, Any]] = []
+
+        for w_idx, (tr_idx, oos_idx) in enumerate(splits, start=1):
+            self.assert_not_holdout(oos_idx.max())
+            best_params = None
+            best_train_sharpe = -float("inf")
+            for params in param_grid:
+                tr_rets = evaluate_window_fn(tr_idx, params).dropna().astype(float)
+                std = float(tr_rets.std()) if len(tr_rets) > 1 else 0.0
+                sr = float((tr_rets.mean() / std) * math.sqrt(252.0)) if std > 1e-9 else -float("inf")
+                if sr > best_train_sharpe:
+                    best_train_sharpe = sr
+                    best_params = params
+
+            if best_params is None:
+                raise RuntimeError(f"FAIL_CLOSED: No valid parameter set on train window {w_idx}.")
+            oos_rets = evaluate_window_fn(oos_idx, best_params).dropna().astype(float)
+            oos_segments.append(oos_rets)
+            windows.append(
+                {
+                    "window": w_idx,
+                    "train_start": str(tr_idx.min().date()),
+                    "train_end": str(tr_idx.max().date()),
+                    "oos_start": str(oos_idx.min().date()),
+                    "oos_end": str(oos_idx.max().date()),
+                    "selected_params": best_params,
+                    "train_sharpe": round(best_train_sharpe, 4),
+                }
+            )
+
+        combined_oos = pd.concat(oos_segments).sort_index()
+        return {"oos_returns": combined_oos, "windows": windows}
+
 
 # ---------------------------------------------------------------------------
 # Task 9: Preserve Current Strategies as Benchmarks
@@ -413,25 +462,74 @@ class RobustnessReport:
     reasons: List[str] = field(default_factory=list)
 
 
+def compute_deflated_sharpe_ratio(daily_returns: pd.Series, trial_count: int = 1) -> float:
+    """
+    Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR):
+    Computes probability that the observed Sharpe exceeds the expected maximum
+    false-discovery Sharpe SR_0 across `trial_count` independent trials, accounting
+    for sample skewness and excess kurtosis.
+    """
+    rets = daily_returns.dropna().astype(float)
+    n = len(rets)
+    if n < 10:
+        return 0.0
+    std = float(rets.std())
+    if std <= 1e-12:
+        return 0.0
+    sr_obs = float(rets.mean() / std)  # per-period Sharpe
+
+    skew = float(rets.skew()) if n > 2 else 0.0
+    kurt = float(rets.kurt()) + 3.0 if n > 3 else 3.0  # pandas .kurt() is excess kurtosis; Pearson = +3
+    if not (math.isfinite(skew) and math.isfinite(kurt)):
+        skew, kurt = 0.0, 3.0
+
+    # Expected maximum Sharpe under null across M trials (Euler-Mascheroni ~ 0.5772)
+    m = max(1, int(trial_count))
+    if m == 1:
+        sr_0 = 0.0
+    else:
+        from statistics import NormalDist
+        emc = 0.5772156649
+        nd = NormalDist()
+        z1 = nd.inv_cdf(1.0 - 1.0 / m)
+        z2 = nd.inv_cdf(1.0 - 1.0 / (m * math.e))
+        # Daily null variance scaling (~ 1 / sqrt(n))
+        sr_0 = ((1.0 - emc) * z1 + emc * z2) / math.sqrt(n)
+
+    denom_sq = 1.0 - skew * sr_obs + ((kurt - 1.0) / 4.0) * (sr_obs ** 2)
+    if denom_sq <= 1e-12:
+        return 0.0
+    z_stat = ((sr_obs - sr_0) * math.sqrt(max(1, n - 1))) / math.sqrt(denom_sq)
+    return float(0.5 * (1.0 + math.erf(z_stat / math.sqrt(2.0))))
+
+
 def evaluate_net_robustness(
     daily_returns: pd.Series,
     annual_turnover: float = 1.0,
     cost_bps_one_way: float = 15.0,
     trial_count: int = 1,
     mc_paths: int = 500,
+    block_size: int = 10,
+    order_costs: Optional[pd.Series] = None,
     seed: int = 42,
 ) -> RobustnessReport:
     """
-    Evaluates net-of-cost performance, 50% slippage stress, Deflated Sharpe Ratio,
-    and block-bootstrap Monte Carlo 5th-percentile drawdown.
+    Evaluates net-of-cost performance (from actual order costs if provided, or turnover model),
+    50% slippage stress, Bailey-López de Prado Deflated Sharpe Ratio, and moving-block
+    bootstrap Monte Carlo 5th-percentile drawdown.
     """
     rets = daily_returns.dropna().astype(float)
     if len(rets) < 60:
         return RobustnessReport(0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, False, ["INSUFFICIENT_SAMPLE"])
 
-    daily_cost = (annual_turnover * 2.0 * (cost_bps_one_way / 10000.0)) / 252.0
-    net_rets = rets - daily_cost
-    stressed_rets = rets - (daily_cost * 1.5)
+    if order_costs is not None:
+        aligned_costs = order_costs.reindex(rets.index).fillna(0.0).astype(float)
+        net_rets = rets - aligned_costs
+        stressed_rets = rets - (aligned_costs * 1.5)
+    else:
+        daily_cost = (annual_turnover * 2.0 * (cost_bps_one_way / 10000.0)) / 252.0
+        net_rets = rets - daily_cost
+        stressed_rets = rets - (daily_cost * 1.5)
 
     n_years = len(net_rets) / 252.0
     cum = float((1.0 + net_rets).prod())
@@ -451,16 +549,18 @@ def evaluate_net_robustness(
     dd_series = (equity / equity.cummax()) - 1.0
     max_dd = float(dd_series.min())
 
-    # Deflated Sharpe approximation (penalizing multiple-testing trials)
-    penalty = math.sqrt(max(0.0, 2.0 * math.log(max(1, trial_count))) / max(1, len(net_rets))) * math.sqrt(252.0) * 0.1
-    dsr = max(0.0, net_sharpe - penalty)
+    dsr = compute_deflated_sharpe_ratio(net_rets, trial_count=trial_count)
 
-    # Monte Carlo bootstrap 5th-percentile drawdown
+    # Moving-block bootstrap preserving serial dependence & volatility clustering
     rng = np.random.default_rng(seed)
     arr = net_rets.to_numpy()
+    n_obs = len(arr)
+    b_len = max(2, min(int(block_size), n_obs))
+    n_blocks = max(1, math.ceil(n_obs / b_len))
     mc_dds: List[float] = []
     for _ in range(mc_paths):
-        sample = rng.choice(arr, size=len(arr), replace=True)
+        starts = rng.integers(0, n_obs - b_len + 1, size=n_blocks)
+        sample = np.concatenate([arr[s : s + b_len] for s in starts])[:n_obs]
         eq = np.cumprod(1.0 + sample)
         peak = np.maximum.accumulate(eq)
         mc_dds.append(float(np.min((eq / peak) - 1.0)))
@@ -507,8 +607,8 @@ def promote_candidate_to_paper_shadow(
     2. Candidate beats the benchmark Sharpe & drawdown.
     3. Explicit authorized human approval (`approved_by`) is recorded.
     """
-    if not approved_by or (authorized_approvers is not None and approved_by not in authorized_approvers):
-        return False, "FAIL_CLOSED: Missing or unauthorized human approval for paper promotion."
+    if not authorized_approvers or not approved_by or approved_by not in authorized_approvers:
+        return False, "FAIL_CLOSED: Missing or unauthorized human approval (or empty allowlist) for paper promotion."
     if not robustness.passed:
         return False, f"REJECTED_ROBUSTNESS: {'; '.join(robustness.reasons)}"
 
@@ -521,6 +621,12 @@ def promote_candidate_to_paper_shadow(
     exp = registry.get(experiment_id)
     if exp is None:
         return False, f"FAIL_CLOSED: Unknown experiment_id={experiment_id}"
+    if exp.get("status") != "PASSED_WFA":
+        return False, f"FAIL_CLOSED: Experiment {experiment_id} status={exp.get('status')} is not PASSED_WFA."
+    for k in ("net_cagr", "net_sharpe", "max_drawdown"):
+        val = exp.get(k)
+        if val is None or not math.isfinite(float(val)):
+            return False, f"FAIL_CLOSED: Experiment {experiment_id} has invalid stored metric {k}={val}."
 
     conn = registry._connect()
     try:

@@ -54,11 +54,24 @@ class ProbabilisticRegimeEngine:
             "LOW_VOL": max(0.0, (0.14 - vol_20) * 12.0),
             "CRISIS": max(0.0, (-dd - 0.12) * 15.0) + max(0.0, (vol_20 - 0.30) * 12.0),
         }
-        # Softmax normalization
+        # Softmax normalization with temperature scaling
+        temp = max(0.1, float(getattr(self, "temperature", 1.0)))
         max_s = max(scores.values())
-        exps = {k: math.exp(min(20.0, v - max_s)) for k, v in scores.items()}
+        exps = {k: math.exp(min(20.0, (v - max_s) / temp)) for k, v in scores.items()}
         total = sum(exps.values())
         return {k: round(v / total, 6) for k, v in exps.items()}
+
+    @staticmethod
+    def compute_brier_score(predicted: List[Dict[str, float]], realized_regimes: List[str]) -> float:
+        """Multi-class Brier calibration score (lower is better; 0.0 is perfect)."""
+        if not predicted or len(predicted) != len(realized_regimes):
+            raise ValueError("FAIL_CLOSED: predicted and realized_regimes must be non-empty and equal length.")
+        total_err = 0.0
+        for probs, actual in zip(predicted, realized_regimes):
+            for r in REGIMES:
+                y = 1.0 if r == actual else 0.0
+                total_err += (float(probs.get(r, 0.0)) - y) ** 2
+        return round(total_err / len(predicted), 6)
 
 
 # ---------------------------------------------------------------------------
@@ -66,18 +79,21 @@ class ProbabilisticRegimeEngine:
 # ---------------------------------------------------------------------------
 
 class RegimeTransitionController:
-    """Smooths regime probabilities via EMA and enforces minimum dwell hysteresis."""
+    """Smooths regime probabilities via EMA and enforces minimum dwell-time & margin hysteresis."""
 
-    def __init__(self, ema_alpha: float = 0.25, switch_margin: float = 0.10):
+    def __init__(self, ema_alpha: float = 0.25, switch_margin: float = 0.10, min_dwell_bars: int = 3):
         self.ema_alpha = float(ema_alpha)
         self.switch_margin = float(switch_margin)
+        self.min_dwell_bars = max(1, int(min_dwell_bars))
         self.smoothed: Optional[Dict[str, float]] = None
         self.dominant_regime: Optional[str] = None
+        self.bars_in_regime: int = 0
 
     def update(self, raw_probs: Dict[str, float]) -> Tuple[Dict[str, float], str]:
         if self.smoothed is None:
             self.smoothed = dict(raw_probs)
             self.dominant_regime = max(self.smoothed, key=self.smoothed.get)
+            self.bars_in_regime = 1
             return dict(self.smoothed), self.dominant_regime
 
         updated = {
@@ -92,9 +108,18 @@ class RegimeTransitionController:
         top_r = max(updated, key=updated.get)
         if self.dominant_regime is None:
             self.dominant_regime = top_r
+            self.bars_in_regime = 1
         elif top_r != self.dominant_regime:
-            if updated[top_r] >= updated.get(self.dominant_regime, 0.0) + self.switch_margin:
+            if (
+                self.bars_in_regime >= self.min_dwell_bars
+                and updated[top_r] >= updated.get(self.dominant_regime, 0.0) + self.switch_margin
+            ):
                 self.dominant_regime = top_r
+                self.bars_in_regime = 1
+            else:
+                self.bars_in_regime += 1
+        else:
+            self.bars_in_regime += 1
         return dict(self.smoothed), self.dominant_regime
 
 
@@ -127,6 +152,28 @@ def map_regimes_to_strategy_budgets(
 # Task 16 & 17: Risk-Budgeted Allocator + Correlation/Overlap Guard
 # ---------------------------------------------------------------------------
 
+def _apply_weight_caps(raw_weights: Dict[str, float], max_strategy_weight: float, gross_cap: float) -> Dict[str, float]:
+    total = sum(v for v in raw_weights.values() if math.isfinite(v) and v > 0)
+    if total <= 0 or gross_cap <= 0 or max_strategy_weight <= 0:
+        return {}
+    weights = {s: (max(0.0, v) / total) * gross_cap for s, v in raw_weights.items() if math.isfinite(v) and v > 0}
+    for _ in range(len(weights) + 2):
+        capped = {s: min(max_strategy_weight, w) for s, w in weights.items()}
+        rem = gross_cap - sum(capped.values())
+        uncapped = [s for s, w in capped.items() if w < max_strategy_weight - 1e-9]
+        if rem <= 1e-9 or not uncapped:
+            weights = capped
+            break
+        u_sum = sum(capped[s] for s in uncapped)
+        if u_sum <= 0:
+            weights = capped
+            break
+        for s in uncapped:
+            capped[s] += rem * (capped[s] / u_sum)
+        weights = capped
+    return {s: round(w, 6) for s, w in weights.items()}
+
+
 def allocate_multi_strategy_portfolio(
     strategy_budgets: Dict[str, float],
     strategy_returns: pd.DataFrame,
@@ -136,21 +183,25 @@ def allocate_multi_strategy_portfolio(
 ) -> Dict[str, float]:
     """
     Combines regime-driven strategy budgets with inverse-vol risk parity,
-    penalizes highly correlated pairs (> max_pair_corr), and enforces weight caps.
+    penalizes highly correlated pairs (> max_pair_corr), and enforces weight caps
+    even in short-history fallbacks.
     """
-    active = [s for s, w in strategy_budgets.items() if w > 0 and s in strategy_returns.columns]
+    if not (math.isfinite(max_strategy_weight) and math.isfinite(gross_cap)):
+        raise ValueError("FAIL_CLOSED: max_strategy_weight and gross_cap must be finite.")
+    active = [
+        s for s, w in strategy_budgets.items()
+        if w is not None and math.isfinite(float(w)) and float(w) > 0 and s in strategy_returns.columns
+    ]
     if not active:
         return {}
 
-    rets = strategy_returns[active].dropna()
+    rets = strategy_returns[active].replace([np.inf, -np.inf], np.nan).dropna()
     if len(rets) < 20:
-        total = sum(strategy_budgets[s] for s in active)
-        return {s: round((strategy_budgets[s] / total) * gross_cap, 6) for s in active} if total > 0 else {}
+        return _apply_weight_caps({s: float(strategy_budgets[s]) for s in active}, max_strategy_weight, gross_cap)
 
     vols = {s: max(1e-4, float(rets[s].std() * math.sqrt(252.0))) for s in active}
     corr = rets.corr().fillna(0.0)
 
-    # Task 17: Penalize strategies sharing high pairwise correlation (> max_pair_corr)
     overlap_penalty: Dict[str, float] = {}
     for s in active:
         excess_corr = sum(
@@ -161,31 +212,10 @@ def allocate_multi_strategy_portfolio(
         overlap_penalty[s] = 1.0 / (1.0 + excess_corr * 2.0)
 
     raw_weights = {
-        s: (strategy_budgets[s] / vols[s]) * overlap_penalty[s]
+        s: (float(strategy_budgets[s]) / vols[s]) * overlap_penalty[s]
         for s in active
     }
-    total = sum(raw_weights.values())
-    if total <= 0:
-        return {}
-
-    weights = {s: (v / total) * gross_cap for s, v in raw_weights.items()}
-    # Iterative cap enforcement
-    for _ in range(5):
-        capped = {s: min(max_strategy_weight, w) for s, w in weights.items()}
-        rem = gross_cap - sum(capped.values())
-        uncapped = [s for s, w in capped.items() if w < max_strategy_weight - 1e-6]
-        if rem <= 1e-6 or not uncapped:
-            weights = capped
-            break
-        u_sum = sum(capped[s] for s in uncapped)
-        if u_sum <= 0:
-            weights = capped
-            break
-        for s in uncapped:
-            capped[s] += rem * (capped[s] / u_sum)
-        weights = capped
-
-    return {s: round(w, 6) for s, w in weights.items()}
+    return _apply_weight_caps(raw_weights, max_strategy_weight, gross_cap)
 
 
 # ---------------------------------------------------------------------------
@@ -200,19 +230,24 @@ def apply_portfolio_risk_and_liquidity_overlay(
     max_adv_participation: float = 0.05,
 ) -> Dict[str, float]:
     """
-    Applies CRO exposure scaling and per-asset ADV liquidity participation caps
-    to final portfolio weights.
+    Applies CRO exposure scaling and per-asset ADV liquidity participation caps.
+    Fails closed (zeroes weight) if ADV is missing, non-finite, or <= 0.
     """
+    if not (math.isfinite(float(portfolio_nav)) and math.isfinite(float(cro_exposure_scale)) and portfolio_nav > 0):
+        return {}
     scale = max(0.0, min(1.0, float(cro_exposure_scale)))
     out: Dict[str, float] = {}
     for sym, w in target_weights.items():
-        scaled_w = max(0.0, float(w) * scale)
-        adv = float(asset_adv_inr.get(sym, 0.0) or 0.0)
-        if portfolio_nav > 0 and adv > 0:
-            max_liq_w = (adv * max_adv_participation) / portfolio_nav
-            scaled_w = min(scaled_w, max_liq_w)
-        elif portfolio_nav > 0 and sym in asset_adv_inr and adv <= 0:
-            scaled_w = 0.0
+        if w is None or not math.isfinite(float(w)) or float(w) <= 0:
+            continue
+        raw_adv = asset_adv_inr.get(sym)
+        if raw_adv is None or not math.isfinite(float(raw_adv)) or float(raw_adv) <= 0:
+            # Fail closed on missing or invalid liquidity data
+            continue
+        adv = float(raw_adv)
+        scaled_w = float(w) * scale
+        max_liq_w = (adv * max_adv_participation) / float(portfolio_nav)
+        scaled_w = min(scaled_w, max_liq_w)
         if scaled_w > 0:
             out[sym] = round(scaled_w, 6)
     return out

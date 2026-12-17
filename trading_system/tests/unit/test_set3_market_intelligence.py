@@ -75,3 +75,34 @@ def test_task18_portfolio_drawdown_and_liquidity_overlay():
     # Halted CRO (scale=0.0) zeroes all weights
     halted = apply_portfolio_risk_and_liquidity_overlay(target, adv, portfolio_nav=100_000.0, cro_exposure_scale=0.0)
     assert halted == {}
+
+    # Missing or NaN ADV must fail closed (zero weight, never uncapped)
+    missing_adv = apply_portfolio_risk_and_liquidity_overlay(
+        {"NIFTYBEES.NS": 0.5, "MISSING_ADV.NS": 0.5},
+        {"NIFTYBEES.NS": 1_000_000_000.0},
+        portfolio_nav=100_000.0,
+    )
+    assert "MISSING_ADV.NS" not in missing_adv
+
+
+def test_set3_hardening_dwell_short_fallback_and_brier():
+    ctrl = RegimeTransitionController(ema_alpha=0.5, switch_margin=0.05, min_dwell_bars=3)
+    p_bull = {r: (0.8 if r == "BULL_TREND" else 0.04) for r in REGIMES}
+    p_bear = {r: (0.8 if r == "BEAR_TREND" else 0.04) for r in REGIMES}
+    _, d1 = ctrl.update(p_bull)
+    _, d2 = ctrl.update(p_bear)
+    assert d1 == "BULL_TREND" and d2 == "BULL_TREND"  # Blocked by min_dwell_bars=3
+    _, d3 = ctrl.update(p_bear)
+    assert d3 == "BULL_TREND"  # Still bar 2->3 check
+    _, d4 = ctrl.update(p_bear)
+    assert d4 == "BEAR_TREND"  # Allowed after dwell >= 3
+
+    # Short-history fallback (< 20 bars) still enforces max_strategy_weight and gross_cap
+    short_df = pd.DataFrame({"A": [0.01] * 5, "B": [0.01] * 5})
+    w_short = allocate_multi_strategy_portfolio({"A": 0.90, "B": 0.10}, short_df, max_strategy_weight=0.60, gross_cap=0.80)
+    assert w_short["A"] <= 0.60 + 1e-6
+    assert sum(w_short.values()) <= 0.80 + 1e-6
+
+    brier = ProbabilisticRegimeEngine.compute_brier_score([p_bull], ["BULL_TREND"])
+    assert 0.0 <= brier < 0.1
+
