@@ -92,6 +92,26 @@ NSE_HOLIDAYS = {
     "2027-01-26",
 }
 
+# Special NSE weekend trading sessions (e.g., Union Budget / Muhurat trading)
+NSE_SPECIAL_SESSIONS = {
+    "2025-02-01",
+    "2026-02-01",
+}
+
+
+def is_nse_trading_day(
+    d: Any,
+    holidays: Optional[set] = None,
+    special_sessions: Optional[set] = None,
+) -> bool:
+    """Returns True if `d` is an NSE trading day (accounting for holidays and special weekend sessions)."""
+    d_str = d.strftime("%Y-%m-%d")
+    sp = NSE_SPECIAL_SESSIONS if special_sessions is None else special_sessions
+    if d_str in sp:
+        return True
+    hols = NSE_HOLIDAYS if holidays is None else holidays
+    return d.weekday() < 5 and d_str not in hols
+
 
 def get_latest_nse_trading_day(as_of: datetime) -> Optional[str]:
     """
@@ -114,7 +134,7 @@ def get_latest_nse_trading_day(as_of: datetime) -> Optional[str]:
     # If before 15:30 IST on a weekday, latest completed session is prior trading day
     if as_of_ist.hour < 15 or (as_of_ist.hour == 15 and as_of_ist.minute < 30):
         d = d - timedelta(days=1)
-    while d.weekday() >= 5 or d.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
+    while not is_nse_trading_day(d):
         d = d - timedelta(days=1)
     return d.strftime("%Y-%m-%d")
 

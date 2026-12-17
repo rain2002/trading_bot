@@ -28,6 +28,7 @@ import math
 import io
 import subprocess
 from datetime import datetime, timezone, date, timedelta
+from typing import Optional
 import pandas as pd
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -203,7 +204,36 @@ def render_ascii_bar(pct: float, width: int = 20, filled: str = "█", empty: st
     return f"[{filled * filled_len}{empty * empty_len}]"
 
 
-def generate_dashboard_html(data_dir: str = None, output_path: str = None, now_dt: datetime = None) -> str:
+def count_missed_nse_trading_days(
+    session_date: date,
+    now_dt: datetime,
+    holidays: Optional[set] = None,
+    special_sessions: Optional[set] = None,
+) -> int:
+    """Counts NSE trading sessions strictly after `session_date` up to `now_dt` (after 10:30 UTC EOD)."""
+    from trading_system.scripts.run_manager import is_nse_trading_day
+
+    ref_date = now_dt.date() if isinstance(now_dt, datetime) else now_dt
+    missed = 0
+    cur_d = session_date + timedelta(days=1)
+    is_after_eod = isinstance(now_dt, datetime) and (
+        now_dt.hour > 10 or (now_dt.hour == 10 and now_dt.minute >= 30)
+    )
+    while cur_d <= ref_date:
+        if is_nse_trading_day(cur_d, holidays=holidays, special_sessions=special_sessions):
+            if cur_d < ref_date or is_after_eod:
+                missed += 1
+        cur_d += timedelta(days=1)
+    return missed
+
+
+def generate_dashboard_html(
+    data_dir: str = None,
+    output_path: str = None,
+    now_dt: datetime = None,
+    holidays: Optional[set] = None,
+    special_sessions: Optional[set] = None,
+) -> str:
     """
     Generate production single-file static HTML dashboard.
     Enforces retro 1980s amber-phosphor CRT trading terminal theme, Teletype paper light theme,
@@ -303,13 +333,11 @@ def generate_dashboard_html(data_dir: str = None, output_path: str = None, now_d
             ref_date = now_dt.date() if isinstance(now_dt, datetime) else now_dt
             data_age_days = max(0, (ref_date - s_date).days)
             data_age_str = f"{data_age_days}d"
-            cur_d = s_date + timedelta(days=1)
-            while cur_d <= ref_date:
-                if cur_d.weekday() < 5:
-                    if cur_d < ref_date or (isinstance(now_dt, datetime) and (now_dt.hour > 10 or (now_dt.hour == 10 and now_dt.minute >= 30))):
-                        trading_days_behind += 1
-                cur_d += timedelta(days=1)
+            trading_days_behind = count_missed_nse_trading_days(
+                s_date, now_dt, holidays=holidays, special_sessions=special_sessions
+            )
         except Exception:
+            data_age_days = None
             data_age_str = "ERR"
 
     # Status Strip Computation

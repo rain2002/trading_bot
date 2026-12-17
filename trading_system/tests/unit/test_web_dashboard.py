@@ -151,6 +151,66 @@ def test_stale_after_missed_trading_session(tmp_path):
     assert "[OK]" not in content
 
 
+def test_nse_calendar_freshness_edge_cases(tmp_path):
+    """
+    Verifies Friday->Monday, weekday NSE holiday, special Saturday session,
+    before/after EOD cutoff (10:30 UTC), and missing/malformed session dates.
+    """
+    def _write_session(sub_name: str, session_date: str):
+        d = tmp_path / sub_name
+        d.mkdir(exist_ok=True)
+        mgr = {
+            "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
+            "combined_fund_nav": 98150.89,
+            "combined_target_capital": 100000.0,
+            "unitized_nav": 97.5988,
+            "current_drawdown": -0.024,
+            "throttle_level": 0,
+            "is_halted": False,
+            "last_rebalance_date": session_date,
+            "mode": "PAPER",
+        }
+        (d / "manager_state.json").write_text(json.dumps(mgr), encoding="utf-8")
+        pd.DataFrame([
+            {
+                "session_date": session_date,
+                "combined_fund_nav": 98150.89,
+                "nav_per_unit": 97.5988,
+                "current_drawdown_pct": -2.4,
+                "reconciliation_gap_pct": 0.0,
+                "throttle_level": 0,
+            }
+        ]).to_csv(d / "manager_equity_log.csv", index=False)
+        return d, d / "index.html"
+
+    # 1. Friday (2026-12-11) -> Monday (2026-12-14): before EOD (10:29 UTC) is OK; at/after EOD (10:30 UTC) is STALE
+    d1, h1 = _write_session("fri_mon", "2026-12-11")
+    generate_dashboard_html(data_dir=str(d1), output_path=str(h1), now_dt=datetime(2026, 12, 14, 10, 29, tzinfo=timezone.utc))
+    assert "[OK]" in h1.read_text(encoding="utf-8")
+    generate_dashboard_html(data_dir=str(d1), output_path=str(h1), now_dt=datetime(2026, 12, 14, 10, 30, tzinfo=timezone.utc))
+    assert "[STALE]" in h1.read_text(encoding="utf-8")
+
+    # 2. Weekday NSE holiday: Tuesday 2026-10-20 is in NSE_HOLIDAYS -> Wednesday 2026-10-21 before EOD with Monday 2026-10-19 data is OK
+    d2, h2 = _write_session("holiday", "2026-10-19")
+    generate_dashboard_html(data_dir=str(d2), output_path=str(h2), now_dt=datetime(2026, 10, 21, 9, 0, tzinfo=timezone.utc))
+    assert "[OK]" in h2.read_text(encoding="utf-8")
+
+    # 3. Special Saturday trading session: Saturday 2026-12-19 in special_sessions -> after EOD with Friday 2026-12-18 data is STALE
+    d3, h3 = _write_session("special_sat", "2026-12-18")
+    generate_dashboard_html(
+        data_dir=str(d3),
+        output_path=str(h3),
+        now_dt=datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc),
+        special_sessions={"2026-12-19"},
+    )
+    assert "[STALE]" in h3.read_text(encoding="utf-8")
+
+    # 4. Malformed / missing session date -> DATA FAULT
+    d4, h4 = _write_session("bad_date", "not-a-date")
+    generate_dashboard_html(data_dir=str(d4), output_path=str(h4), now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc))
+    assert "[DATA FAULT]" in h4.read_text(encoding="utf-8")
+
+
 def test_halted(tmp_path):
     """
     Cover: halted condition.
