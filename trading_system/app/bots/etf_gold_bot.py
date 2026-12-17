@@ -127,77 +127,9 @@ class ETFGoldsPaperRunner:
         self._ensure_journal_integrity()
 
     def _ensure_journal_integrity(self) -> None:
-        """Recovers missing SQLite journal, replays unapplied fills after crashes, and verifies completeness."""
-        trades_records: List[Dict[str, Any]] = []
-        if os.path.exists(self.trades_file) and os.path.getsize(self.trades_file) > 0:
-            df = pd.read_csv(self.trades_file)
-            trades_records = [
-                r for r in df.to_dict(orient="records")
-                if str(r.get("side", "")).upper() in ("BUY", "SELL") and float(r.get("shares", 0) or 0) > 0
-            ]
-
-        all_fills = self.order_journal.get_all_fills()
-        if not all_fills and trades_records:
-            reconstructed = self.order_journal.reconstruct_from_trade_records(trades_records, bot_prefix="ETF")
-            if reconstructed:
-                applied_map = self.state.setdefault("applied_order_fills", {})
-                applied_fills = self.state.setdefault("applied_fill_ids", [])
-                for item in reconstructed:
-                    applied_map[item["order_id"]] = item["shares"]
-                    if item["fill_id"] not in applied_fills:
-                        applied_fills.append(item["fill_id"])
-                logger.warning(f"Reconstructed {len(reconstructed)} historical orders into SQLite journal from {self.trades_file}.")
-                all_fills = self.order_journal.get_all_fills()
-
-        # P0: Replay any journal fills committed before a crash that are missing from applied_fill_ids
-        applied_fills = self.state.setdefault("applied_fill_ids", [])
-        replayed = 0
-        if all_fills:
-            # Only replay if state already tracks applied_fill_ids OR positions haven't diverged from prior legacy state
-            has_legacy_untracked_state = (not applied_fills) and bool(self.state.get("positions")) and len(trades_records) > 0 and len(all_fills) == len(trades_records)
-            if has_legacy_untracked_state:
-                # Legacy state with matching trade log & journal: anchor fill_ids without double-applying
-                for f in all_fills:
-                    applied_fills.append(f["fill_id"])
-                    self.state.setdefault("applied_order_fills", {})[f["order_id"]] = abs(float(f["fill_qty"]))
-            else:
-                for f in all_fills:
-                    if f["fill_id"] not in applied_fills:
-                        side = "BUY" if float(f["fill_qty"]) > 0 else "SELL"
-                        now_dt = datetime.now(timezone.utc)
-                        applied = self._apply_single_fill(
-                            sym=f["symbol"],
-                            side=side,
-                            fill_id=f["fill_id"],
-                            order_id=f["order_id"],
-                            qty=abs(float(f["fill_qty"])),
-                            fill_px=float(f["fill_price"]),
-                            fill_fees=float(f["fill_fees"]),
-                            now_dt=now_dt,
-                        )
-                        if applied > 0:
-                            replayed += 1
-                if replayed > 0:
-                    logger.warning(f"Replayed {replayed} unapplied SQLite fill(s) after crash recovery.")
-                    self._save_state()
-
-        # P1: Verify completeness against active positions
-        if self.state.get("positions") or self.state.get("days_incubated", 0) > 0:
-            if not all_fills and not self.order_journal.has_orders():
-                raise RuntimeError(
-                    "FAIL_CLOSED: SQLite order journal is missing/empty while ETF portfolio state has active positions or history."
-                )
-            if self.state.get("positions") and all_fills:
-                net_by_sym: Dict[str, float] = {}
-                for f in all_fills:
-                    net_by_sym[f["symbol"]] = net_by_sym.get(f["symbol"], 0.0) + float(f["fill_qty"])
-                for sym, pos in self.state["positions"].items():
-                    held = int(pos.get("shares", 0))
-                    if held > 0 and int(round(net_by_sym.get(sym, 0.0))) != held:
-                        raise RuntimeError(
-                            f"FAIL_CLOSED: SQLite journal fill history for {sym} ({net_by_sym.get(sym, 0.0)}) "
-                            f"does not reconcile with portfolio shares ({held})."
-                        )
+        """Recovers missing SQLite journal, replays unapplied fills, and verifies full accounting."""
+        from trading_system.app.bots.recovery_integrity import ensure_journal_integrity_and_replay
+        ensure_journal_integrity_and_replay(self, bot_prefix="ETF", logger=logger)
 
     def _load_state(self) -> Dict[str, Any]:
         if os.path.exists(self.state_file):
@@ -242,24 +174,24 @@ class ETFGoldsPaperRunner:
         price: float,
         total_cost: float,
         fees: float,
-        tax: float = 0.0
+        tax: float = 0.0,
+        fill_id: Optional[str] = None,
+        trade_timestamp: Optional[datetime] = None,
     ):
-        os.makedirs(os.path.dirname(self.trades_file), exist_ok=True)
-        record = {
-            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "bot": "ETF_AND_GOLD",
-            "symbol": symbol,
-            "side": side,
-            "shares": shares,
-            "price": round(price, 4),
-            "trade_value": round(shares * price, 2),
-            "fees_paid": round(fees, 2),
-            "tax_paid": round(tax, 2),
-            "net_cash_impact": round(total_cost, 2)
-        }
-        df = pd.DataFrame([record])
-        header = not os.path.exists(self.trades_file) or os.path.getsize(self.trades_file) == 0
-        df.to_csv(self.trades_file, mode="a", index=False, header=header)
+        from trading_system.app.bots.recovery_integrity import append_trade_idempotent
+        append_trade_idempotent(
+            trades_file=self.trades_file,
+            bot_name="ETF_AND_GOLD",
+            symbol=symbol,
+            side=side,
+            shares=shares,
+            price=price,
+            total_cost=total_cost,
+            fees=fees,
+            tax=tax,
+            fill_id=fill_id,
+            trade_timestamp=trade_timestamp,
+        )
 
     def log_equity(self, quotes: Dict[str, float]):
         os.makedirs(os.path.dirname(self.equity_log_file), exist_ok=True)
@@ -760,7 +692,7 @@ class ETFGoldsPaperRunner:
             pos["shares"] -= sell_sh
             if pos["shares"] <= 0:
                 del self.state["positions"][sym]
-            self.log_trade(sym, "SELL", sell_sh, fill_px, proceeds, fill_fees, tax)
+            self.log_trade(sym, "SELL", sell_sh, fill_px, proceeds, fill_fees, tax, fill_id=fill_id, trade_timestamp=now_dt)
             logger.info(f"Sold {sell_sh} shs of {sym} @ INR {fill_px:.2f} (Proceeds: INR {proceeds:.2f})")
             applied_map[order_id] = already_applied + sell_sh
             if fill_id and fill_id not in applied_fills:
@@ -783,7 +715,7 @@ class ETFGoldsPaperRunner:
             pos["shares"] += delta_sh
             pos["entry_price"] = ((prev_sh * pos["entry_price"]) + (delta_sh * fill_px)) / pos["shares"]
             pos["last_price"] = fill_px
-        self.log_trade(sym, "BUY", delta_sh, fill_px, filled_cost, fill_fees, 0.0)
+        self.log_trade(sym, "BUY", delta_sh, fill_px, filled_cost, fill_fees, 0.0, fill_id=fill_id, trade_timestamp=now_dt)
         logger.info(f"Bought {delta_sh} shs of {sym} @ INR {fill_px:.2f} (Cost: INR {filled_cost:.2f})")
         applied_map[order_id] = already_applied + delta_sh
         if fill_id and fill_id not in applied_fills:

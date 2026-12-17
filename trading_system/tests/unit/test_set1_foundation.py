@@ -605,7 +605,7 @@ def test_set124_missing_journal_recovery_and_fail_closed(tmp_path):
     # 2. Delete BOTH SQLite journal AND trades.csv while state.json has positions -> fails closed
     db_f.unlink()
     trades_f.unlink()
-    with pytest.raises(RuntimeError, match="FAIL_CLOSED: SQLite order journal is missing/empty"):
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: SQLite executed fill history is missing/empty"):
         ETFGoldsPaperRunner(state_file=str(state_f), trades_file=str(trades_f), equity_log_file=str(eq_f))
 
 
@@ -807,6 +807,189 @@ def test_set125_invalid_timestamp_cancels_partial_order(tmp_path):
 
     assert etf.process_open_partial_orders({"GOLDBEES.NS": 100.0}, now_dt) == 0
     assert etf.order_journal.get_order_status("ETF-BADTS-1")["status"] == "CANCELLED"
+
+
+def test_set126_crash_boundaries_and_double_recovery_idempotency(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    # A. ETF: Crash after CSV append before JSON persistence -> no duplicate CSV row, idempotent 2nd run
+    state_f = str(tmp_path / "etf_state.json")
+    trades_f = str(tmp_path / "etf_trades.csv")
+    eq_f = str(tmp_path / "etf_eq.csv")
+    r1 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    initial_cash = r1.state["cash"]
+    r1._save_state = MagicMock(side_effect=RuntimeError("crash after csv"))
+    rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-CSVCRASH-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 10,
+        "price_hint": 100.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    r1._apply_order_fill("GOLDBEES.NS", "BUY", rec, datetime.now(timezone.utc))
+    with pytest.raises(RuntimeError, match="crash after csv"):
+        r1._save_state()
+
+    # CSV already has 1 row, JSON still empty
+    assert len(pd.read_csv(trades_f)) == 1
+    r2 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    assert r2.state["positions"]["GOLDBEES.NS"]["shares"] == 10
+    assert r2.state["cash"] == pytest.approx(initial_cash - 1001.0)
+    assert len(pd.read_csv(trades_f)) == 1  # NOT duplicated!
+
+    # Second recovery run changes nothing
+    r3 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    assert r3.state["cash"] == pytest.approx(r2.state["cash"])
+    assert r3.state["positions"] == r2.state["positions"]
+    assert len(pd.read_csv(trades_f)) == 1
+
+    # B. ETF: Crash after portfolio update before CSV logging
+    r3._save_state = MagicMock(side_effect=RuntimeError("crash before csv"))
+    r3.log_trade = MagicMock(side_effect=RuntimeError("csv write failed"))
+    rec2 = r3.order_journal.submit_order({
+        "client_order_id": "ETF-PRECSV-1",
+        "symbol": "MON100.NS",
+        "quantity": 5,
+        "price_hint": 200.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    with pytest.raises(RuntimeError, match="csv write failed"):
+        r3._apply_order_fill("MON100.NS", "BUY", rec2, datetime.now(timezone.utc))
+    r4 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    assert r4.state["positions"]["MON100.NS"]["shares"] == 5
+    assert len(pd.read_csv(trades_f)) == 2
+
+    # C. Bond/Cash: Crash after SQLite commit before JSON save
+    b_state = str(tmp_path / "bond_state.json")
+    b_trades = str(tmp_path / "bond_trades.csv")
+    b_eq = str(tmp_path / "bond_eq.csv")
+    b1 = BondCashPaperRunner(state_file=b_state, trades_file=b_trades, equity_log_file=b_eq)
+    b_init = b1.state["cash"]
+    b1.order_journal.submit_order({
+        "client_order_id": "BOND-CRASH-1",
+        "symbol": "LIQUIDBEES.NS",
+        "quantity": 10,
+        "price_hint": 1000.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    b2 = BondCashPaperRunner(state_file=b_state, trades_file=b_trades, equity_log_file=b_eq)
+    assert b2.state["positions"]["LIQUIDBEES.NS"]["shares"] == 10
+    assert b2.state["cash"] == pytest.approx(b_init - 10010.0)
+    assert len(pd.read_csv(b_trades)) == 1
+
+
+def test_set126_rejected_order_only_and_missing_position_fail_closed(tmp_path):
+    import json
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    # 1. Rejected order in SQLite with active positions in JSON (and no fills) -> must FAIL CLOSED
+    s1 = tmp_path / "s1.json"
+    t1 = tmp_path / "t1.csv"
+    e1 = tmp_path / "e1.csv"
+    r1 = ETFGoldsPaperRunner(state_file=str(s1), trades_file=str(t1), equity_log_file=str(e1))
+    r1.order_journal.submit_order({"client_order_id": "REJ-ONLY", "symbol": "GOLDBEES.NS", "quantity": 0, "price_hint": -1.0})
+    r1.state["positions"]["GOLDBEES.NS"] = {"shares": 10, "entry_price": 100.0, "last_price": 100.0}
+    s1.write_text(json.dumps(r1.state))
+    with pytest.raises(RuntimeError, match="executed fill history is missing"):
+        ETFGoldsPaperRunner(state_file=str(s1), trades_file=str(t1), equity_log_file=str(e1))
+
+    # 2. Missing position in portfolio JSON while SQLite has fill -> must FAIL CLOSED
+    s2 = tmp_path / "s2.json"
+    t2 = tmp_path / "t2.csv"
+    e2 = tmp_path / "e2.csv"
+    r2 = ETFGoldsPaperRunner(state_file=str(s2), trades_file=str(t2), equity_log_file=str(e2))
+    rec = r2.order_journal.submit_order({
+        "client_order_id": "ETF-MISS-POS",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 10,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    r2._apply_order_fill("GOLDBEES.NS", "BUY", rec, datetime.now(timezone.utc))
+    r2._save_state()
+    # Corrupt JSON by deleting GOLDBEES.NS from positions while keeping applied_fill_ids
+    r2.state["positions"].pop("GOLDBEES.NS")
+    s2.write_text(json.dumps(r2.state))
+    with pytest.raises(RuntimeError, match="does not reconcile with portfolio shares"):
+        ETFGoldsPaperRunner(state_file=str(s2), trades_file=str(t2), equity_log_file=str(e2))
+
+
+def test_set126_historical_sell_uses_original_fill_timestamp_for_tax(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    s_f = str(tmp_path / "s.json")
+    t_f = str(tmp_path / "t.csv")
+    e_f = str(tmp_path / "e.csv")
+    r1 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    buy_dt = datetime(2025, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
+    buy_rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-HIST-BUY",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 10,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    r1._apply_order_fill("GOLDBEES.NS", "BUY", buy_rec, buy_dt)
+    r1._save_state()
+
+    # Commit a SELL fill with original timestamp 2025-06-01 (151 days -> STCG 15%, NOT 2026 LTCG 12.5%)
+    sell_rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-HIST-SELL",
+        "symbol": "GOLDBEES.NS",
+        "quantity": -10,
+        "price_hint": 200.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    assert sell_rec["status"] == "FILLED"
+    with r1.order_journal._conn_ctx() as conn:
+        conn.execute(
+            "UPDATE paper_fills SET created_at = '2025-06-01 10:00:00' WHERE order_id = 'ETF-HIST-SELL'"
+        )
+
+    r2 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    df = pd.read_csv(t_f)
+    sell_row = df[df["side"] == "SELL"].iloc[0]
+    # Gain = (200 - 100) * 10 = 1000; STCG 15% = 150.0 (not LTCG 125.0)
+    assert float(sell_row["tax_paid"]) == pytest.approx(150.0)
+    assert str(sell_row["timestamp"]).startswith("2025-06-01")
+
+
+def test_set126_multiple_partial_fills_restart_recovery(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    s_f = str(tmp_path / "s.json")
+    t_f = str(tmp_path / "t.csv")
+    e_f = str(tmp_path / "e.csv")
+    r1 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    init_cash = r1.state["cash"]
+    r1.order_journal.max_fill_ratio = 0.5
+    r1.order_journal.submit_order({
+        "client_order_id": "ETF-MP-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 20,
+        "price_hint": 100.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    r1.order_journal.fill_remaining("ETF-MP-1", price_hint=110.0, fee_bps=10.0, flat_fee=0.0)
+
+    # Crash before JSON save -> restart replays both partial fills with exact weighted cost basis & fees
+    r2 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    assert r2.state["positions"]["GOLDBEES.NS"]["shares"] == 20
+    assert r2.state["positions"]["GOLDBEES.NS"]["entry_price"] == pytest.approx(105.0)
+    assert r2.state["cash"] == pytest.approx(init_cash - (1000.0 + 1.0 + 1100.0 + 1.1))
+    assert len(pd.read_csv(t_f)) == 2
+
 
 
 
