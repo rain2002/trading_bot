@@ -1159,15 +1159,16 @@ def test_set128_swapped_per_fill_tax_and_record_fill_tax_rowcount(tmp_path):
 
 def test_set128_stale_lock_recovery_and_active_lock_timeout(tmp_path):
     import os
+    import socket
     import time
     from trading_system.app.bots.recovery_integrity import _file_lock
 
     target = str(tmp_path / "trades.csv")
     lock_path = f"{target}.lock"
 
-    # 1. Stale lock older than stale_after_s is recovered cleanly
+    # 1. Stale lock owned by a dead PID older than stale_after_s is recovered cleanly
     with open(lock_path, "w") as f:
-        f.write("99999|0.0")
+        f.write(f"{socket.gethostname()}|99999999|0.0")
     old_ts = time.time() - 120.0
     os.utime(lock_path, (old_ts, old_ts))
     with _file_lock(target, timeout_s=0.5, stale_after_s=1.0):
@@ -1176,7 +1177,7 @@ def test_set128_stale_lock_recovery_and_active_lock_timeout(tmp_path):
 
     # 2. Fresh active lock times out fail-closed
     with open(lock_path, "w") as f:
-        f.write("99999|now")
+        f.write(f"{socket.gethostname()}|{os.getpid()}|now")
     with pytest.raises(TimeoutError, match="FAIL_CLOSED: Timed out acquiring trade log lock"):
         with _file_lock(target, timeout_s=0.1, stale_after_s=60.0):
             pass
@@ -1221,6 +1222,80 @@ def test_set128_crash_after_tax_before_csv_and_double_recovery_both_bots(tmp_pat
         assert r3.state["cash"] == pytest.approx(cash_r2)
         assert r3.state["positions"] == r2.state["positions"]
         assert len(pd.read_csv(t_f)) == 2
+
+
+def test_set129_bond_carry_ledger_and_crash_replay(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+
+    s_f = str(tmp_path / "b_state.json")
+    t_f = str(tmp_path / "b_trades.csv")
+    e_f = str(tmp_path / "b_eq.csv")
+
+    b1 = BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    b_quotes = {"LIQUIDBEES.NS": 1000.0, "LTGILTBEES.NS": 30.0}
+    day1 = datetime(2026, 12, 14, 10, 30, tzinfo=timezone.utc)
+    res1 = b1.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=day1)
+    assert res1["status"] == "SUCCESS"
+
+    # Day 2 accrues daily carry and records it in SQLite paper_cash_events
+    day2 = datetime(2026, 12, 15, 10, 30, tzinfo=timezone.utc)
+    res2 = b1.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=day2)
+    assert res2["daily_carry_credited"] > 0
+    events = b1.order_journal.get_all_cash_events()
+    assert len(events) == 1
+    assert events[0]["event_type"] == "DIVIDEND_CARRY"
+    assert events[0]["amount"] == pytest.approx(res2["daily_carry_credited"])
+
+    # Restart reconciles cash + carry + fills cleanly; second restart changes nothing
+    b2 = BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    assert b2.state["cash"] == pytest.approx(b1.state["cash"])
+    assert b2.state["total_carry_earned"] == pytest.approx(b1.state["total_carry_earned"])
+
+    # Crash after recording a new carry event in SQLite before saving JSON -> restart replays it
+    b2.order_journal.record_cash_event("CARRY-2026-12-16", "DIVIDEND_CARRY", 5.25, "2026-12-16", "LIQUIDBEES.NS")
+    b3 = BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    assert b3.state["cash"] == pytest.approx(b2.state["cash"] + 5.25)
+    assert b3.state["total_carry_earned"] == pytest.approx(b2.state["total_carry_earned"] + 5.25)
+    assert "CARRY-2026-12-16" in b3.state["applied_cash_event_ids"]
+    assert len(pd.read_csv(t_f)) == 3
+
+
+def test_set129_ownership_aware_lock_protects_live_pid_and_races_dead_pid(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    import socket
+    import time
+    from trading_system.app.bots.recovery_integrity import _file_lock
+
+    target = str(tmp_path / "race.csv")
+    lock_path = f"{target}.lock"
+
+    # 1. Live PID holding an aged lock (> stale_after_s) MUST NOT be evicted
+    with open(lock_path, "w") as f:
+        f.write(f"{socket.gethostname()}|{os.getpid()}|0.0")
+    old_ts = time.time() - 120.0
+    os.utime(lock_path, (old_ts, old_ts))
+    with pytest.raises(TimeoutError, match="FAIL_CLOSED: Timed out acquiring trade log lock"):
+        with _file_lock(target, timeout_s=0.1, stale_after_s=0.05):
+            pass
+    os.unlink(lock_path)
+
+    # 2. Competing threads racing to reclaim an aged lock owned by a dead PID
+    with open(lock_path, "w") as f:
+        f.write(f"{socket.gethostname()}|99999999|0.0")
+    os.utime(lock_path, (old_ts, old_ts))
+
+    def _acquire_and_count(i: int) -> int:
+        with _file_lock(target, timeout_s=2.0, stale_after_s=0.05):
+            time.sleep(0.01)
+            return i
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        res = list(pool.map(_acquire_and_count, range(4)))
+    assert sorted(res) == [0, 1, 2, 3]
+    assert not os.path.exists(lock_path)
+
 
 
 

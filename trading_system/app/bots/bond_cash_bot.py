@@ -239,13 +239,12 @@ class BondCashPaperRunner:
         self._ensure_journal_integrity()
 
     def _ensure_journal_integrity(self) -> None:
-        """Recovers missing SQLite journal, replays unapplied fills, and verifies full accounting."""
+        """Recovers missing SQLite journal, replays unapplied fills & cash events, and verifies full accounting."""
         from trading_system.app.bots.recovery_integrity import ensure_journal_integrity_and_replay
         ensure_journal_integrity_and_replay(
             self,
             bot_prefix="BOND",
             logger=logger,
-            extra_cash_credits=float(self.state.get("total_carry_earned", 0.0) or 0.0),
         )
 
     def _load_state(self) -> Dict[str, Any]:
@@ -581,8 +580,19 @@ class BondCashPaperRunner:
             qualifying_capital = self.state["cash"] + (liquidbees_shares * liquidbees_px)
             if qualifying_capital > 0:
                 daily_carry_credited = round(qualifying_capital * DAILY_CARRY_RATE, 2)
-                self.state["cash"] = round(self.state["cash"] + daily_carry_credited, 2)
-                self.state["total_carry_earned"] = round(self.state.get("total_carry_earned", 0.0) + daily_carry_credited, 2)
+                carry_event_id = f"CARRY-{session_date}"
+                self.order_journal.record_cash_event(
+                    event_id=carry_event_id,
+                    event_type="DIVIDEND_CARRY",
+                    amount=daily_carry_credited,
+                    event_date=session_date,
+                    symbol="LIQUIDBEES.NS",
+                )
+                applied_ev = self.state.setdefault("applied_cash_event_ids", [])
+                if carry_event_id not in applied_ev:
+                    self.state["cash"] = round(self.state["cash"] + daily_carry_credited, 2)
+                    self.state["total_carry_earned"] = round(self.state.get("total_carry_earned", 0.0) + daily_carry_credited, 2)
+                    applied_ev.append(carry_event_id)
                 self.state["last_carry_date"] = session_date
                 logger.info(f"Credited daily overnight carry: INR {daily_carry_credited:.2f} (Cumulative: INR {self.state['total_carry_earned']:.2f})")
 
@@ -593,7 +603,8 @@ class BondCashPaperRunner:
                     price=round(liquidbees_px, 2),
                     total_cost=-daily_carry_credited,
                     fees=0.0,
-                    tax=0.0
+                    tax=0.0,
+                    fill_id=carry_event_id,
                 )
         elif last_run_ts is None and last_carry_date is None:
             # First initialization run: anchor carry date without back-crediting

@@ -1,8 +1,10 @@
-"""Shared recovery, locked idempotent trade logging, and full-accounting reconciliation."""
+"""Shared recovery, ownership-aware locked trade logging, and full-accounting reconciliation."""
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
+import socket
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,26 +24,64 @@ def parse_fill_timestamp(raw_ts: Any) -> datetime:
         raise ValueError(f"FAIL_CLOSED: Invalid historical fill timestamp {raw_ts!r}: {exc}") from exc
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Checks whether a process ID is currently alive on the local host."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 @contextmanager
 def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float = 60.0):
     """
-    Cross-platform exclusive lockfile guard for atomic CSV read-check-write.
-    Recovers orphaned stale locks older than `stale_after_s` without disturbing active locks.
+    Ownership-aware exclusive lockfile guard for atomic CSV read-check-write.
+    Only reclaims an aged lock if the owning PID on the same host is confirmed dead.
     """
     lock_path = f"{target_path}.lock"
     deadline = time.monotonic() + timeout_s
+    local_host = socket.gethostname()
     fd = None
     while True:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()}|{time.time():.3f}".encode("utf-8"))
+            os.write(fd, f"{local_host}|{os.getpid()}|{time.time():.3f}".encode("utf-8"))
             break
         except FileExistsError:
             try:
                 age_s = time.time() - os.path.getmtime(lock_path)
                 if age_s > stale_after_s:
-                    os.unlink(lock_path)
-                    continue
+                    with open(lock_path, "r", encoding="utf-8") as lf:
+                        parts = lf.read().strip().split("|")
+                    owner_host = parts[0] if len(parts) >= 2 else ""
+                    owner_pid = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
+                    if owner_host == local_host and owner_pid > 0 and not _is_pid_alive(owner_pid):
+                        # Atomic claim before unlink so concurrent reclaimers cannot delete a fresh lock
+                        reclaim_path = f"{lock_path}.reclaim.{os.getpid()}"
+                        try:
+                            os.rename(lock_path, reclaim_path)
+                            os.unlink(reclaim_path)
+                            continue
+                        except OSError:
+                            pass
             except OSError:
                 pass
             if time.monotonic() >= deadline:
@@ -81,8 +121,8 @@ def append_trade_idempotent(
     trade_timestamp: Optional[datetime] = None,
 ) -> bool:
     """
-    Atomically appends a trade row to `trades_file` under a file lock, deduplicating by `fill_id`.
-    Returns True if a new row was written, False if skipped as duplicate.
+    Atomically appends a trade row to `trades_file` under an ownership-aware file lock,
+    deduplicating by `fill_id`. Returns True if a new row was written, False if skipped.
     """
     os.makedirs(os.path.dirname(trades_file), exist_ok=True)
     ts_str = (trade_timestamp or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
@@ -114,18 +154,24 @@ def append_trade_idempotent(
         return True
 
 
-def _load_executed_trade_rows(trades_file: str) -> Tuple[List[Dict[str, Any]], float]:
-    """Loads BUY/SELL rows from `trades_file` and returns (rows, total_tax_paid)."""
+def _load_trade_rows(trades_file: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float]:
+    """Loads CSV rows split into (executed_trade_rows, cash_event_rows, total_tax_paid)."""
     if not os.path.exists(trades_file) or os.path.getsize(trades_file) == 0:
-        return [], 0.0
+        return [], [], 0.0
     df = pd.read_csv(trades_file, dtype={"fill_id": str})
-    rows = [
+    all_rows = df.to_dict(orient="records")
+    trade_rows = [
         r
-        for r in df.to_dict(orient="records")
+        for r in all_rows
         if str(r.get("side", "")).upper() in ("BUY", "SELL") and float(r.get("shares", 0) or 0) > 0
     ]
-    total_tax = sum(float(r.get("tax_paid", 0.0) or 0.0) for r in rows)
-    return rows, total_tax
+    cash_rows = [
+        r
+        for r in all_rows
+        if str(r.get("side", "")).upper() in ("DIVIDEND_CARRY", "DEPOSIT", "WITHDRAWAL", "CORP_ACTION_CASH")
+    ]
+    total_tax = sum(float(r.get("tax_paid", 0.0) or 0.0) for r in trade_rows)
+    return trade_rows, cash_rows, total_tax
 
 
 def _fill_content_key(
@@ -178,7 +224,6 @@ def _reconcile_journal_and_trades_1to1(all_fills: List[Dict[str, Any]], trades_r
                 raise RuntimeError(f"FAIL_CLOSED: Content mismatch for fill_id={fid}: journal={f_key}, csv={t_key}")
         return
 
-    # Legacy CSV without fill_id column: enforce exact 1-to-1 content match across all rows
     if len(trades_records) != len(all_fills):
         raise RuntimeError(
             f"FAIL_CLOSED: Trade log row count ({len(trades_records)}) does not match SQLite fills ({len(all_fills)})."
@@ -211,14 +256,14 @@ def ensure_journal_integrity_and_replay(
     bot: Any,
     bot_prefix: str,
     logger: Any,
-    extra_cash_credits: float = 0.0,
 ) -> None:
     """
-    Recovers missing SQLite fills from CSV when needed, matches legacy state by content,
-    replays unapplied fills using validated original timestamps, and verifies full accounting.
+    Recovers missing SQLite fills & cash events from CSV when needed, replays unapplied
+    events idempotently, and verifies full accounting (positions, cost basis, cash, tax, carry).
     """
-    trades_records, csv_total_tax = _load_executed_trade_rows(bot.trades_file)
+    trades_records, cash_csv_records, csv_total_tax = _load_trade_rows(bot.trades_file)
     all_fills = bot.order_journal.get_all_fills()
+    all_cash_events = bot.order_journal.get_all_cash_events()
 
     if not all_fills and trades_records:
         reconstructed = bot.order_journal.reconstruct_from_trade_records(trades_records, bot_prefix=bot_prefix)
@@ -232,9 +277,19 @@ def ensure_journal_integrity_and_replay(
             logger.warning(f"Reconstructed {len(reconstructed)} historical orders into SQLite journal from {bot.trades_file}.")
             all_fills = bot.order_journal.get_all_fills()
 
+    if not all_cash_events and cash_csv_records:
+        recon_cash = bot.order_journal.reconstruct_cash_events_from_trade_records(cash_csv_records, bot_prefix=bot_prefix)
+        if recon_cash:
+            applied_ev = bot.state.setdefault("applied_cash_event_ids", [])
+            for item in recon_cash:
+                if item["event_id"] not in applied_ev:
+                    applied_ev.append(item["event_id"])
+            logger.warning(f"Reconstructed {len(recon_cash)} cash event(s) into SQLite ledger from {bot.trades_file}.")
+            all_cash_events = bot.order_journal.get_all_cash_events()
+
     applied_fills = bot.state.setdefault("applied_fill_ids", [])
 
-    # Content-level legacy recovery: match fills to CSV trade rows by (symbol, side, shares, price, fees)
+    # Content-level legacy recovery for fills
     if (not applied_fills) and all_fills and trades_records and bot.state.get("positions"):
         unmatched_trades = list(trades_records)
         for f in all_fills:
@@ -280,21 +335,45 @@ def ensure_journal_integrity_and_replay(
             )
             if applied > 0:
                 replayed += 1
-    if replayed > 0:
-        logger.warning(f"Replayed {replayed} unapplied SQLite fill(s) after crash recovery.")
-        bot._save_state()
-        trades_records, csv_total_tax = _load_executed_trade_rows(bot.trades_file)
 
-    # Executed fill history must exist if portfolio state has active positions or incubation history
+    # Replay any unapplied non-trade cash events from SQLite paper_cash_events
+    applied_ev = bot.state.setdefault("applied_cash_event_ids", [])
+    replayed_cash = 0
+    for ev in all_cash_events:
+        eid = str(ev["event_id"])
+        if eid not in applied_ev:
+            amt = float(ev["amount"])
+            bot.state["cash"] = round(float(bot.state["cash"]) + amt, 2)
+            if ev["event_type"] == "DIVIDEND_CARRY" and "total_carry_earned" in bot.state:
+                bot.state["total_carry_earned"] = round(float(bot.state.get("total_carry_earned", 0.0)) + amt, 2)
+            applied_ev.append(eid)
+            bot.log_trade(
+                symbol=str(ev.get("symbol") or "LIQUIDBEES.NS"),
+                side=str(ev["event_type"]),
+                shares=0,
+                price=0.0,
+                total_cost=-amt,
+                fees=0.0,
+                tax=0.0,
+                fill_id=eid,
+                trade_timestamp=parse_fill_timestamp(ev.get("created_at")),
+            )
+            replayed_cash += 1
+
+    if replayed > 0 or replayed_cash > 0:
+        logger.warning(f"Replayed {replayed} fill(s) and {replayed_cash} cash event(s) after crash recovery.")
+        bot._save_state()
+        trades_records, cash_csv_records, csv_total_tax = _load_trade_rows(bot.trades_file)
+
     if bot.state.get("positions") or bot.state.get("days_incubated", 0) > 0:
         if not all_fills:
             raise RuntimeError(
                 "FAIL_CLOSED: SQLite executed fill history is missing/empty while portfolio state has active positions or history."
             )
 
-    if all_fills:
-        # Refresh all_fills so any newly recorded fill_tax during replay is included
+    if all_fills or all_cash_events:
         all_fills = bot.order_journal.get_all_fills()
+        all_cash_events = bot.order_journal.get_all_cash_events()
         net_by_sym: Dict[str, float] = {}
         avg_cost: Dict[str, float] = {}
         cash_delta = 0.0
@@ -320,6 +399,8 @@ def ensure_journal_integrity_and_replay(
                     avg_cost[sym] = 0.0
                 cash_delta += (sell_sh * px) - fees - ftax
 
+        journal_cash_credits = sum(float(ev["amount"]) for ev in all_cash_events)
+
         # 1. Reconcile complete symbol universe & cost basis
         all_syms = set(net_by_sym.keys()) | set(bot.state.get("positions", {}).keys())
         for sym in all_syms:
@@ -338,8 +419,8 @@ def ensure_journal_integrity_and_replay(
                         f"journal={avg_cost[sym]:.4f}."
                     )
 
-        # 2. Reconcile cash equation independently using SQLite fill_tax
-        expected_cash = float(bot.initial_capital) + float(extra_cash_credits) + cash_delta
+        # 2. Reconcile cash equation independently using SQLite fill_tax & paper_cash_events
+        expected_cash = float(bot.initial_capital) + journal_cash_credits + cash_delta
         if abs(float(bot.state.get("cash", 0.0)) - expected_cash) > 1.0:
             raise RuntimeError(
                 f"FAIL_CLOSED: Cash balance mismatch: state={bot.state.get('cash')}, "

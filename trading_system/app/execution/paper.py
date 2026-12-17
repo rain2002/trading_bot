@@ -106,6 +106,19 @@ class PaperExecutionAdapter(ExecutionAdapter):
             fill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(paper_fills);").fetchall()]
             if "fill_tax" not in fill_cols:
                 conn.execute("ALTER TABLE paper_fills ADD COLUMN fill_tax REAL NOT NULL DEFAULT 0.0;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_cash_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    symbol TEXT,
+                    amount REAL NOT NULL,
+                    event_date TEXT NOT NULL,
+                    notes TEXT,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                """
+            )
             conn.execute("COMMIT;")
 
     def _fingerprint(self, order: Any) -> str:
@@ -392,6 +405,79 @@ class PaperExecutionAdapter(ExecutionAdapter):
         with self._conn_ctx() as conn:
             rows = conn.execute("SELECT * FROM paper_fills ORDER BY rowid ASC").fetchall()
             return [dict(r) for r in rows]
+
+    def record_cash_event(
+        self,
+        event_id: str,
+        event_type: str,
+        amount: float,
+        event_date: str,
+        symbol: str = "",
+        notes: str = "",
+    ) -> bool:
+        """
+        Idempotently records a non-trade cash movement (DIVIDEND_CARRY, DEPOSIT, WITHDRAWAL, CORP_ACTION)
+        in SQLite. Returns True if inserted, False if event_id already existed.
+        """
+        with self._conn_ctx() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO paper_cash_events (
+                        event_id, event_type, symbol, amount, event_date, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (event_id, str(event_type).upper(), symbol, round(float(amount), 4), str(event_date), notes),
+                )
+                conn.execute("COMMIT;")
+                return cur.rowcount == 1
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def get_all_cash_events(self) -> List[Dict[str, Any]]:
+        """Returns every recorded non-trade cash event in chronological order."""
+        with self._conn_ctx() as conn:
+            rows = conn.execute("SELECT * FROM paper_cash_events ORDER BY rowid ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def reconstruct_cash_events_from_trade_records(self, records: List[Dict[str, Any]], bot_prefix: str) -> List[Dict[str, Any]]:
+        """Backfills historical non-trade cash events (e.g. DIVIDEND_CARRY) from CSV into SQLite."""
+        reconstructed: List[Dict[str, Any]] = []
+        with self._conn_ctx() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for idx, rec in enumerate(records):
+                    side = str(rec.get("side", "")).upper()
+                    if side not in ("DIVIDEND_CARRY", "DEPOSIT", "WITHDRAWAL", "CORP_ACTION_CASH"):
+                        continue
+                    # In trades.csv, cash inflows are stored as negative net_cash_impact
+                    net_impact = float(rec.get("net_cash_impact", 0.0) or 0.0)
+                    amount = -net_impact
+                    ts_raw = str(rec.get("timestamp", ""))
+                    event_date = ts_raw[:10] if len(ts_raw) >= 10 else "HIST"
+                    existing_eid = str(rec.get("fill_id", "") or "").strip()
+                    event_id = (
+                        existing_eid
+                        if existing_eid and existing_eid not in ("nan", "None")
+                        else f"{bot_prefix}-CASH-{event_date}-{side}-{idx}"
+                    )
+                    sym = str(rec.get("symbol", "") or "")
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO paper_cash_events (
+                            event_id, event_type, symbol, amount, event_date, notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (event_id, side, sym, round(amount, 4), event_date, "RECONSTRUCTED_FROM_TRADES", ts_raw or None),
+                    )
+                    reconstructed.append({"event_id": event_id, "amount": round(amount, 4), "event_type": side})
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return reconstructed
 
     def reconstruct_from_trade_records(self, records: List[Dict[str, Any]], bot_prefix: str) -> List[Dict[str, Any]]:
         """
