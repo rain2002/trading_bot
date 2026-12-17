@@ -113,6 +113,44 @@ def test_stale_data(tmp_path):
     assert "[OK]" not in content
 
 
+def test_stale_after_missed_trading_session(tmp_path):
+    """
+    When last session_date is 1 trading day behind after NSE EOD (10:30 UTC),
+    top status strip must report [STALE] rather than [OK].
+    """
+    out_html = tmp_path / "index.html"
+    mgr_state = {
+        "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
+        "combined_fund_nav": 98150.89,
+        "combined_target_capital": 100000.0,
+        "unitized_nav": 97.5988,
+        "current_drawdown": -0.024,
+        "throttle_level": 0,
+        "is_halted": False,
+        "last_rebalance_date": "2026-12-16",
+        "mode": "PAPER",
+    }
+    (tmp_path / "manager_state.json").write_text(json.dumps(mgr_state), encoding="utf-8")
+    pd.DataFrame([
+        {
+            "session_date": "2026-12-16",
+            "combined_fund_nav": 98150.89,
+            "nav_per_unit": 97.5988,
+            "current_drawdown_pct": -2.4,
+            "reconciliation_gap_pct": 0.0,
+            "throttle_level": 0,
+        }
+    ]).to_csv(tmp_path / "manager_equity_log.csv", index=False)
+
+    # Dec 17 after NSE EOD (12:00 UTC) -> Dec 16 data is 1 trading day behind -> STALE
+    now_after_eod = datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc)
+    generate_dashboard_html(data_dir=str(tmp_path), output_path=str(out_html), now_dt=now_after_eod)
+    content = out_html.read_text(encoding="utf-8")
+    assert "[STALE]" in content
+    assert "status-stale" in content
+    assert "[OK]" not in content
+
+
 def test_halted(tmp_path):
     """
     Cover: halted condition.

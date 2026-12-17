@@ -27,7 +27,7 @@ import json
 import math
 import io
 import subprocess
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 import pandas as pd
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -295,6 +295,7 @@ def generate_dashboard_html(data_dir: str = None, output_path: str = None, now_d
             data_timestamp_str = str(upd)
 
     data_age_days = None
+    trading_days_behind = 0
     data_age_str = "NO DATA"
     if last_session_date:
         try:
@@ -302,6 +303,12 @@ def generate_dashboard_html(data_dir: str = None, output_path: str = None, now_d
             ref_date = now_dt.date() if isinstance(now_dt, datetime) else now_dt
             data_age_days = max(0, (ref_date - s_date).days)
             data_age_str = f"{data_age_days}d"
+            cur_d = s_date + timedelta(days=1)
+            while cur_d <= ref_date:
+                if cur_d.weekday() < 5:
+                    if cur_d < ref_date or (isinstance(now_dt, datetime) and (now_dt.hour > 10 or (now_dt.hour == 10 and now_dt.minute >= 30))):
+                        trading_days_behind += 1
+                cur_d += timedelta(days=1)
         except Exception:
             data_age_str = "ERR"
 
@@ -326,11 +333,15 @@ def generate_dashboard_html(data_dir: str = None, output_path: str = None, now_d
         top_status_class = "status-stale"
         top_status_badge = "[STALE]"
         top_status_desc = mgr_state.get("stale_reason") or "STALE MARKET BAR DETECTED BY MANAGER GUARD"
-    elif data_age_days > 3:
+    elif trading_days_behind >= 1 or data_age_days > 3:
         top_status = "STALE"
         top_status_class = "status-stale"
         top_status_badge = "[STALE]"
-        top_status_desc = f"TELEMETRY AGE ({data_age_days}d) EXCEEDS 3-DAY LIMIT"
+        top_status_desc = (
+            f"SESSION DATA STALE ({trading_days_behind} TRADING DAY(S) BEHIND; AGE {data_age_days}d)"
+            if trading_days_behind >= 1
+            else f"TELEMETRY AGE ({data_age_days}d) EXCEEDS 3-DAY LIMIT"
+        )
     else:
         top_status = "OK"
         top_status_class = "status-ok"
