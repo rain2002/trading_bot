@@ -613,6 +613,7 @@ class ETFGoldsPaperRunner:
         # Update NAV, HWM, drawdown, and incubation days
         self.log_equity(quotes)
         self._save_state()
+        self.order_journal.touch_heartbeat(now_dt)
 
         return {
             "status": "SUCCESS",
@@ -748,10 +749,9 @@ class ETFGoldsPaperRunner:
         data_dir = os.path.dirname(os.path.abspath(self.state_file))
         mgr_state = os.path.join(data_dir, "manager_state.json")
         mgr_ledger = os.path.join(data_dir, "manager_ledger.csv")
-        ledgers = [mgr_ledger] if os.path.exists(mgr_ledger) else [self.equity_log_file]
         return build_authoritative_risk_snapshot(
             manager_path=mgr_state,
-            ledger_csv_paths=ledgers,
+            ledger_csv_paths=[mgr_ledger],
             order_journal_db_path=self.order_journal_file,
         )
 

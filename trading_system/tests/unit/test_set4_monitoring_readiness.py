@@ -354,7 +354,62 @@ def test_cro_exposure_scaling_constrains_order_quantities(tmp_path):
     assert risky_full > 0
     assert risky_half == pytest.approx(risky_full * 0.5, rel=0.05)
     assert risky_halt == 0
-    assert isinstance(r_full._build_risk_snapshot(), dict)
+
+    # Full real-path _build_risk_snapshot() test with manager_state.json + manager_ledger.csv + journal
+    import json
+    from trading_system.app.monitoring.readiness import build_authoritative_risk_snapshot, enforce_execution_mode_gate, evaluate_live_readiness_gate
+    now_iso = datetime.now(timezone.utc).isoformat()
+    (tmp_path / "manager_state.json").write_text(
+        json.dumps(
+            {
+                "is_halted": False,
+                "is_stale": False,
+                "throttle_level": 0,
+                "last_update": now_iso,
+                "cro_status": {
+                    "can_enter_new_trades": True,
+                    "exposure_scale_factor": 1.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    pd.DataFrame(
+        [{"date": datetime.now(timezone.utc).date().isoformat(), "status": "OK", "reconciliation_gap_pct": 0.0, "cro_halted": False}]
+    ).to_csv(tmp_path / "manager_ledger.csv", index=False)
+    snap = r_full._build_risk_snapshot()
+    assert snap["cro_is_halted"] is False
+    assert snap["execution_healthy"] is True
+    assert snap["worst_reconciliation_gap_pct"] == pytest.approx(0.0)
+    ready = evaluate_live_readiness_gate(
+        verified_incubation_days=91,
+        missed_sessions=0,
+        worst_reconciliation_gap_pct=0.0,
+        cro_is_halted=False,
+        is_stale=False,
+        execution_healthy=True,
+        oos_net_sharpe=1.05,
+        oos_max_dd=-0.15,
+        human_signed_off=True,
+    )
+    enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, risk_snapshot_provider=r_full._build_risk_snapshot)
+
+    # Old REJECTED order with nonzero remaining_quantity + fresh journal heartbeat -> healthy
+    import sqlite3
+    old_rej_db = tmp_path / "old_rej.db"
+    conn = sqlite3.connect(str(old_rej_db))
+    conn.execute("CREATE TABLE paper_orders (status TEXT, remaining_quantity REAL, created_at TEXT)")
+    conn.execute("CREATE TABLE journal_heartbeat (id INTEGER PRIMARY KEY, updated_at TEXT NOT NULL)")
+    conn.execute("INSERT INTO paper_orders VALUES ('REJECTED', 5.0, '2026-01-01T00:00:00+00:00')")
+    conn.execute("INSERT INTO journal_heartbeat VALUES (1, ?)", (now_iso,))
+    conn.commit()
+    conn.close()
+    old_rej_snap = build_authoritative_risk_snapshot(
+        manager_path=str(tmp_path / "manager_state.json"),
+        ledger_csv_path=str(tmp_path / "manager_ledger.csv"),
+        order_journal_db_path=str(old_rej_db),
+    )
+    assert old_rej_snap["execution_healthy"] is True
 
     # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))

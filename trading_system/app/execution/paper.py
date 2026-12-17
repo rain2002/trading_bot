@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import os
 import sqlite3
@@ -119,7 +120,33 @@ class PaperExecutionAdapter(ExecutionAdapter):
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS journal_heartbeat (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
             conn.execute("COMMIT;")
+
+    def touch_heartbeat(self, as_of: Optional[datetime] = None) -> str:
+        """Records an authoritative UTC heartbeat timestamp for quiet no-trade sessions."""
+        ts = as_of or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        iso_ts = ts.isoformat()
+        with self._conn_ctx() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO journal_heartbeat (id, updated_at) VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at;
+                """,
+                (iso_ts,),
+            )
+            conn.execute("COMMIT;")
+        return iso_ts
 
     def _fingerprint(self, order: Any) -> str:
         symbol = order.get("symbol")

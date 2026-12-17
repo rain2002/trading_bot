@@ -404,10 +404,21 @@ def build_authoritative_risk_snapshot(
             conn = sqlite3.connect(order_journal_db_path)
             try:
                 max_ts_row = conn.execute("SELECT MAX(created_at) FROM paper_orders").fetchone()
+                hb_row = None
+                try:
+                    hb_row = conn.execute("SELECT updated_at FROM journal_heartbeat WHERE id = 1").fetchone()
+                except sqlite3.OperationalError:
+                    hb_row = None
+                ce_row = None
+                try:
+                    ce_row = conn.execute("SELECT MAX(created_at) FROM paper_cash_events").fetchone()
+                except sqlite3.OperationalError:
+                    ce_row = None
                 open_rows = conn.execute(
                     "SELECT status, remaining_quantity, created_at FROM paper_orders "
                     "WHERE UPPER(COALESCE(status, '')) IN ('PARTIAL_FILL', 'SUBMITTED', 'PENDING') "
-                    "OR (remaining_quantity IS NOT NULL AND remaining_quantity > 0)"
+                    "OR (UPPER(COALESCE(status, '')) NOT IN ('REJECTED', 'CANCELLED') "
+                    "AND remaining_quantity IS NOT NULL AND remaining_quantity > 0)"
                 ).fetchall()
                 recent_rows = conn.execute(
                     "SELECT status, remaining_quantity, created_at FROM paper_orders ORDER BY rowid DESC LIMIT 50"
@@ -415,12 +426,26 @@ def build_authoritative_risk_snapshot(
             finally:
                 conn.close()
 
-            if recent_rows and max_ts_row and max_ts_row[0]:
-                latest_j_dt = datetime.fromisoformat(str(max_ts_row[0]))
-                if latest_j_dt.tzinfo is None:
-                    latest_j_dt = latest_j_dt.replace(tzinfo=timezone.utc)
-                j_age_s = (now_dt - latest_j_dt).total_seconds()
-                healthy = (-60.0 <= j_age_s <= float(max_evidence_age_days) * 86400.0)
+            ts_candidates: List[datetime] = []
+            for raw_ts in (
+                max_ts_row[0] if max_ts_row else None,
+                hb_row[0] if hb_row else None,
+                ce_row[0] if ce_row else None,
+            ):
+                if raw_ts:
+                    dt_c = datetime.fromisoformat(str(raw_ts))
+                    if dt_c.tzinfo is None:
+                        dt_c = dt_c.replace(tzinfo=timezone.utc)
+                    ts_candidates.append(dt_c)
+
+            if (recent_rows or hb_row) and ts_candidates:
+                # Reject any future-dated journal timestamp; use newest valid heartbeat/activity
+                if any((now_dt - c).total_seconds() < -60.0 for c in ts_candidates):
+                    healthy = False
+                else:
+                    latest_j_dt = max(ts_candidates)
+                    j_age_s = (now_dt - latest_j_dt).total_seconds()
+                    healthy = (0.0 <= j_age_s <= float(max_evidence_age_days) * 86400.0) or (-60.0 <= j_age_s < 0.0)
 
                 # Validate ALL outstanding / non-terminal orders without cap
                 if healthy:
