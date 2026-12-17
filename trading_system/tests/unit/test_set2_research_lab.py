@@ -254,6 +254,19 @@ def test_set2_wfa_completeness_and_dsr_reference_check():
     lb_splits = wfa_lb.generate_splits(dates, train_bars=60, oos_bars=20)
     assert len(lb_splits[0][0]) >= 80
 
+    # Holdout dates (>= holdout_start) must never be passed into evaluate_window_fn
+    seen_dates = []
+    full_dates = pd.bdate_range("2022-01-03", "2025-12-31")
+    holdout_dt = pd.Timestamp("2024-06-01")
+
+    def tracking_eval(idx: pd.DatetimeIndex, _params: dict) -> pd.Series:
+        seen_dates.extend(list(idx))
+        return pd.Series(np.linspace(0.0005, 0.0015, len(idx)), index=idx)
+
+    wfa_iso = PurgedWalkForwardValidator(holdout_start=holdout_dt, embargo_days=5, label_horizon_bars=1)
+    wfa_iso.run_walk_forward_backtest(full_dates, [{"k": 1}], tracking_eval, train_bars=120, oos_bars=30)
+    assert all(d < holdout_dt for d in seen_dates)
+
 
 
 

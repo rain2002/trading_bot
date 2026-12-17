@@ -336,56 +336,117 @@ def evaluate_live_readiness_gate(
 def build_authoritative_risk_snapshot(
     manager_path: Optional[str] = None,
     ledger_csv_path: Optional[str] = None,
+    ledger_csv_paths: Optional[List[str]] = None,
     order_journal_db_path: Optional[str] = None,
-    worst_reconciliation_gap_pct: Optional[float] = None,
-    execution_healthy: Optional[bool] = None,
+    max_evidence_age_days: int = 5,
+    as_of: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
-    Reads fresh CRO authorization, reconciliation gap, and execution health from
-    persisted operational records on disk. Missing operational evidence fails closed.
+    Derives fresh CRO authorization, worst reconciliation gap across ledgers,
+    evidence freshness, and order-lifecycle execution health strictly from
+    persisted operational records on disk. Missing or stale evidence fails closed.
     """
     import os
     import sqlite3
     from trading_system.app.risk.cro import read_pretrade_cro_authorization
 
-    auth = read_pretrade_cro_authorization(manager_path=manager_path)
+    now_dt = as_of or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
 
-    derived_gap = worst_reconciliation_gap_pct
-    if derived_gap is None and ledger_csv_path:
-        if os.path.exists(ledger_csv_path) and os.path.getsize(ledger_csv_path) > 0:
-            try:
-                ldf = pd.read_csv(ledger_csv_path)
-                if not ldf.empty and "reconciliation_gap_pct" in ldf.columns and pd.notna(ldf["reconciliation_gap_pct"].iloc[-1]):
-                    derived_gap = float(ldf["reconciliation_gap_pct"].iloc[-1])
-            except Exception:
-                derived_gap = None
+    auth = read_pretrade_cro_authorization(manager_path=manager_path, as_of=now_dt)
 
-    derived_exec_healthy = execution_healthy
-    if derived_exec_healthy is None and order_journal_db_path:
-        if os.path.exists(order_journal_db_path) and os.path.getsize(order_journal_db_path) > 0:
+    paths: List[str] = []
+    if ledger_csv_paths:
+        paths.extend(ledger_csv_paths)
+    elif ledger_csv_path:
+        paths.append(ledger_csv_path)
+
+    derived_gap: Optional[float] = None
+    if paths:
+        worst_abs_gap = 0.0
+        all_valid = True
+        for p in paths:
+            if not os.path.exists(p) or os.path.getsize(p) == 0:
+                all_valid = False
+                break
             try:
-                conn = sqlite3.connect(order_journal_db_path)
-                try:
-                    rows = conn.execute("SELECT status, remaining_quantity FROM paper_orders").fetchall()
-                finally:
-                    conn.close()
-                if rows:
-                    has_bad = any(str(r[0]).upper() == "REJECTED" or (r[1] is not None and float(r[1]) > 0.0 and str(r[0]).upper() != "CANCELLED") for r in rows)
-                    derived_exec_healthy = not has_bad
-                else:
-                    derived_exec_healthy = False
+                ldf = pd.read_csv(p)
+                if ldf.empty or "reconciliation_gap_pct" not in ldf.columns or "date" not in ldf.columns:
+                    all_valid = False
+                    break
+                ldf = ldf.sort_values("date")
+                last_row = ldf.iloc[-1]
+                if pd.isna(last_row["reconciliation_gap_pct"]) or pd.isna(last_row["date"]):
+                    all_valid = False
+                    break
+                last_date = pd.Timestamp(last_row["date"])
+                if last_date.tzinfo is None:
+                    last_date = last_date.tz_localize(timezone.utc)
+                if (now_dt - last_date.to_pydatetime()).days > max_evidence_age_days:
+                    all_valid = False
+                    break
+                g = float(last_row["reconciliation_gap_pct"])
+                if not _is_finite_num(g) or g < 0.0:
+                    all_valid = False
+                    break
+                worst_abs_gap = max(worst_abs_gap, abs(g))
             except Exception:
-                derived_exec_healthy = False
-        else:
+                all_valid = False
+                break
+        derived_gap = worst_abs_gap if all_valid else None
+
+    valid_statuses = {"FILLED", "PARTIAL_FILL", "CANCELLED", "SUBMITTED", "PENDING", "REJECTED"}
+    derived_exec_healthy = False
+    if order_journal_db_path and os.path.exists(order_journal_db_path) and os.path.getsize(order_journal_db_path) > 0:
+        try:
+            conn = sqlite3.connect(order_journal_db_path)
+            try:
+                rows = conn.execute(
+                    "SELECT status, remaining_quantity, created_at FROM paper_orders ORDER BY rowid DESC LIMIT 50"
+                ).fetchall()
+            finally:
+                conn.close()
+            if rows:
+                healthy = True
+                for status_raw, rem_qty, created_raw in rows:
+                    st = str(status_raw or "").upper()
+                    if st not in valid_statuses:
+                        healthy = False
+                        break
+                    if st == "REJECTED":
+                        # Recent rejection within lookback window flags execution unhealthy
+                        if created_raw:
+                            cdt = datetime.fromisoformat(str(created_raw))
+                            if cdt.tzinfo is None:
+                                cdt = cdt.replace(tzinfo=timezone.utc)
+                            if (now_dt - cdt).total_seconds() <= max_evidence_age_days * 86400.0:
+                                healthy = False
+                                break
+                        else:
+                            healthy = False
+                            break
+                    if st in ("PARTIAL_FILL", "SUBMITTED", "PENDING") and rem_qty is not None and float(rem_qty) > 0.0:
+                        if not created_raw:
+                            healthy = False
+                            break
+                        cdt = datetime.fromisoformat(str(created_raw))
+                        if cdt.tzinfo is None:
+                            cdt = cdt.replace(tzinfo=timezone.utc)
+                        if (now_dt - cdt).total_seconds() > 36.0 * 3600.0:
+                            healthy = False
+                            break
+                derived_exec_healthy = healthy
+        except Exception:
             derived_exec_healthy = False
 
     return {
-        "snapshot_timestamp": datetime.now(timezone.utc).isoformat(),
+        "snapshot_timestamp": now_dt.isoformat(),
         "cro_is_halted": not bool(auth.get("authorized", False)),
         "cro_throttle_level": auth.get("throttle_level", "UNKNOWN"),
         "cro_exposure_scale_factor": float(auth.get("exposure_scale_factor", 0.0)),
         "is_stale": auth.get("reason") == "STALE_AUTHORIZATION",
-        "execution_healthy": derived_exec_healthy if isinstance(derived_exec_healthy, bool) else False,
+        "execution_healthy": derived_exec_healthy,
         "worst_reconciliation_gap_pct": derived_gap,
         "source": "AUTHORITATIVE_DISK_STATE",
     }
@@ -547,7 +608,7 @@ class CapitalRampLedger:
             gap = rec.get("reconciliation_gap_pct")
             if not isinstance(clean, bool) or not isinstance(cro_halted, bool):
                 raise ValueError(f"FAIL_CLOSED: Session '{sid}' requires explicit bool clean and cro_halted.")
-            if not _is_finite_num(gap):
+            if not _is_finite_num(gap) or float(gap) < 0.0:
                 raise ValueError(f"FAIL_CLOSED: Session '{sid}' has invalid reconciliation_gap_pct={gap}.")
 
             batch_ids.append(sid)
@@ -612,19 +673,23 @@ class CapitalRampLedger:
         if df.empty or missing_cols:
             raise ValueError(f"FAIL_CLOSED: Authoritative ledger missing required columns: {sorted(missing_cols)}")
 
+        df["_norm_date"] = pd.to_datetime(df["date"]).dt.date.astype(str)
+        if df["_norm_date"].duplicated().any():
+            raise ValueError("FAIL_CLOSED: Authoritative ledger contains duplicate session dates.")
+
         seen_ids = set(self.state.get("seen_session_ids", []))
         sessions: List[Dict[str, Any]] = []
-        for idx, row in df.sort_values("date").iterrows():
+        for idx, row in df.sort_values("_norm_date").iterrows():
             if pd.isna(row["date"]) or pd.isna(row["status"]) or pd.isna(row["reconciliation_gap_pct"]) or pd.isna(row["cro_halted"]):
                 raise ValueError(f"FAIL_CLOSED: Missing required operational evidence in ledger row {idx}.")
-            sdate = str(pd.Timestamp(row["date"]).date())
+            sdate = str(row["_norm_date"])
             sid = f"LEDGER-{sdate}"
             if sid in seen_ids:
                 continue
             status = str(row["status"]).strip().upper()
             gap = float(row["reconciliation_gap_pct"])
-            if not _is_finite_num(gap):
-                raise ValueError(f"FAIL_CLOSED: Non-finite reconciliation_gap_pct in ledger row {idx}.")
+            if not _is_finite_num(gap) or gap < 0.0:
+                raise ValueError(f"FAIL_CLOSED: Invalid or negative reconciliation_gap_pct ({gap}) in ledger row {idx}.")
             raw_halted = row["cro_halted"]
             if isinstance(raw_halted, bool):
                 is_halted = raw_halted

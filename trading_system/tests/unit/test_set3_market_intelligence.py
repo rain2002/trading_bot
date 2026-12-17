@@ -214,6 +214,13 @@ def test_set3_regime_controller_forced_termination_lock_recovery(tmp_path):
     c_after.update({r: (0.8 if r == "BEAR_TREND" else 0.04) for r in REGIMES})
     assert c_after.update_count == 2
 
+    # Repeated orphaned .tmp writes across consecutive updates never corrupt state
+    for i in range(3):
+        with open(f"{state_file}.tmp", "w", encoding="utf-8") as tf:
+            tf.write(f"{{corrupt_{i}")
+        c_after.update({r: (0.8 if r == "BULL_TREND" else 0.04) for r in REGIMES})
+    assert RegimeTransitionController(state_file=state_file, min_dwell_bars=1).update_count == 5
+
 
 
 

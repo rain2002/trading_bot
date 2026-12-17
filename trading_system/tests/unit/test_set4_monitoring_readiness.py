@@ -260,19 +260,70 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert ramp_ledger_restart.advance_from_manager_ledger(str(ledger_csv), ready) == ("STAGE_1_10PCT", 0.10)
     assert ramp_ledger_restart.state["stage_clean_days"] == 0
 
-    # Ledger missing required cro_halted or reconciliation_gap_pct must fail closed
+    # Ledger missing required cro_halted or reconciliation_gap_pct, duplicate dates, or negative gap must fail closed
     bad_ledger = tmp_path / "bad_ledger.csv"
     pd.DataFrame([{"date": "2026-02-01", "status": "OK"}]).to_csv(bad_ledger, index=False)
     with pytest.raises(ValueError, match="missing required columns"):
         ramp_ledger_restart.advance_from_manager_ledger(str(bad_ledger), ready)
 
-    # build_authoritative_risk_snapshot fails closed when operational records are omitted
+    dup_date_ledger = tmp_path / "dup_ledger.csv"
+    pd.DataFrame(
+        [
+            {"date": "2026-03-01", "status": "OK", "reconciliation_gap_pct": 0.0, "cro_halted": False},
+            {"date": "2026-03-01", "status": "OK", "reconciliation_gap_pct": 0.0, "cro_halted": False},
+        ]
+    ).to_csv(dup_date_ledger, index=False)
+    with pytest.raises(ValueError, match="duplicate session dates"):
+        ramp_ledger_restart.advance_from_manager_ledger(str(dup_date_ledger), ready)
+
+    neg_gap_ledger = tmp_path / "neg_ledger.csv"
+    pd.DataFrame(
+        [{"date": "2026-03-02", "status": "OK", "reconciliation_gap_pct": -0.001, "cro_halted": False}]
+    ).to_csv(neg_gap_ledger, index=False)
+    with pytest.raises(ValueError, match="negative reconciliation_gap_pct"):
+        ramp_ledger_restart.advance_from_manager_ledger(str(neg_gap_ledger), ready)
+
+    # build_authoritative_risk_snapshot fails closed when operational records are omitted or stale
     from trading_system.app.monitoring.readiness import build_authoritative_risk_snapshot
     incomplete_snap = build_authoritative_risk_snapshot()
     assert incomplete_snap["execution_healthy"] is False
     assert incomplete_snap["worst_reconciliation_gap_pct"] is None
     with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
         enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, live_risk_snapshot=incomplete_snap)
+
+    # Stale ledger evidence (> max_evidence_age_days) fails closed
+    stale_ledger_snap = build_authoritative_risk_snapshot(
+        ledger_csv_path=str(ledger_csv),
+        as_of=datetime(2026, 12, 16, tzinfo=timezone.utc),
+    )
+    assert stale_ledger_snap["worst_reconciliation_gap_pct"] is None
+
+
+def test_cro_exposure_scaling_constrains_order_quantities(tmp_path):
+    from datetime import datetime, timezone
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    quotes = {"NIFTYBEES.NS": 100.0, "MID150BEES.NS": 100.0, "MON100.NS": 100.0, "GOLDBEES.NS": 100.0, "LTGILTBEES.NS": 100.0}
+    inav = {"MON100.NS": (100.0, datetime.now(timezone.utc))}
+
+    r_full = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "s_full.json"),
+        trades_file=str(tmp_path / "t_full.csv"),
+        equity_log_file=str(tmp_path / "e_full.csv"),
+    )
+    r_full.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
+    risky_full = sum(p["shares"] for s, p in r_full.state["positions"].items() if s != "LTGILTBEES.NS")
+
+    r_half = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "s_half.json"),
+        trades_file=str(tmp_path / "t_half.csv"),
+        equity_log_file=str(tmp_path / "e_half.csv"),
+    )
+    r_half.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=0.5)
+    risky_half = sum(p["shares"] for s, p in r_half.state["positions"].items() if s != "LTGILTBEES.NS")
+
+    assert risky_full > 0
+    assert risky_half == pytest.approx(risky_full * 0.5, rel=0.05)
 
     # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))
