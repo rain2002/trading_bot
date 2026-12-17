@@ -562,16 +562,18 @@ def test_set123_crash_recovery_after_journal_commit(tmp_path):
     with pytest.raises(RuntimeError, match="simulated disk crash"):
         runner1.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
 
-    # Restart from persisted JSON (still pre-trade) + existing SQLite journal (has committed orders)
+    # Restart from persisted JSON (still pre-trade) + existing SQLite journal (has committed orders):
+    # Set 1.2.5 startup replay immediately recovers the 5 unapplied fills into state!
     runner2 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
-    assert runner2.state["cash"] == pytest.approx(initial_cash)
-    assert runner2.state["positions"] == {}
+    assert len(runner2.state["positions"]) == 5
+    assert runner2.state["cash"] < initial_cash
+    cash_replayed = runner2.state["cash"]
 
-    # Re-running the cycle recovers idempotently from SQLite receipts and applies fills once
+    # Re-running the cycle does not double-apply any order
     res = runner2.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
     assert res["status"] == "SUCCESS"
     assert len(runner2.state["positions"]) == 5
-    assert runner2.state["cash"] < initial_cash
+    assert runner2.state["cash"] == pytest.approx(cash_replayed)
 
     # A second run on the same day does not double-apply any order
     cash_settled = runner2.state["cash"]
@@ -680,5 +682,131 @@ def test_set124_fill_id_level_idempotency(tmp_path):
     assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 20
     fills = etf.order_journal.get_order_fills("ETF-FILLID-1")
     assert len(fills) == 2
+
+
+def test_set125_startup_replays_missing_filled_order_after_crash(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    state_f = str(tmp_path / "etf_state.json")
+    trades_f = str(tmp_path / "etf_trades.csv")
+    eq_f = str(tmp_path / "etf_eq.csv")
+
+    r1 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    initial_cash = r1.state["cash"]
+    # Simulate order committed to SQLite (already FILLED), then crash BEFORE _save_state()
+    rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-CRASH-FILLED-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 10,
+        "price_hint": 100.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    assert rec["status"] == "FILLED"
+
+    # Restart: startup must replay the unapplied FILLED fill into cash, positions, and applied_fill_ids
+    r2 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    assert r2.state["positions"]["GOLDBEES.NS"]["shares"] == 10
+    assert r2.state["cash"] == pytest.approx(initial_cash - (10 * 100.0 + 1.0))
+    assert "ETF-CRASH-FILLED-1#fill-1" in r2.state["applied_fill_ids"]
+
+    # Second restart must not double-apply
+    r3 = ETFGoldsPaperRunner(state_file=state_f, trades_file=trades_f, equity_log_file=eq_f)
+    assert r3.state["positions"]["GOLDBEES.NS"]["shares"] == 10
+    assert r3.state["cash"] == pytest.approx(r2.state["cash"])
+
+
+def test_set125_incomplete_journal_fails_closed(tmp_path):
+    import json
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    state_f = tmp_path / "etf_state.json"
+    trades_f = tmp_path / "etf_trades.csv"
+    eq_f = tmp_path / "etf_eq.csv"
+
+    r1 = ETFGoldsPaperRunner(state_file=str(state_f), trades_file=str(trades_f), equity_log_file=str(eq_f))
+    r1.order_journal.submit_order({
+        "client_order_id": "ETF-INC-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 20,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    # Corrupt state to claim 50 shares while SQLite only has 20 shares
+    r1.state["positions"]["GOLDBEES.NS"] = {"shares": 50, "entry_price": 100.0, "last_price": 100.0}
+    r1.state["applied_fill_ids"] = ["ETF-INC-1#fill-1"]
+    state_f.write_text(json.dumps(r1.state))
+
+    with pytest.raises(RuntimeError, match="does not reconcile with portfolio shares"):
+        ETFGoldsPaperRunner(state_file=str(state_f), trades_file=str(trades_f), equity_log_file=str(eq_f))
+
+
+def test_set125_retried_multi_fill_uses_individual_fill_fees(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    etf = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    etf.order_journal.max_fill_ratio = 0.5
+    now_dt = datetime.now(timezone.utc)
+
+    r1 = etf.order_journal.submit_order({
+        "client_order_id": "ETF-MULTIFEE-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 20,
+        "price_hint": 100.0,
+        "fee_bps": 100.0,
+        "flat_fee": 0.0,
+    })
+    etf._apply_order_fill("GOLDBEES.NS", "BUY", r1, now_dt)
+    cash_after_1 = etf.state["cash"]  # deducted 10*100 + 10.0 fee = 1010.0
+
+    # Progress #fill-2 in DB without applying yet, then replay full order receipt
+    r2 = etf.order_journal.fill_remaining("ETF-MULTIFEE-1", price_hint=100.0, fee_bps=150.0, flat_fee=0.0)
+    assert r2["total_fees"] == pytest.approx(25.0)
+    # Apply via receipt (non-incremental path): must only deduct #fill-2's 15.0 fee, NOT 25.0!
+    etf._apply_order_fill("GOLDBEES.NS", "BUY", r2, now_dt, is_incremental=False)
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 20
+    assert etf.state["cash"] == pytest.approx(cash_after_1 - (10 * 100.0 + 15.0))
+
+
+def test_set125_fingerprint_includes_fee_assumptions(tmp_path):
+    adapter = PaperExecutionAdapter(slippage_bps=0.0, fixed_fee=1.0, journal_path=str(tmp_path / "fp.db"))
+    ok = adapter.submit_order({"client_order_id": "fp-fee-1", "symbol": "AAPL", "quantity": 5, "price_hint": 100.0, "fee_bps": 10.0})
+    assert ok["status"] == "FILLED"
+    conflict = adapter.submit_order({"client_order_id": "fp-fee-1", "symbol": "AAPL", "quantity": 5, "price_hint": 100.0, "fee_bps": 25.0})
+    assert conflict["status"] == "REJECTED"
+    assert conflict["reason"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_set125_invalid_timestamp_cancels_partial_order(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    etf = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    etf.order_journal.max_fill_ratio = 0.5
+    now_dt = datetime.now(timezone.utc)
+    r1 = etf.order_journal.submit_order({
+        "client_order_id": "ETF-BADTS-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 20,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    etf._apply_order_fill("GOLDBEES.NS", "BUY", r1, now_dt)
+
+    with etf.order_journal._conn_ctx() as conn:
+        conn.execute("UPDATE paper_orders SET created_at = 'not-a-timestamp' WHERE order_id = 'ETF-BADTS-1'")
+
+    assert etf.process_open_partial_orders({"GOLDBEES.NS": 100.0}, now_dt) == 0
+    assert etf.order_journal.get_order_status("ETF-BADTS-1")["status"] == "CANCELLED"
+
 
 

@@ -239,13 +239,18 @@ class BondCashPaperRunner:
         self._ensure_journal_integrity()
 
     def _ensure_journal_integrity(self) -> None:
-        """Recovers missing SQLite journal from trade log or fails closed if history cannot be verified."""
-        if self.order_journal.has_orders():
-            return
+        """Recovers missing SQLite journal, replays unapplied fills after crashes, and verifies completeness."""
+        trades_records: List[Dict[str, Any]] = []
         if os.path.exists(self.trades_file) and os.path.getsize(self.trades_file) > 0:
             df = pd.read_csv(self.trades_file)
-            records = df.to_dict(orient="records")
-            reconstructed = self.order_journal.reconstruct_from_trade_records(records, bot_prefix="BOND")
+            trades_records = [
+                r for r in df.to_dict(orient="records")
+                if str(r.get("side", "")).upper() in ("BUY", "SELL") and float(r.get("shares", 0) or 0) > 0
+            ]
+
+        all_fills = self.order_journal.get_all_fills()
+        if not all_fills and trades_records:
+            reconstructed = self.order_journal.reconstruct_from_trade_records(trades_records, bot_prefix="BOND")
             if reconstructed:
                 applied_map = self.state.setdefault("applied_order_fills", {})
                 applied_fills = self.state.setdefault("applied_fill_ids", [])
@@ -254,11 +259,53 @@ class BondCashPaperRunner:
                     if item["fill_id"] not in applied_fills:
                         applied_fills.append(item["fill_id"])
                 logger.warning(f"Reconstructed {len(reconstructed)} historical orders into SQLite journal from {self.trades_file}.")
-                return
+                all_fills = self.order_journal.get_all_fills()
+
+        applied_fills = self.state.setdefault("applied_fill_ids", [])
+        replayed = 0
+        if all_fills:
+            has_legacy_untracked_state = (not applied_fills) and bool(self.state.get("positions")) and len(trades_records) > 0 and len(all_fills) == len(trades_records)
+            if has_legacy_untracked_state:
+                for f in all_fills:
+                    applied_fills.append(f["fill_id"])
+                    self.state.setdefault("applied_order_fills", {})[f["order_id"]] = abs(float(f["fill_qty"]))
+            else:
+                for f in all_fills:
+                    if f["fill_id"] not in applied_fills:
+                        side = "BUY" if float(f["fill_qty"]) > 0 else "SELL"
+                        now_dt = datetime.now(timezone.utc)
+                        applied = self._apply_single_fill(
+                            sym=f["symbol"],
+                            side=side,
+                            fill_id=f["fill_id"],
+                            order_id=f["order_id"],
+                            qty=abs(float(f["fill_qty"])),
+                            fill_px=float(f["fill_price"]),
+                            fill_fees=float(f["fill_fees"]),
+                            now_dt=now_dt,
+                        )
+                        if applied > 0:
+                            replayed += 1
+                if replayed > 0:
+                    logger.warning(f"Replayed {replayed} unapplied SQLite fill(s) after crash recovery.")
+                    self._save_state()
+
         if self.state.get("positions"):
-            raise RuntimeError(
-                "FAIL_CLOSED: SQLite order journal is missing/empty while Bond/Cash portfolio state has active positions."
-            )
+            if not all_fills and not self.order_journal.has_orders():
+                raise RuntimeError(
+                    "FAIL_CLOSED: SQLite order journal is missing/empty while Bond/Cash portfolio state has active positions."
+                )
+            if all_fills:
+                net_by_sym: Dict[str, float] = {}
+                for f in all_fills:
+                    net_by_sym[f["symbol"]] = net_by_sym.get(f["symbol"], 0.0) + float(f["fill_qty"])
+                for sym, pos in self.state["positions"].items():
+                    held = int(pos.get("shares", 0))
+                    if held > 0 and int(round(net_by_sym.get(sym, 0.0))) != held:
+                        raise RuntimeError(
+                            f"FAIL_CLOSED: SQLite journal fill history for {sym} ({net_by_sym.get(sym, 0.0)}) "
+                            f"does not reconcile with portfolio shares ({held})."
+                        )
 
     def _load_state(self) -> Dict[str, Any]:
         if os.path.exists(self.state_file):
@@ -727,24 +774,57 @@ class BondCashPaperRunner:
         trades_executed: Optional[List[str]] = None,
         is_incremental: bool = False,
     ) -> int:
-        """Applies only the un-applied fill delta from a journal receipt to portfolio state."""
+        """Applies only un-applied individual fill records from a journal receipt."""
+        fills = receipt.get("fills")
+        if fills:
+            total_applied = 0
+            for f in fills:
+                total_applied += self._apply_single_fill(
+                    sym=sym,
+                    side=side,
+                    fill_id=str(f["fill_id"]),
+                    order_id=str(receipt["order_id"]),
+                    qty=abs(float(f["fill_qty"])),
+                    fill_px=float(f["fill_price"]),
+                    fill_fees=float(f["fill_fees"]),
+                    now_dt=now_dt,
+                    trades_executed=trades_executed,
+                )
+            return total_applied
+
         order_id = str(receipt["order_id"])
-        fill_id = receipt.get("last_fill_id") or receipt.get("fill_id")
+        fill_id = str(receipt.get("last_fill_id") or receipt.get("fill_id") or f"{order_id}#cum")
+        if is_incremental and "last_fill_quantity" in receipt:
+            qty = abs(float(receipt["last_fill_quantity"]))
+            fill_px = float(receipt["last_fill_price"])
+            fill_fees = float(receipt["last_fill_fees"])
+        else:
+            qty = abs(float(receipt.get("cumulative_filled_quantity", receipt.get("filled_quantity", 0.0))))
+            fill_px = float(receipt["fill_price"])
+            fill_fees = float(receipt["total_fees"])
+        return self._apply_single_fill(sym, side, fill_id, order_id, qty, fill_px, fill_fees, now_dt, trades_executed)
+
+    def _apply_single_fill(
+        self,
+        sym: str,
+        side: str,
+        fill_id: str,
+        order_id: str,
+        qty: float,
+        fill_px: float,
+        fill_fees: float,
+        now_dt: datetime,
+        trades_executed: Optional[List[str]] = None,
+    ) -> int:
+        """Applies a single atomic fill event idempotently using its own fill_id, price, and fees."""
         applied_fills = self.state.setdefault("applied_fill_ids", [])
-        if fill_id and fill_id in applied_fills:
+        if fill_id in applied_fills:
+            return 0
+        delta_sh = int(round(qty))
+        if delta_sh <= 0:
             return 0
         applied_map = self.state.setdefault("applied_order_fills", {})
         already_applied = float(applied_map.get(order_id, 0.0))
-        if is_incremental and "last_fill_quantity" in receipt:
-            delta_sh = int(round(abs(float(receipt["last_fill_quantity"]))))
-        else:
-            cum_filled = abs(float(receipt.get("cumulative_filled_quantity", receipt.get("filled_quantity", 0.0))))
-            delta_sh = int(round(cum_filled - already_applied))
-        if delta_sh <= 0:
-            return 0
-
-        fill_px = float(receipt["last_fill_price"]) if is_incremental and "last_fill_price" in receipt else float(receipt["fill_price"])
-        fill_fees = float(receipt["last_fill_fees"]) if is_incremental and "last_fill_fees" in receipt else float(receipt["total_fees"])
 
         if side == "SELL":
             pos = self.state["positions"].get(sym)
@@ -826,18 +906,23 @@ class BondCashPaperRunner:
             sym = order["symbol"]
 
             created_raw = order.get("created_at")
-            if created_raw:
-                try:
-                    created_dt = datetime.fromisoformat(str(created_raw).replace(" ", "T"))
-                    if created_dt.tzinfo is None:
-                        created_dt = created_dt.replace(tzinfo=timezone.utc)
-                    age_hours = (now_dt - created_dt).total_seconds() / 3600.0
-                    if age_hours > max_order_age_hours:
-                        self.order_journal.cancel_order(order_id)
-                        logger.warning(f"[STALE ORDER CANCELLED] {order_id} ({sym}) age={age_hours:.1f}h > {max_order_age_hours}h")
-                        continue
-                except Exception:
-                    pass
+            if not created_raw:
+                self.order_journal.cancel_order(order_id)
+                logger.warning(f"[INVALID TIMESTAMP CANCELLED] {order_id} ({sym}) missing created_at")
+                continue
+            try:
+                created_dt = datetime.fromisoformat(str(created_raw).replace(" ", "T"))
+                if created_dt.tzinfo is None:
+                    created_dt = created_dt.replace(tzinfo=timezone.utc)
+            except Exception as exc:
+                self.order_journal.cancel_order(order_id)
+                logger.warning(f"[INVALID TIMESTAMP CANCELLED] {order_id} ({sym}) unparseable created_at={created_raw!r}: {exc}")
+                continue
+            age_hours = (now_dt - created_dt).total_seconds() / 3600.0
+            if age_hours > max_order_age_hours:
+                self.order_journal.cancel_order(order_id)
+                logger.warning(f"[STALE ORDER CANCELLED] {order_id} ({sym}) age={age_hours:.1f}h > {max_order_age_hours}h")
+                continue
 
             if sym not in quotes or quotes[sym] <= 0:
                 continue

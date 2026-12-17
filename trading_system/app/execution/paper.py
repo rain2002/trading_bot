@@ -104,8 +104,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
             )
             conn.execute("COMMIT;")
 
-    @staticmethod
-    def _fingerprint(order: Any) -> str:
+    def _fingerprint(self, order: Any) -> str:
         symbol = order.get("symbol")
         quantity = order.get("quantity")
         side = "BUY" if (quantity or 0) > 0 else "SELL"
@@ -113,7 +112,11 @@ class PaperExecutionAdapter(ExecutionAdapter):
         price_str = f"{float(price_hint):.6f}" if price_hint is not None else "NONE"
         order_type = str(order.get("order_type", "MARKET")).upper()
         tif = str(order.get("time_in_force", "DAY")).upper()
-        raw = f"{symbol}|{side}|{abs(float(quantity or 0.0)):.8f}|{price_str}|{order_type}|{tif}"
+        fee_bps = order.get("fee_bps")
+        flat_fee = order.get("flat_fee")
+        fee_bps_str = f"{float(fee_bps):.6f}" if fee_bps is not None else "NONE"
+        flat_fee_str = f"{float(flat_fee):.6f}" if flat_fee is not None else "NONE"
+        raw = f"{symbol}|{side}|{abs(float(quantity or 0.0)):.8f}|{price_str}|{order_type}|{tif}|{fee_bps_str}|{flat_fee_str}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -145,13 +148,14 @@ class PaperExecutionAdapter(ExecutionAdapter):
 
     @staticmethod
     def _attach_fill_id(conn: sqlite3.Connection, rec: Dict[str, Any]) -> Dict[str, Any]:
-        fill_row = conn.execute(
-            "SELECT fill_id FROM paper_fills WHERE order_id = ? ORDER BY rowid DESC LIMIT 1",
+        fill_rows = conn.execute(
+            "SELECT * FROM paper_fills WHERE order_id = ? ORDER BY rowid ASC",
             (rec["order_id"],),
-        ).fetchone()
-        if fill_row is not None:
-            rec["fill_id"] = fill_row["fill_id"]
-            rec["last_fill_id"] = fill_row["fill_id"]
+        ).fetchall()
+        if fill_rows:
+            rec["fills"] = [dict(r) for r in fill_rows]
+            rec["fill_id"] = fill_rows[-1]["fill_id"]
+            rec["last_fill_id"] = fill_rows[-1]["fill_id"]
         return rec
 
     def submit_order(self, order: Any) -> Dict[str, Any]:
@@ -261,10 +265,8 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     (fill_id, client_order_id, str(symbol or ""), filled_qty, fill_price, order_fees),
                 )
                 row = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (client_order_id,)).fetchone()
+                rec = self._attach_fill_id(conn, self._row_to_receipt(row))
                 conn.execute("COMMIT;")
-                rec = self._row_to_receipt(row)
-                rec["fill_id"] = fill_id
-                rec["last_fill_id"] = fill_id
                 return rec
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -331,13 +333,11 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     (fill_id, order_id, str(row["symbol"] or ""), slice_qty, round(exec_price, 4), slice_fees),
                 )
                 updated = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (order_id,)).fetchone()
+                rec = self._attach_fill_id(conn, self._row_to_receipt(updated))
                 conn.execute("COMMIT;")
-                rec = self._row_to_receipt(updated)
                 rec["last_fill_price"] = round(exec_price, 4)
                 rec["last_fill_quantity"] = slice_qty
                 rec["last_fill_fees"] = slice_fees
-                rec["fill_id"] = fill_id
-                rec["last_fill_id"] = fill_id
                 return rec
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -363,6 +363,12 @@ class PaperExecutionAdapter(ExecutionAdapter):
             rows = conn.execute(
                 "SELECT * FROM paper_fills WHERE order_id = ? ORDER BY rowid ASC", (order_id,)
             ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_all_fills(self) -> List[Dict[str, Any]]:
+        """Returns every recorded fill event across all orders in chronological order."""
+        with self._conn_ctx() as conn:
+            rows = conn.execute("SELECT * FROM paper_fills ORDER BY rowid ASC").fetchall()
             return [dict(r) for r in rows]
 
     def reconstruct_from_trade_records(self, records: List[Dict[str, Any]], bot_prefix: str) -> List[Dict[str, Any]]:
