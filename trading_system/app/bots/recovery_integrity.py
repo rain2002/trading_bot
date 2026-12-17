@@ -130,9 +130,10 @@ class _FenceLease:
             row = conn.execute(
                 "SELECT fence_token FROM lock_leases WHERE resource = ?", (self.target_path,)
             ).fetchone()
-            if row is not None and row[0] != self.fence_token:
+            if row is None or row[0] != self.fence_token:
+                actual = row[0] if row is not None else "MISSING"
                 raise RuntimeError(
-                    f"FAIL_CLOSED: Lock fencing token lost in lease DB (expected={self.fence_token}, actual={row[0]})."
+                    f"FAIL_CLOSED: Lock fencing token missing or lost in lease DB (expected={self.fence_token}, actual={actual})."
                 )
         finally:
             conn.close()

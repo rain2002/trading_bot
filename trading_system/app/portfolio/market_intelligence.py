@@ -30,6 +30,20 @@ DEFAULT_REGIME_FAMILY_MAP: Dict[str, Dict[str, float]] = {
 # Task 13: Probabilistic Regime Engine
 # ---------------------------------------------------------------------------
 
+def _validate_probability_distribution(probs: Dict[str, float]) -> None:
+    """Validates that `probs` is a finite probability distribution over REGIMES summing to 1.0."""
+    if not isinstance(probs, dict):
+        raise ValueError("FAIL_CLOSED: Regime probabilities must be a dict.")
+    p_sum = 0.0
+    for r in REGIMES:
+        val = probs.get(r, 0.0)
+        if val is None or isinstance(val, bool) or not math.isfinite(float(val)) or float(val) < 0.0 or float(val) > 1.0:
+            raise ValueError(f"FAIL_CLOSED: Invalid probability for {r}: {val!r}")
+        p_sum += float(val)
+    if abs(p_sum - 1.0) > 1e-3:
+        raise ValueError(f"FAIL_CLOSED: Regime probabilities must sum to 1.0 (got {p_sum:.6f}).")
+
+
 class ProbabilisticRegimeEngine:
     """Computes soft probability distribution across the 6 market regimes."""
 
@@ -70,16 +84,10 @@ class ProbabilisticRegimeEngine:
         for probs, actual in zip(predicted, realized_regimes):
             if actual not in REGIMES:
                 raise ValueError(f"FAIL_CLOSED: Unknown realized regime {actual!r}.")
-            p_sum = 0.0
+            _validate_probability_distribution(probs)
             for r in REGIMES:
-                val = probs.get(r, 0.0)
-                if val is None or not math.isfinite(float(val)) or float(val) < 0.0 or float(val) > 1.0:
-                    raise ValueError(f"FAIL_CLOSED: Invalid probability for {r}: {val!r}")
-                p_sum += float(val)
                 y = 1.0 if r == actual else 0.0
-                total_err += (float(val) - y) ** 2
-            if abs(p_sum - 1.0) > 1e-3:
-                raise ValueError(f"FAIL_CLOSED: Regime probabilities must sum to 1.0 (got {p_sum:.6f}).")
+                total_err += (float(probs.get(r, 0.0)) - y) ** 2
         return round(total_err / len(predicted), 6)
 
 
@@ -115,30 +123,47 @@ class RegimeTransitionController:
         }
 
     def load_dict(self, data: Dict[str, object]) -> None:
-        self.smoothed = dict(data["smoothed"]) if data.get("smoothed") else None
-        self.dominant_regime = str(data["dominant_regime"]) if data.get("dominant_regime") else None
-        self.bars_in_regime = int(data.get("bars_in_regime", 0) or 0)
+        if not isinstance(data, dict):
+            raise ValueError("FAIL_CLOSED: Corrupt regime controller state (not a dict).")
+        smoothed = data.get("smoothed")
+        if smoothed is not None:
+            _validate_probability_distribution(smoothed)  # type: ignore[arg-type]
+        dom = data.get("dominant_regime")
+        if dom is not None and dom not in REGIMES:
+            raise ValueError(f"FAIL_CLOSED: Invalid persisted dominant_regime {dom!r}.")
+        bars = int(data.get("bars_in_regime", 0) or 0)
+        if bars < 0:
+            raise ValueError(f"FAIL_CLOSED: Negative bars_in_regime {bars}.")
+        self.smoothed = dict(smoothed) if smoothed else None  # type: ignore[arg-type]
+        self.dominant_regime = str(dom) if dom else None
+        self.bars_in_regime = bars
 
     def _load(self) -> None:
         import json
         import os
+        from trading_system.app.bots.recovery_integrity import _file_lock
         if self.state_file and os.path.exists(self.state_file) and os.path.getsize(self.state_file) > 0:
-            with open(self.state_file, "r", encoding="utf-8") as f:
-                self.load_dict(json.load(f))
+            with _file_lock(self.state_file):
+                with open(self.state_file, "r", encoding="utf-8") as f:
+                    self.load_dict(json.load(f))
 
     def _save(self) -> None:
         import json
         import os
+        from trading_system.app.bots.recovery_integrity import _file_lock
         if self.state_file:
             os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
-            tmp = f"{self.state_file}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.to_dict(), f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.state_file)
+            with _file_lock(self.state_file) as lease:
+                tmp = f"{self.state_file}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.to_dict(), f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                with lease.atomic_write_guard():
+                    os.replace(tmp, self.state_file)
 
     def update(self, raw_probs: Dict[str, float]) -> Tuple[Dict[str, float], str]:
+        _validate_probability_distribution(raw_probs)
         if self.smoothed is None:
             self.smoothed = dict(raw_probs)
             self.dominant_regime = max(self.smoothed, key=self.smoothed.get)

@@ -248,8 +248,12 @@ class PurgedWalkForwardValidator:
             if best_params is None:
                 raise RuntimeError(f"FAIL_CLOSED: No valid parameter set on train window {w_idx}.")
             oos_rets = evaluate_window_fn(oos_idx, best_params).dropna().astype(float)
-            if len(oos_rets) > 0 and (oos_rets.index.min() < oos_idx.min() or oos_rets.index.max() >= self.holdout_start):
-                raise RuntimeError("FAIL_CLOSED: OOS evaluation leaked outside OOS window or into holdout.")
+            if oos_rets.index.has_duplicates:
+                raise RuntimeError(f"FAIL_CLOSED: Duplicate timestamps in OOS window {w_idx}.")
+            if not oos_rets.index.equals(oos_idx):
+                raise RuntimeError(f"FAIL_CLOSED: Incomplete or mismatched OOS coverage in window {w_idx}.")
+            if oos_rets.index.max() >= self.holdout_start:
+                raise RuntimeError("FAIL_CLOSED: OOS evaluation leaked into holdout.")
             oos_segments.append(oos_rets)
             windows.append(
                 {
@@ -264,6 +268,8 @@ class PurgedWalkForwardValidator:
             )
 
         combined_oos = pd.concat(oos_segments).sort_index()
+        if combined_oos.index.has_duplicates:
+            raise RuntimeError("FAIL_CLOSED: Overlapping OOS timestamps across walk-forward windows.")
         return {"oos_returns": combined_oos, "windows": windows}
 
 

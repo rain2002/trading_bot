@@ -173,6 +173,7 @@ def audit_execution_quality(
     weighted_slip_num = 0.0
     weighted_slip_den = 0.0
     missing_ref = False
+    missing_qty = False
     for o in executed_orders:
         oid = o.get("order_id")
         ref = intended_prices.get(oid) if intended_prices else None
@@ -180,13 +181,18 @@ def audit_execution_quality(
         if not (_is_finite_num(ref) and float(ref) > 0 and _is_finite_num(fill_px) and float(fill_px) > 0):
             missing_ref = True
             break
-        qty = abs(float(o.get("cumulative_filled_quantity", o.get("filled_quantity", 1.0)) or 1.0))
+        raw_qty = o.get("cumulative_filled_quantity", o.get("filled_quantity"))
+        if not _is_finite_num(raw_qty) or abs(float(raw_qty)) <= 0:
+            missing_qty = True
+            break
+        qty = abs(float(raw_qty))
         notional = qty * float(ref)
         slip_bps = abs(float(fill_px) - float(ref)) / float(ref) * 10000.0
         weighted_slip_num += notional * slip_bps
         weighted_slip_den += notional
 
-    if executed_orders and (missing_ref or weighted_slip_den <= 0):
+    if executed_orders and (missing_ref or missing_qty or weighted_slip_den <= 0):
+        reason = "MISSING_OR_INVALID_FILL_QUANTITY" if missing_qty else "INCOMPLETE_INTENDED_PRICES"
         return {
             "total_orders": total,
             "full_fills": full_fills,
@@ -199,7 +205,7 @@ def audit_execution_quality(
             "rejection_rate": round(rej_rate, 4),
             "avg_slippage_bps": None,
             "healthy": False,
-            "reason": "INCOMPLETE_INTENDED_PRICES",
+            "reason": reason,
         }
 
     avg_slip = (weighted_slip_num / weighted_slip_den) if weighted_slip_den > 0 else 0.0
@@ -251,6 +257,7 @@ class LiveReadinessResult:
     ready: bool
     mode: str  # "PAPER_ONLY" or "LIVE_ELIGIBLE"
     blockers: List[str] = field(default_factory=list)
+    evaluated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
 def _is_finite_num(val: Any) -> bool:
@@ -330,8 +337,9 @@ def enforce_execution_mode_gate(
     execution_mode: str,
     readiness_result: Optional[LiveReadinessResult] = None,
     has_live_broker: bool = False,
+    max_readiness_age_seconds: float = 3600.0,
 ) -> None:
-    """Enforces LiveReadinessGate & broker-adapter separation at every order-submission path."""
+    """Enforces fresh LiveReadinessGate & broker-adapter separation at every order-submission path."""
     mode = str(execution_mode or "").upper()
     if mode in ("PAPER", "PAPER_ONLY"):
         return
@@ -340,10 +348,19 @@ def enforce_execution_mode_gate(
     if readiness_result is None or not readiness_result.ready or readiness_result.mode != "LIVE_ELIGIBLE":
         reasons = readiness_result.blockers if readiness_result else ["NO_READINESS_RESULT"]
         raise RuntimeError(f"FAIL_CLOSED: Live order submission blocked by LiveReadinessGate: {reasons}")
+    try:
+        ev_dt = datetime.fromisoformat(str(readiness_result.evaluated_at))
+        if ev_dt.tzinfo is None:
+            ev_dt = ev_dt.replace(tzinfo=timezone.utc)
+        age_s = (datetime.now(timezone.utc) - ev_dt).total_seconds()
+    except Exception as exc:
+        raise RuntimeError(f"FAIL_CLOSED: Invalid LiveReadinessResult.evaluated_at: {exc}") from exc
+    if age_s < -60.0 or age_s > max_readiness_age_seconds:
+        raise RuntimeError(f"FAIL_CLOSED: Stale LiveReadinessResult (age={age_s:.1f}s > {max_readiness_age_seconds}s).")
 
 
 class CapitalRampLedger:
-    """Durable JSON-backed sequential capital-ramp stage tracker."""
+    """Durable JSON-backed sequential capital-ramp tracker requiring stage-specific clean days."""
 
     def __init__(self, state_file: str):
         self.state_file = state_file
@@ -352,10 +369,16 @@ class CapitalRampLedger:
     def _load(self) -> Dict[str, Any]:
         import json
         import os
-        if os.path.exists(self.state_file):
+        if os.path.exists(self.state_file) and os.path.getsize(self.state_file) > 0:
             with open(self.state_file, "r", encoding="utf-8") as f:
                 return json.load(f)
-        return {"current_stage": "STAGE_0_PAPER", "capital_pct": 0.0, "clean_days": 0, "history": []}
+        return {
+            "current_stage": "STAGE_0_PAPER",
+            "capital_pct": 0.0,
+            "stage_clean_days": 0,
+            "stage_entered_at": datetime.now(timezone.utc).isoformat(),
+            "history": [],
+        }
 
     def _save(self) -> None:
         import json
@@ -368,18 +391,35 @@ class CapitalRampLedger:
             os.fsync(f.fileno())
         os.replace(tmp, self.state_file)
 
-    def advance(self, clean_live_days: int, readiness: LiveReadinessResult) -> Tuple[str, float]:
+    def advance(self, additional_clean_days: int, readiness: LiveReadinessResult) -> Tuple[str, float]:
+        """
+        Accumulates `additional_clean_days` toward the *current* stage's requirement.
+        On promotion, resets `stage_clean_days = 0` so each stage must earn its own period.
+        """
         prev = self.state["current_stage"]
-        nxt_stage, nxt_pct = compute_next_capital_stage(prev, clean_live_days, readiness)
-        self.state["current_stage"] = nxt_stage
-        self.state["capital_pct"] = nxt_pct
-        self.state["clean_days"] = int(clean_live_days) if _is_finite_num(clean_live_days) else 0
+        if not readiness.ready or not _is_finite_num(additional_clean_days) or int(additional_clean_days) < 0:
+            self.state["current_stage"] = "STAGE_0_PAPER"
+            self.state["capital_pct"] = 0.0
+            self.state["stage_clean_days"] = 0
+            nxt_stage, nxt_pct = "STAGE_0_PAPER", 0.0
+        else:
+            accum = int(self.state.get("stage_clean_days", 0)) + int(additional_clean_days)
+            nxt_stage, nxt_pct = compute_next_capital_stage(prev, accum, readiness)
+            self.state["current_stage"] = nxt_stage
+            self.state["capital_pct"] = nxt_pct
+            if nxt_stage != prev:
+                self.state["stage_clean_days"] = 0
+                self.state["stage_entered_at"] = datetime.now(timezone.utc).isoformat()
+            else:
+                self.state["stage_clean_days"] = accum
+
         self.state["history"].append(
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "from_stage": prev,
                 "to_stage": nxt_stage,
                 "capital_pct": nxt_pct,
+                "stage_clean_days": self.state["stage_clean_days"],
                 "ready": readiness.ready,
             }
         )

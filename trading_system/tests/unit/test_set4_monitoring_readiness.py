@@ -9,6 +9,7 @@ from trading_system.app.monitoring.readiness import (
     compare_paper_vs_backtest,
     compute_next_capital_stage,
     detect_strategy_degradation,
+    enforce_execution_mode_gate,
     evaluate_live_readiness_gate,
     generate_research_approval_report,
     run_kill_switch_drill,
@@ -33,8 +34,8 @@ def test_task19_and_task20_paper_vs_bt_and_degradation():
 
 def test_task21_and_task22_execution_audit_and_approval_report():
     orders = [
-        {"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.10},
-        {"order_id": "o2", "status": "FILLED", "avg_fill_price": 100.05},
+        {"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.10, "filled_quantity": 10.0},
+        {"order_id": "o2", "status": "FILLED", "avg_fill_price": 100.05, "filled_quantity": 10.0},
     ]
     intended = {"o1": 100.0, "o2": 100.0}
     rep = audit_execution_quality(orders, intended)
@@ -114,17 +115,32 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert nan_gate.ready is False
     assert nan_gate.mode == "PAPER_ONLY"
 
-    # Execution audit fails closed on empty orders, missing intended prices, partial-missing prices, or outstanding orders
+    # Execution audit fails closed on empty orders, missing intended prices, partial-missing prices,
+    # missing/non-positive fill quantities, or outstanding orders
     assert audit_execution_quality([])["healthy"] is False
     assert audit_execution_quality([{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0}])["healthy"] is False
     assert audit_execution_quality(
-        [{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0}, {"order_id": "o2", "status": "FILLED", "avg_fill_price": 100.0}],
+        [{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0, "filled_quantity": 10.0}, {"order_id": "o2", "status": "FILLED", "avg_fill_price": 100.0, "filled_quantity": 10.0}],
         intended_prices={"o1": 100.0},
     )["healthy"] is False
     assert audit_execution_quality(
-        [{"order_id": "o1", "status": "PARTIAL_FILL", "avg_fill_price": 100.0, "remaining_quantity": 5.0}],
+        [{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0}],
+        intended_prices={"o1": 100.0},
+    )["reason"] == "MISSING_OR_INVALID_FILL_QUANTITY"
+    assert audit_execution_quality(
+        [{"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.0, "filled_quantity": 0.0}],
+        intended_prices={"o1": 100.0},
+    )["reason"] == "MISSING_OR_INVALID_FILL_QUANTITY"
+    assert audit_execution_quality(
+        [{"order_id": "o1", "status": "PARTIAL_FILL", "avg_fill_price": 100.0, "filled_quantity": 5.0, "remaining_quantity": 5.0}],
         intended_prices={"o1": 100.0},
     )["healthy"] is False
+
+    # Stale LiveReadinessResult must fail closed in enforce_execution_mode_gate
+    from dataclasses import replace
+    stale_ready = replace(ready, evaluated_at="2020-01-01T00:00:00Z")
+    with pytest.raises(RuntimeError, match="Stale LiveReadinessResult"):
+        enforce_execution_mode_gate("LIVE", stale_ready, has_live_broker=True)
 
     # Non-boolean inputs must fail closed in readiness gate
     non_bool_gate = evaluate_live_readiness_gate(
@@ -141,13 +157,17 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert non_bool_gate.ready is False
     assert any("INVALID_BOOLEAN_INPUT" in b for b in non_bool_gate.blockers)
 
-    # Durable CapitalRampLedger sequential progression
+    # Durable CapitalRampLedger sequential progression with stage-specific clean-day reset
     from trading_system.app.monitoring.readiness import CapitalRampLedger
     ramp = CapitalRampLedger(str(tmp_path / "ramp.json"))
-    assert ramp.advance(35, ready) == ("STAGE_1_10PCT", 0.10)
+    assert ramp.advance(14, ready) == ("STAGE_1_10PCT", 0.10)
+    assert ramp.state["stage_clean_days"] == 0
     ramp2 = CapitalRampLedger(str(tmp_path / "ramp.json"))
     assert ramp2.state["current_stage"] == "STAGE_1_10PCT"
-    assert ramp2.advance(35, ready) == ("STAGE_2_25PCT", 0.25)
+    assert ramp2.advance(10, ready) == ("STAGE_1_10PCT", 0.10)
+    assert ramp2.state["stage_clean_days"] == 10
+    assert ramp2.advance(20, ready) == ("STAGE_2_25PCT", 0.25)
+    assert ramp2.state["stage_clean_days"] == 0
 
     # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))
@@ -157,4 +177,20 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert drill["is_halted"] is True
     assert cro.state["high_water_mark"] == orig_hwm
     assert cro.state.get("emergency_halt_active", False) is False
+
+
+def test_bond_cash_runner_blocks_live_mode_fail_closed(tmp_path):
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+
+    runner = BondCashPaperRunner(
+        state_file=str(tmp_path / "bond_state.json"),
+        trades_file=str(tmp_path / "bond_trades.csv"),
+        equity_log_file=str(tmp_path / "bond_equity.csv"),
+        execution_mode="LIVE",
+        readiness_result=None,
+    )
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+        runner.run_daily_cycle()
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+        runner.process_open_partial_orders(100.0, "2026-12-16")
 

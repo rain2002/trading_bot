@@ -129,3 +129,16 @@ def test_set3_hardening_dwell_short_fallback_and_brier():
         os.unlink(tf.name)
 
 
+def test_set3_regime_controller_rejects_invalid_probs_and_corrupt_state(tmp_path):
+    ctrl = RegimeTransitionController()
+    bad_probs = {r: 0.5 for r in REGIMES}  # sums to 2.5
+    with pytest.raises(ValueError, match="must sum to 1.0"):
+        ctrl.update(bad_probs)
+
+    corrupt_path = tmp_path / "corrupt_regime.json"
+    corrupt_path.write_text('{"dominant_regime": "INVALID_REGIME", "bars_in_regime": 0}', encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        RegimeTransitionController(state_file=str(corrupt_path))
+
+
+

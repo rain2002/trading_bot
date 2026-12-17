@@ -1424,7 +1424,7 @@ def test_set1212_atomic_write_guard_blocks_stolen_lease_and_ambiguous_legacy(tmp
         finally:
             conn.close()
 
-        with pytest.raises(RuntimeError, match="Lock fencing token lost in lease DB"):
+        with pytest.raises(RuntimeError, match="Lock fencing token missing or lost in lease DB"):
             with lease.atomic_write_guard():
                 pass
 
@@ -1439,6 +1439,24 @@ def test_set1212_atomic_write_guard_blocks_stolen_lease_and_ambiguous_legacy(tmp
     ]
     with pytest.raises(RuntimeError, match="Ambiguous legacy cash-event match"):
         _reconcile_cash_events_1to1(events, csv_rows)
+
+
+def test_set1_missing_lease_row_fails_closed(tmp_path):
+    from trading_system.app.bots.recovery_integrity import _file_lock
+
+    target = str(tmp_path / "missing_row.csv")
+    with _file_lock(target, timeout_s=1.0, stale_after_s=0.2) as lease:
+        conn = lease._connect_lease_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("DELETE FROM lock_leases WHERE resource = ?", (target,))
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+
+        with pytest.raises(RuntimeError, match="Lock fencing token missing or lost in lease DB"):
+            lease.assert_valid()
+
 
 
 

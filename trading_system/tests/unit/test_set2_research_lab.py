@@ -182,3 +182,46 @@ def test_task8_and_task11_full_wfa_loop_dsr_and_block_bootstrap():
         evaluate_net_robustness(base_rets, order_costs=partial_costs, mc_paths=50)
 
 
+def test_set2_wfa_completeness_and_dsr_reference_check():
+    from scipy.stats import norm
+    from trading_system.app.research.research_lab import (
+        PurgedWalkForwardValidator,
+        compute_deflated_sharpe_ratio,
+    )
+
+    dates = pd.bdate_range("2022-01-03", periods=160)
+    rets_base = pd.Series(np.linspace(-0.0005, 0.0012, len(dates)), index=dates)
+
+    def incomplete_eval(idx: pd.DatetimeIndex, _params: dict) -> pd.Series:
+        # Deliberately drop the last OOS row when evaluating OOS window -> must fail closed
+        if len(idx) == 20:
+            return rets_base.loc[idx[:-1]]
+        return rets_base.loc[idx]
+
+    wfa = PurgedWalkForwardValidator(holdout_start=pd.Timestamp("2024-06-01"), embargo_days=5)
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: Incomplete or mismatched OOS coverage"):
+        wfa.run_walk_forward_backtest(
+            dates,
+            [{"k": 1}],
+            incomplete_eval,
+            train_bars=60,
+            oos_bars=20,
+        )
+
+    # Independent reference check against Bailey & Lopez de Prado (2014) DSR formula (daily Sharpe units)
+    rng = np.random.default_rng(7)
+    rets = pd.Series(rng.normal(0.0008, 0.01, size=252), index=pd.bdate_range("2023-01-02", periods=252))
+    trial_count = 25
+    sr_daily = float(rets.mean() / rets.std(ddof=1))
+    gamma = 0.5772156649015329
+    z1 = norm.ppf(1.0 - 1.0 / trial_count)
+    z2 = norm.ppf(1.0 - 1.0 / (trial_count * np.e))
+    sr0 = ((1.0 - gamma) * z1 + gamma * z2) / np.sqrt(len(rets))
+    skew = float(rets.skew())
+    kurt = float(rets.kurt() + 3.0)
+    denom_sq = 1.0 - skew * sr_daily + ((kurt - 1.0) / 4.0) * (sr_daily ** 2)
+    ref_dsr = float(norm.cdf(((sr_daily - sr0) * np.sqrt(len(rets) - 1.0)) / np.sqrt(denom_sq)))
+    assert compute_deflated_sharpe_ratio(rets, trial_count=trial_count) == pytest.approx(ref_dsr, rel=1e-6, abs=1e-6)
+
+
+
