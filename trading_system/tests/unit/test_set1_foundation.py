@@ -580,3 +580,105 @@ def test_set123_crash_recovery_after_journal_commit(tmp_path):
     assert runner2.state["cash"] == pytest.approx(cash_settled)
     assert runner2.state["positions"] == positions_settled
 
+
+def test_set124_missing_journal_recovery_and_fail_closed(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    state_f = tmp_path / "etf_state.json"
+    trades_f = tmp_path / "etf_trades.csv"
+    eq_f = tmp_path / "etf_eq.csv"
+    db_f = tmp_path / "etf_gold_orders.db"
+
+    runner1 = ETFGoldsPaperRunner(state_file=str(state_f), trades_file=str(trades_f), equity_log_file=str(eq_f))
+    quotes = {"GOLDBEES.NS": 100.0, "MON100.NS": 200.0, "NIFTYBEES.NS": 250.0, "MID150BEES.NS": 200.0, "LTGILTBEES.NS": 30.0}
+    inav = {"MON100.NS": (200.0, datetime.now(timezone.utc))}
+    runner1.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=1.0)
+    assert db_f.exists()
+
+    # 1. Delete SQLite journal while state.json + trades.csv exist -> reconstructs cleanly
+    db_f.unlink()
+    runner_reconstructed = ETFGoldsPaperRunner(state_file=str(state_f), trades_file=str(trades_f), equity_log_file=str(eq_f))
+    assert runner_reconstructed.order_journal.has_orders() is True
+
+    # 2. Delete BOTH SQLite journal AND trades.csv while state.json has positions -> fails closed
+    db_f.unlink()
+    trades_f.unlink()
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: SQLite order journal is missing/empty"):
+        ETFGoldsPaperRunner(state_file=str(state_f), trades_file=str(trades_f), equity_log_file=str(eq_f))
+
+
+def test_set124_pending_partial_order_reauthorization_guards(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    etf = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    etf.order_journal.max_fill_ratio = 0.5
+    now_dt = datetime.now(timezone.utc)
+
+    receipt = etf.order_journal.submit_order({
+        "client_order_id": "ETF-REAUTH-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 100,
+        "price_hint": 100.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    etf._apply_order_fill("GOLDBEES.NS", "BUY", receipt, now_dt, is_incremental=False)
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 50
+
+    # 1. Halted CRO blocks progression
+    assert etf.process_open_partial_orders({"GOLDBEES.NS": 100.0}, now_dt, cro_can_enter=False, cro_exposure_scale=1.0) == 0
+    assert etf.process_open_partial_orders({"GOLDBEES.NS": 100.0}, now_dt, cro_can_enter=True, cro_exposure_scale=0.0) == 0
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 50
+
+    # 2. Insufficient cash blocks progression
+    saved_cash = etf.state["cash"]
+    etf.state["cash"] = 10.0
+    assert etf.process_open_partial_orders({"GOLDBEES.NS": 100.0}, now_dt, cro_can_enter=True, cro_exposure_scale=1.0) == 0
+    etf.state["cash"] = saved_cash
+
+    # 3. Stale order (> max_order_age_hours) is cancelled rather than filled
+    stale_now = now_dt + timedelta(hours=48)
+    assert etf.process_open_partial_orders({"GOLDBEES.NS": 100.0}, stale_now, max_order_age_hours=36.0) == 0
+    assert etf.order_journal.get_order_status("ETF-REAUTH-1")["status"] == "CANCELLED"
+
+
+def test_set124_fill_id_level_idempotency(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    etf = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "etf_state.json"),
+        trades_file=str(tmp_path / "etf_trades.csv"),
+        equity_log_file=str(tmp_path / "etf_eq.csv"),
+    )
+    etf.order_journal.max_fill_ratio = 0.5
+    now_dt = datetime.now(timezone.utc)
+
+    r1 = etf.order_journal.submit_order({
+        "client_order_id": "ETF-FILLID-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 20,
+        "price_hint": 100.0,
+        "fee_bps": 10.0,
+        "flat_fee": 0.0,
+    })
+    assert r1["fill_id"] == "ETF-FILLID-1#fill-1"
+    assert etf._apply_order_fill("GOLDBEES.NS", "BUY", r1, now_dt, is_incremental=False) == 10
+    assert "ETF-FILLID-1#fill-1" in etf.state["applied_fill_ids"]
+
+    # Even if applied_order_fills were cleared, applied_fill_ids still blocks duplicate application
+    etf.state["applied_order_fills"].clear()
+    assert etf._apply_order_fill("GOLDBEES.NS", "BUY", r1, now_dt, is_incremental=False) == 0
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 10
+
+    # Incremental fill gets #fill-2 and applies the remaining 10 shares
+    assert etf.process_open_partial_orders({"GOLDBEES.NS": 105.0}, now_dt) == 1
+    assert "ETF-FILLID-1#fill-2" in etf.state["applied_fill_ids"]
+    assert etf.state["positions"]["GOLDBEES.NS"]["shares"] == 20
+    fills = etf.order_journal.get_order_fills("ETF-FILLID-1")
+    assert len(fills) == 2
+
+

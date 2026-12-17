@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import hashlib
 import os
 import sqlite3
@@ -49,6 +50,14 @@ class PaperExecutionAdapter(ExecutionAdapter):
 
         self._init_db()
 
+    @contextmanager
+    def _conn_ctx(self):
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.journal_path, timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
@@ -57,7 +66,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._conn_ctx() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             conn.execute(
                 """
@@ -71,7 +80,25 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     avg_fill_price REAL NOT NULL,
                     total_fees REAL NOT NULL,
                     status TEXT NOT NULL,
-                    reason TEXT
+                    reason TEXT,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                """
+            )
+            cols = [r["name"] for r in conn.execute("PRAGMA table_info(paper_orders);").fetchall()]
+            if "created_at" not in cols:
+                conn.execute("ALTER TABLE paper_orders ADD COLUMN created_at TEXT;")
+                conn.execute("UPDATE paper_orders SET created_at = datetime('now') WHERE created_at IS NULL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_fills (
+                    fill_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    fill_qty REAL NOT NULL,
+                    fill_price REAL NOT NULL,
+                    fill_fees REAL NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );
                 """
             )
@@ -104,6 +131,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
             "fill_price": row["avg_fill_price"],
             "total_fees": row["total_fees"],
             "fees": row["total_fees"],
+            "created_at": row["created_at"] if "created_at" in row.keys() else None,
         }
         if row["reason"]:
             rec["reason"] = row["reason"]
@@ -114,6 +142,17 @@ class PaperExecutionAdapter(ExecutionAdapter):
         if quantity > 0:
             return round(intended_price * (1.0 + total_cost_factor), 4)
         return round(intended_price * (1.0 - total_cost_factor), 4)
+
+    @staticmethod
+    def _attach_fill_id(conn: sqlite3.Connection, rec: Dict[str, Any]) -> Dict[str, Any]:
+        fill_row = conn.execute(
+            "SELECT fill_id FROM paper_fills WHERE order_id = ? ORDER BY rowid DESC LIMIT 1",
+            (rec["order_id"],),
+        ).fetchone()
+        if fill_row is not None:
+            rec["fill_id"] = fill_row["fill_id"]
+            rec["last_fill_id"] = fill_row["fill_id"]
+        return rec
 
     def submit_order(self, order: Any) -> Dict[str, Any]:
         """
@@ -126,7 +165,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         symbol = order.get("symbol")
         fingerprint = self._fingerprint(order)
 
-        with self._connect() as conn:
+        with self._conn_ctx() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 existing = conn.execute(
@@ -151,7 +190,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
                             "reason": "IDEMPOTENCY_CONFLICT",
                         }
                     conn.execute("COMMIT;")
-                    return self._row_to_receipt(existing)
+                    return self._attach_fill_id(conn, self._row_to_receipt(existing))
 
                 if intended_price is None or intended_price <= 0 or not quantity:
                     conn.execute(
@@ -213,9 +252,20 @@ class PaperExecutionAdapter(ExecutionAdapter):
                         None,
                     ),
                 )
+                fill_id = f"{client_order_id}#fill-1"
+                conn.execute(
+                    """
+                    INSERT INTO paper_fills (fill_id, order_id, symbol, fill_qty, fill_price, fill_fees)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (fill_id, client_order_id, str(symbol or ""), filled_qty, fill_price, order_fees),
+                )
                 row = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (client_order_id,)).fetchone()
                 conn.execute("COMMIT;")
-                return self._row_to_receipt(row)
+                rec = self._row_to_receipt(row)
+                rec["fill_id"] = fill_id
+                rec["last_fill_id"] = fill_id
+                return rec
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
@@ -229,7 +279,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         flat_fee: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Advances a PARTIAL_FILL order by filling remaining quantity (or a slice of it)."""
-        with self._connect() as conn:
+        with self._conn_ctx() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 row = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (order_id,)).fetchone()
@@ -269,12 +319,25 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     """,
                     (new_cum, new_rem, round(new_avg, 4), new_fees, new_status, order_id),
                 )
+                fill_count = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM paper_fills WHERE order_id = ?", (order_id,)
+                ).fetchone()["cnt"]
+                fill_id = f"{order_id}#fill-{int(fill_count) + 1}"
+                conn.execute(
+                    """
+                    INSERT INTO paper_fills (fill_id, order_id, symbol, fill_qty, fill_price, fill_fees)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (fill_id, order_id, str(row["symbol"] or ""), slice_qty, round(exec_price, 4), slice_fees),
+                )
                 updated = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (order_id,)).fetchone()
                 conn.execute("COMMIT;")
                 rec = self._row_to_receipt(updated)
                 rec["last_fill_price"] = round(exec_price, 4)
                 rec["last_fill_quantity"] = slice_qty
                 rec["last_fill_fees"] = slice_fees
+                rec["fill_id"] = fill_id
+                rec["last_fill_id"] = fill_id
                 return rec
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -282,21 +345,83 @@ class PaperExecutionAdapter(ExecutionAdapter):
 
     def get_open_partial_orders(self) -> List[Dict[str, Any]]:
         """Returns all orders currently in PARTIAL_FILL state for progression."""
-        with self._connect() as conn:
+        with self._conn_ctx() as conn:
             rows = conn.execute(
                 "SELECT * FROM paper_orders WHERE status = 'PARTIAL_FILL' ORDER BY rowid ASC"
             ).fetchall()
             return [self._row_to_receipt(r) for r in rows]
 
+    def has_orders(self) -> bool:
+        """Returns True if the SQLite journal contains at least one order record."""
+        with self._conn_ctx() as conn:
+            cnt = conn.execute("SELECT COUNT(*) AS cnt FROM paper_orders").fetchone()["cnt"]
+            return int(cnt) > 0
+
+    def get_order_fills(self, order_id: str) -> List[Dict[str, Any]]:
+        """Returns all individual fill events recorded for an order."""
+        with self._conn_ctx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM paper_fills WHERE order_id = ? ORDER BY rowid ASC", (order_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def reconstruct_from_trade_records(self, records: List[Dict[str, Any]], bot_prefix: str) -> List[Dict[str, Any]]:
+        """
+        Deterministically backfills missing SQLite order & fill history from historical trade CSV rows.
+        Returns list of reconstructed {order_id, fill_id, shares} dicts.
+        """
+        reconstructed: List[Dict[str, Any]] = []
+        with self._conn_ctx() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for idx, rec in enumerate(records):
+                    side = str(rec.get("side", "")).upper()
+                    shares = float(rec.get("shares", 0.0) or 0.0)
+                    if side not in ("BUY", "SELL") or shares <= 0:
+                        continue
+                    sym = str(rec.get("symbol", ""))
+                    px = float(rec.get("price", 0.0) or 0.0)
+                    fees = float(rec.get("fees_paid", rec.get("fees", 0.0)) or 0.0)
+                    ts_raw = str(rec.get("timestamp", ""))
+                    date_tag = ts_raw[:10].replace("-", "") if len(ts_raw) >= 10 else "HIST"
+                    signed_qty = shares if side == "BUY" else -shares
+                    order_id = f"{bot_prefix}-RECON-{date_tag}-{sym}-{side}-{int(round(shares))}-{idx}"
+                    fill_id = f"{order_id}#fill-1"
+                    fp = self._fingerprint({"symbol": sym, "quantity": signed_qty, "price_hint": px})
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO paper_orders (
+                            order_id, request_fingerprint, symbol, requested_quantity,
+                            cumulative_filled_quantity, remaining_quantity, avg_fill_price,
+                            total_fees, status, reason, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (order_id, fp, sym, signed_qty, signed_qty, 0.0, px, fees, "FILLED", "RECONSTRUCTED_FROM_TRADES", ts_raw or None),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO paper_fills (
+                            fill_id, order_id, symbol, fill_qty, fill_price, fill_fees, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (fill_id, order_id, sym, signed_qty, px, fees, ts_raw or None),
+                    )
+                    reconstructed.append({"order_id": order_id, "fill_id": fill_id, "shares": shares})
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return reconstructed
+
     def get_order_status(self, order_id: str) -> Optional[Dict[str, Any]]:
         """Returns persisted execution receipt for restart/retry recovery."""
-        with self._connect() as conn:
+        with self._conn_ctx() as conn:
             row = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (order_id,)).fetchone()
-            return self._row_to_receipt(row) if row is not None else None
+            return self._attach_fill_id(conn, self._row_to_receipt(row)) if row is not None else None
 
     def cancel_order(self, order_id: str) -> bool:
         """Cancels an unfilled/partial order if present and zeroes remaining quantity."""
-        with self._connect() as conn:
+        with self._conn_ctx() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 row = conn.execute("SELECT * FROM paper_orders WHERE order_id = ?", (order_id,)).fetchone()

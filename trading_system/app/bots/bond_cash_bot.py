@@ -236,6 +236,29 @@ class BondCashPaperRunner:
         self.initial_capital = float(initial_capital)
         self.strategy = strategy or BondCashB0Strategy()
         self.state = self._load_state()
+        self._ensure_journal_integrity()
+
+    def _ensure_journal_integrity(self) -> None:
+        """Recovers missing SQLite journal from trade log or fails closed if history cannot be verified."""
+        if self.order_journal.has_orders():
+            return
+        if os.path.exists(self.trades_file) and os.path.getsize(self.trades_file) > 0:
+            df = pd.read_csv(self.trades_file)
+            records = df.to_dict(orient="records")
+            reconstructed = self.order_journal.reconstruct_from_trade_records(records, bot_prefix="BOND")
+            if reconstructed:
+                applied_map = self.state.setdefault("applied_order_fills", {})
+                applied_fills = self.state.setdefault("applied_fill_ids", [])
+                for item in reconstructed:
+                    applied_map[item["order_id"]] = item["shares"]
+                    if item["fill_id"] not in applied_fills:
+                        applied_fills.append(item["fill_id"])
+                logger.warning(f"Reconstructed {len(reconstructed)} historical orders into SQLite journal from {self.trades_file}.")
+                return
+        if self.state.get("positions"):
+            raise RuntimeError(
+                "FAIL_CLOSED: SQLite order journal is missing/empty while Bond/Cash portfolio state has active positions."
+            )
 
     def _load_state(self) -> Dict[str, Any]:
         if os.path.exists(self.state_file):
@@ -594,7 +617,7 @@ class BondCashPaperRunner:
                 self.state["positions"][sym]["last_price"] = quotes[sym]
 
         now_dt = datetime.now(timezone.utc)
-        self.process_open_partial_orders(quotes, now_dt)
+        self.process_open_partial_orders(quotes, now_dt, current_scale=current_scale)
 
         holdings_value = sum(
             pos["shares"] * quotes[sym]
@@ -706,10 +729,17 @@ class BondCashPaperRunner:
     ) -> int:
         """Applies only the un-applied fill delta from a journal receipt to portfolio state."""
         order_id = str(receipt["order_id"])
+        fill_id = receipt.get("last_fill_id") or receipt.get("fill_id")
+        applied_fills = self.state.setdefault("applied_fill_ids", [])
+        if fill_id and fill_id in applied_fills:
+            return 0
         applied_map = self.state.setdefault("applied_order_fills", {})
         already_applied = float(applied_map.get(order_id, 0.0))
-        cum_filled = abs(float(receipt.get("cumulative_filled_quantity", receipt.get("filled_quantity", 0.0))))
-        delta_sh = int(round(cum_filled - already_applied))
+        if is_incremental and "last_fill_quantity" in receipt:
+            delta_sh = int(round(abs(float(receipt["last_fill_quantity"]))))
+        else:
+            cum_filled = abs(float(receipt.get("cumulative_filled_quantity", receipt.get("filled_quantity", 0.0))))
+            delta_sh = int(round(cum_filled - already_applied))
         if delta_sh <= 0:
             return 0
 
@@ -744,6 +774,8 @@ class BondCashPaperRunner:
             if pos["shares"] <= 0:
                 del self.state["positions"][sym]
             applied_map[order_id] = already_applied + sell_sh
+            if fill_id and fill_id not in applied_fills:
+                applied_fills.append(fill_id)
             return sell_sh
 
         filled_val = delta_sh * fill_px
@@ -775,28 +807,64 @@ class BondCashPaperRunner:
         if trades_executed is not None:
             trades_executed.append(f"BUY {delta_sh} {sym} @ {fill_px:.2f}")
         applied_map[order_id] = already_applied + delta_sh
+        if fill_id and fill_id not in applied_fills:
+            applied_fills.append(fill_id)
         return delta_sh
 
     def process_open_partial_orders(
         self,
         quotes: Dict[str, float],
         now_dt: datetime,
+        current_scale: float = 1.0,
+        max_order_age_hours: float = 36.0,
         fill_qty: Optional[float] = None,
     ) -> int:
-        """Advances any open PARTIAL_FILL orders in SQLite and applies incremental fills."""
+        """Reauthorizes and advances open PARTIAL_FILL orders in SQLite; cancels stale ones."""
         progressed = 0
         for order in self.order_journal.get_open_partial_orders():
+            order_id = order["order_id"]
             sym = order["symbol"]
+
+            created_raw = order.get("created_at")
+            if created_raw:
+                try:
+                    created_dt = datetime.fromisoformat(str(created_raw).replace(" ", "T"))
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=timezone.utc)
+                    age_hours = (now_dt - created_dt).total_seconds() / 3600.0
+                    if age_hours > max_order_age_hours:
+                        self.order_journal.cancel_order(order_id)
+                        logger.warning(f"[STALE ORDER CANCELLED] {order_id} ({sym}) age={age_hours:.1f}h > {max_order_age_hours}h")
+                        continue
+                except Exception:
+                    pass
+
             if sym not in quotes or quotes[sym] <= 0:
                 continue
+
             side = "BUY" if float(order["requested_quantity"]) > 0 else "SELL"
-            fee_bps = (
-                SLIPPAGE_BPS + STAMP_DUTY_BUY_BPS + EXCHANGE_FEES_BPS
-                if side == "BUY"
-                else SLIPPAGE_BPS + EXCHANGE_FEES_BPS
-            )
+            rem_sh = abs(float(order.get("remaining_quantity", 0.0)))
+            if fill_qty is not None:
+                rem_sh = min(rem_sh, abs(float(fill_qty)))
+
+            if side == "BUY":
+                if current_scale <= 0.0 and sym == "LTGILTBEES.NS":
+                    logger.warning(f"[REAUTH BLOCKED: DURATION_SCALE=0] Skipping remaining BUY {order_id} ({sym})")
+                    continue
+                fee_bps = SLIPPAGE_BPS + STAMP_DUTY_BUY_BPS + EXCHANGE_FEES_BPS
+                est_cost = rem_sh * quotes[sym] * (1.0 + fee_bps / 10000.0)
+                if self.state["cash"] < est_cost:
+                    logger.warning(f"[REAUTH BLOCKED: INSUFFICIENT_CASH] {order_id} needs {est_cost:.2f}, cash={self.state['cash']:.2f}")
+                    continue
+            else:
+                held = self.state["positions"].get(sym, {}).get("shares", 0)
+                if held <= 0:
+                    self.order_journal.cancel_order(order_id)
+                    continue
+                fee_bps = SLIPPAGE_BPS + EXCHANGE_FEES_BPS
+
             receipt = self.order_journal.fill_remaining(
-                order["order_id"],
+                order_id,
                 fill_qty=fill_qty,
                 price_hint=float(quotes[sym]),
                 fee_bps=fee_bps,
