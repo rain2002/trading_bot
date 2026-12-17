@@ -335,21 +335,58 @@ def evaluate_live_readiness_gate(
 
 def build_authoritative_risk_snapshot(
     manager_path: Optional[str] = None,
-    worst_reconciliation_gap_pct: float = 0.0,
-    execution_healthy: bool = True,
+    ledger_csv_path: Optional[str] = None,
+    order_journal_db_path: Optional[str] = None,
+    worst_reconciliation_gap_pct: Optional[float] = None,
+    execution_healthy: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Reads fresh CRO & manager authorization from disk at submission time."""
+    """
+    Reads fresh CRO authorization, reconciliation gap, and execution health from
+    persisted operational records on disk. Missing operational evidence fails closed.
+    """
+    import os
+    import sqlite3
     from trading_system.app.risk.cro import read_pretrade_cro_authorization
 
     auth = read_pretrade_cro_authorization(manager_path=manager_path)
+
+    derived_gap = worst_reconciliation_gap_pct
+    if derived_gap is None and ledger_csv_path:
+        if os.path.exists(ledger_csv_path) and os.path.getsize(ledger_csv_path) > 0:
+            try:
+                ldf = pd.read_csv(ledger_csv_path)
+                if not ldf.empty and "reconciliation_gap_pct" in ldf.columns and pd.notna(ldf["reconciliation_gap_pct"].iloc[-1]):
+                    derived_gap = float(ldf["reconciliation_gap_pct"].iloc[-1])
+            except Exception:
+                derived_gap = None
+
+    derived_exec_healthy = execution_healthy
+    if derived_exec_healthy is None and order_journal_db_path:
+        if os.path.exists(order_journal_db_path) and os.path.getsize(order_journal_db_path) > 0:
+            try:
+                conn = sqlite3.connect(order_journal_db_path)
+                try:
+                    rows = conn.execute("SELECT status, remaining_quantity FROM paper_orders").fetchall()
+                finally:
+                    conn.close()
+                if rows:
+                    has_bad = any(str(r[0]).upper() == "REJECTED" or (r[1] is not None and float(r[1]) > 0.0 and str(r[0]).upper() != "CANCELLED") for r in rows)
+                    derived_exec_healthy = not has_bad
+                else:
+                    derived_exec_healthy = False
+            except Exception:
+                derived_exec_healthy = False
+        else:
+            derived_exec_healthy = False
+
     return {
         "snapshot_timestamp": datetime.now(timezone.utc).isoformat(),
         "cro_is_halted": not bool(auth.get("authorized", False)),
         "cro_throttle_level": auth.get("throttle_level", "UNKNOWN"),
         "cro_exposure_scale_factor": float(auth.get("exposure_scale_factor", 0.0)),
         "is_stale": auth.get("reason") == "STALE_AUTHORIZATION",
-        "execution_healthy": bool(execution_healthy),
-        "worst_reconciliation_gap_pct": float(worst_reconciliation_gap_pct),
+        "execution_healthy": derived_exec_healthy if isinstance(derived_exec_healthy, bool) else False,
+        "worst_reconciliation_gap_pct": derived_gap,
         "source": "AUTHORITATIVE_DISK_STATE",
     }
 
@@ -558,40 +595,45 @@ class CapitalRampLedger:
         self,
         ledger_csv_path: str,
         readiness: LiveReadinessResult,
-        cro_state_path: Optional[str] = None,
         max_gap_pct: float = 0.005,
     ) -> Tuple[str, float]:
         """
-        Reads authoritative persisted `manager_ledger.csv` (and optional `cro_state.json`) from disk,
-        deriving verified session records for any unseen session dates rather than trusting caller dicts.
+        Reads authoritative persisted `manager_ledger.csv` from disk.
+        Requires explicit `date`, `status`, `reconciliation_gap_pct`, and `cro_halted` columns
+        on every row (no assumed defaults or inferred global CRO state).
         """
-        import json
         import os
 
         if not os.path.exists(ledger_csv_path) or os.path.getsize(ledger_csv_path) == 0:
             raise ValueError(f"FAIL_CLOSED: Authoritative ledger missing or empty: {ledger_csv_path}")
         df = pd.read_csv(ledger_csv_path)
-        if df.empty or "date" not in df.columns:
-            raise ValueError("FAIL_CLOSED: Authoritative ledger missing required 'date' column.")
-
-        cro_halted_global = False
-        if cro_state_path:
-            if not os.path.exists(cro_state_path):
-                raise ValueError(f"FAIL_CLOSED: CRO state file missing: {cro_state_path}")
-            with open(cro_state_path, "r", encoding="utf-8") as cf:
-                cro_data = json.load(cf)
-            cro_halted_global = bool(cro_data.get("emergency_halt_active", False))
+        required_cols = {"date", "status", "reconciliation_gap_pct", "cro_halted"}
+        missing_cols = required_cols - set(df.columns)
+        if df.empty or missing_cols:
+            raise ValueError(f"FAIL_CLOSED: Authoritative ledger missing required columns: {sorted(missing_cols)}")
 
         seen_ids = set(self.state.get("seen_session_ids", []))
         sessions: List[Dict[str, Any]] = []
-        for _, row in df.sort_values("date").iterrows():
+        for idx, row in df.sort_values("date").iterrows():
+            if pd.isna(row["date"]) or pd.isna(row["status"]) or pd.isna(row["reconciliation_gap_pct"]) or pd.isna(row["cro_halted"]):
+                raise ValueError(f"FAIL_CLOSED: Missing required operational evidence in ledger row {idx}.")
             sdate = str(pd.Timestamp(row["date"]).date())
             sid = f"LEDGER-{sdate}"
             if sid in seen_ids:
                 continue
-            status = str(row.get("status", "OK")).upper()
-            gap = float(row.get("reconciliation_gap_pct", 0.0)) if pd.notna(row.get("reconciliation_gap_pct")) else 0.0
-            is_halted = bool(row.get("cro_halted", cro_halted_global))
+            status = str(row["status"]).strip().upper()
+            gap = float(row["reconciliation_gap_pct"])
+            if not _is_finite_num(gap):
+                raise ValueError(f"FAIL_CLOSED: Non-finite reconciliation_gap_pct in ledger row {idx}.")
+            raw_halted = row["cro_halted"]
+            if isinstance(raw_halted, bool):
+                is_halted = raw_halted
+            elif str(raw_halted).strip().lower() in ("true", "1"):
+                is_halted = True
+            elif str(raw_halted).strip().lower() in ("false", "0"):
+                is_halted = False
+            else:
+                raise ValueError(f"FAIL_CLOSED: Invalid cro_halted value {raw_halted!r} in ledger row {idx}.")
             is_clean = status in ("OK", "CLEAN", "VERIFIED", "PAPER_OK") and not is_halted and gap <= max_gap_pct
             sessions.append(
                 {

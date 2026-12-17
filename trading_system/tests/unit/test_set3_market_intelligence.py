@@ -182,5 +182,38 @@ def test_set3_regime_controller_multiprocess_concurrency(tmp_path):
     assert reloaded2.update_count == 10
 
 
+def _abrupt_lock_holder(state_file: str) -> None:
+    import time
+    from trading_system.app.bots.recovery_integrity import _file_lock
+
+    with _file_lock(state_file, timeout_s=2.0, stale_after_s=0.2):
+        time.sleep(5.0)
+
+
+def test_set3_regime_controller_forced_termination_lock_recovery(tmp_path):
+    import multiprocessing as mp
+    import time
+
+    state_file = str(tmp_path / "killed_regime.json")
+    c_init = RegimeTransitionController(state_file=state_file, min_dwell_bars=1)
+    c_init.update({r: (0.8 if r == "BULL_TREND" else 0.04) for r in REGIMES})
+
+    ctx = mp.get_context("spawn")
+    holder = ctx.Process(target=_abrupt_lock_holder, args=(state_file,))
+    holder.start()
+    time.sleep(0.4)
+    holder.kill()
+    holder.join(timeout=5)
+
+    # Wait past stale_after_s and verify controller recovers & increments update_count cleanly
+    time.sleep(0.3)
+    from trading_system.app.bots.recovery_integrity import _file_lock
+    with _file_lock(state_file, timeout_s=2.0, stale_after_s=0.2):
+        pass
+    c_after = RegimeTransitionController(state_file=state_file, min_dwell_bars=1)
+    c_after.update({r: (0.8 if r == "BEAR_TREND" else 0.04) for r in REGIMES})
+    assert c_after.update_count == 2
+
+
 
 

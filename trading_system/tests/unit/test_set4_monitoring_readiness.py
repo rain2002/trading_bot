@@ -245,22 +245,34 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert ramp2.advance_from_sessions(_make_sessions(24, 20), ready) == ("STAGE_2_25PCT", 0.25)
     assert ramp2.state["stage_clean_days"] == 0
 
-    # Authoritative manager_ledger.csv + cro_state.json provenance test (idempotent across restarts)
+    # Authoritative manager_ledger.csv provenance test (explicit columns required; idempotent across restarts)
     ledger_csv = tmp_path / "manager_ledger.csv"
-    cro_json = tmp_path / "cro_state.json"
-    cro_json.write_text('{"emergency_halt_active": false}', encoding="utf-8")
     pd.DataFrame(
         [
-            {"date": f"2026-02-{d:02d}", "status": "OK", "reconciliation_gap_pct": 0.0}
+            {"date": f"2026-02-{d:02d}", "status": "OK", "reconciliation_gap_pct": 0.0, "cro_halted": False}
             for d in range(1, 15)
         ]
     ).to_csv(ledger_csv, index=False)
     ramp_ledger = CapitalRampLedger(str(tmp_path / "ramp_ledger.json"))
-    assert ramp_ledger.advance_from_manager_ledger(str(ledger_csv), ready, str(cro_json)) == ("STAGE_1_10PCT", 0.10)
+    assert ramp_ledger.advance_from_manager_ledger(str(ledger_csv), ready) == ("STAGE_1_10PCT", 0.10)
     # Re-running after restart on same ledger is idempotent (no double counting)
     ramp_ledger_restart = CapitalRampLedger(str(tmp_path / "ramp_ledger.json"))
-    assert ramp_ledger_restart.advance_from_manager_ledger(str(ledger_csv), ready, str(cro_json)) == ("STAGE_1_10PCT", 0.10)
+    assert ramp_ledger_restart.advance_from_manager_ledger(str(ledger_csv), ready) == ("STAGE_1_10PCT", 0.10)
     assert ramp_ledger_restart.state["stage_clean_days"] == 0
+
+    # Ledger missing required cro_halted or reconciliation_gap_pct must fail closed
+    bad_ledger = tmp_path / "bad_ledger.csv"
+    pd.DataFrame([{"date": "2026-02-01", "status": "OK"}]).to_csv(bad_ledger, index=False)
+    with pytest.raises(ValueError, match="missing required columns"):
+        ramp_ledger_restart.advance_from_manager_ledger(str(bad_ledger), ready)
+
+    # build_authoritative_risk_snapshot fails closed when operational records are omitted
+    from trading_system.app.monitoring.readiness import build_authoritative_risk_snapshot
+    incomplete_snap = build_authoritative_risk_snapshot()
+    assert incomplete_snap["execution_healthy"] is False
+    assert incomplete_snap["worst_reconciliation_gap_pct"] is None
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+        enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, live_risk_snapshot=incomplete_snap)
 
     # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))

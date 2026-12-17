@@ -249,6 +249,11 @@ def test_set2_wfa_completeness_and_dsr_reference_check():
     for tr_idx, oos_idx in h_splits:
         assert (dates.get_loc(oos_idx[0]) - dates.get_loc(tr_idx[-1])) >= 10
 
+    # feature_lookback_bars > train_bars pushes initial split boundary to include full causal warmup
+    wfa_lb = PurgedWalkForwardValidator(holdout_start=pd.Timestamp("2024-06-01"), embargo_days=5, label_horizon_bars=1, feature_lookback_bars=80)
+    lb_splits = wfa_lb.generate_splits(dates, train_bars=60, oos_bars=20)
+    assert len(lb_splits[0][0]) >= 80
+
 
 
 

@@ -213,10 +213,11 @@ class PurgedWalkForwardValidator:
             raise ValueError("FAIL_CLOSED: train_bars and oos_bars must be positive.")
         eligible = index[index < self.holdout_start]
         purge_gap = self.label_horizon_bars + self.embargo_days
-        if len(eligible) < max(train_bars, self.feature_lookback_bars) + purge_gap + oos_bars:
+        effective_train_bars = max(int(train_bars), self.feature_lookback_bars)
+        if len(eligible) < effective_train_bars + purge_gap + oos_bars:
             raise ValueError("FAIL_CLOSED: Insufficient pre-holdout bars for purged walk-forward validation.")
         splits: List[Tuple[pd.DatetimeIndex, pd.DatetimeIndex]] = []
-        pos = train_bars
+        pos = effective_train_bars
         while pos + purge_gap + oos_bars <= len(eligible):
             train_idx = eligible[:pos]
             oos_start_pos = pos + purge_gap
