@@ -136,11 +136,31 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
         intended_prices={"o1": 100.0},
     )["healthy"] is False
 
-    # Stale LiveReadinessResult must fail closed in enforce_execution_mode_gate
+    # Stale LiveReadinessResult, invalid TTL, or unsafe submission-time risk snapshot must fail closed
     from dataclasses import replace
     stale_ready = replace(ready, evaluated_at="2020-01-01T00:00:00Z")
     with pytest.raises(RuntimeError, match="Stale LiveReadinessResult"):
         enforce_execution_mode_gate("LIVE", stale_ready, has_live_broker=True)
+    with pytest.raises(RuntimeError, match="Invalid max_readiness_age_seconds"):
+        enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, max_readiness_age_seconds=-5.0)
+    with pytest.raises(RuntimeError, match="Invalid max_readiness_age_seconds"):
+        enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, max_readiness_age_seconds=900.0)
+    with pytest.raises(RuntimeError, match="live_risk_snapshot required"):
+        enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, live_risk_snapshot=None)
+    with pytest.raises(RuntimeError, match="CRO halt"):
+        enforce_execution_mode_gate(
+            "LIVE",
+            ready,
+            has_live_broker=True,
+            live_risk_snapshot={"cro_is_halted": True, "is_stale": False, "execution_healthy": True, "worst_reconciliation_gap_pct": 0.0},
+        )
+    # Valid fresh readiness + clean submission-time snapshot passes
+    enforce_execution_mode_gate(
+        "LIVE",
+        ready,
+        has_live_broker=True,
+        live_risk_snapshot={"cro_is_halted": False, "is_stale": False, "execution_healthy": True, "worst_reconciliation_gap_pct": 0.0},
+    )
 
     # Non-boolean inputs must fail closed in readiness gate
     non_bool_gate = evaluate_live_readiness_gate(
@@ -157,16 +177,36 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert non_bool_gate.ready is False
     assert any("INVALID_BOOLEAN_INPUT" in b for b in non_bool_gate.blockers)
 
-    # Durable CapitalRampLedger sequential progression with stage-specific clean-day reset
+    # Durable CapitalRampLedger derived from verified session records
     from trading_system.app.monitoring.readiness import CapitalRampLedger
     ramp = CapitalRampLedger(str(tmp_path / "ramp.json"))
-    assert ramp.advance(14, ready) == ("STAGE_1_10PCT", 0.10)
+    with pytest.raises(RuntimeError, match="advance_from_sessions"):
+        ramp.advance(14, ready)
+
+    def _make_sessions(start_idx: int, count: int, clean: bool = True):
+        base = pd.Timestamp("2026-01-01")
+        return [
+            {
+                "session_id": f"SESS-{start_idx + i:03d}",
+                "session_date": str((base + pd.Timedelta(days=start_idx + i)).date()),
+                "clean": clean,
+                "cro_halted": False,
+                "reconciliation_gap_pct": 0.0,
+            }
+            for i in range(count)
+        ]
+
+    assert ramp.advance_from_sessions(_make_sessions(0, 14), ready) == ("STAGE_1_10PCT", 0.10)
     assert ramp.state["stage_clean_days"] == 0
+    # Duplicate session_id must fail closed
+    with pytest.raises(ValueError, match="Duplicate session_id"):
+        ramp.advance_from_sessions(_make_sessions(0, 1), ready)
+
     ramp2 = CapitalRampLedger(str(tmp_path / "ramp.json"))
     assert ramp2.state["current_stage"] == "STAGE_1_10PCT"
-    assert ramp2.advance(10, ready) == ("STAGE_1_10PCT", 0.10)
+    assert ramp2.advance_from_sessions(_make_sessions(14, 10), ready) == ("STAGE_1_10PCT", 0.10)
     assert ramp2.state["stage_clean_days"] == 10
-    assert ramp2.advance(20, ready) == ("STAGE_2_25PCT", 0.25)
+    assert ramp2.advance_from_sessions(_make_sessions(24, 20), ready) == ("STAGE_2_25PCT", 0.25)
     assert ramp2.state["stage_clean_days"] == 0
 
     # Kill-switch drill is strictly non-destructive to cro.state

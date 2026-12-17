@@ -223,5 +223,24 @@ def test_set2_wfa_completeness_and_dsr_reference_check():
     ref_dsr = float(norm.cdf(((sr_daily - sr0) * np.sqrt(len(rets) - 1.0)) / np.sqrt(denom_sq)))
     assert compute_deflated_sharpe_ratio(rets, trial_count=trial_count) == pytest.approx(ref_dsr, rel=1e-6, abs=1e-6)
 
+    # Unsorted/duplicate index, negative embargo, and train-window OOS leakage must fail closed
+    with pytest.raises(ValueError, match="embargo_days must be >= 0"):
+        PurgedWalkForwardValidator(holdout_start=pd.Timestamp("2024-06-01"), embargo_days=-1)
+    unsorted_dates = dates[::-1]
+    with pytest.raises(ValueError, match="chronologically ordered"):
+        wfa.generate_splits(unsorted_dates, train_bars=60, oos_bars=20)
+    dup_dates = dates.append(pd.DatetimeIndex([dates[0]]))
+    with pytest.raises(ValueError, match="duplicate timestamps"):
+        wfa.generate_splits(dup_dates, train_bars=60, oos_bars=20)
+
+    def leaky_train_eval(idx: pd.DatetimeIndex, _params: dict) -> pd.Series:
+        # Sneak in a timestamp outside idx during train evaluation
+        extra = pd.DatetimeIndex([dates[-1]])
+        return pd.Series(0.001, index=idx.append(extra))
+
+    with pytest.raises(RuntimeError, match="accessed timestamps outside train window"):
+        wfa.run_walk_forward_backtest(dates, [{"k": 1}], leaky_train_eval, train_bars=60, oos_bars=20)
+
+
 
 

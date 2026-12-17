@@ -140,5 +140,40 @@ def test_set3_regime_controller_rejects_invalid_probs_and_corrupt_state(tmp_path
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         RegimeTransitionController(state_file=str(corrupt_path))
 
+    # Truncated/partially written JSON state file must fail closed
+    truncated_path = tmp_path / "truncated_regime.json"
+    truncated_path.write_text('{"dominant_regime": "BULL_TREND", "bars_in', encoding="utf-8")
+    with pytest.raises(Exception):
+        RegimeTransitionController(state_file=str(truncated_path))
+
+
+def _regime_worker(state_file: str, regime_name: str, steps: int) -> None:
+    from trading_system.app.portfolio.market_intelligence import REGIMES, RegimeTransitionController
+
+    ctrl = RegimeTransitionController(state_file=state_file, min_dwell_bars=1)
+    probs = {r: (0.8 if r == regime_name else 0.04) for r in REGIMES}
+    for _ in range(steps):
+        ctrl.update(probs)
+
+
+def test_set3_regime_controller_multiprocess_concurrency(tmp_path):
+    import multiprocessing as mp
+
+    state_file = str(tmp_path / "mp_regime.json")
+    ctx = mp.get_context("spawn")
+    p1 = ctx.Process(target=_regime_worker, args=(state_file, "BULL_TREND", 5))
+    p2 = ctx.Process(target=_regime_worker, args=(state_file, "BEAR_TREND", 5))
+    p1.start()
+    p2.start()
+    p1.join(timeout=30)
+    p2.join(timeout=30)
+    assert p1.exitcode == 0
+    assert p2.exitcode == 0
+
+    reloaded = RegimeTransitionController(state_file=state_file, min_dwell_bars=1)
+    assert reloaded.dominant_regime in REGIMES
+    assert reloaded.bars_in_regime >= 0
+
+
 
 

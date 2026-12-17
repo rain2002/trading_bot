@@ -337,14 +337,19 @@ def enforce_execution_mode_gate(
     execution_mode: str,
     readiness_result: Optional[LiveReadinessResult] = None,
     has_live_broker: bool = False,
-    max_readiness_age_seconds: float = 3600.0,
+    max_readiness_age_seconds: float = 300.0,
+    live_risk_snapshot: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Enforces fresh LiveReadinessGate & broker-adapter separation at every order-submission path."""
+    """Enforces fresh LiveReadinessGate, submission-time risk revalidation, and broker separation."""
     mode = str(execution_mode or "").upper()
     if mode in ("PAPER", "PAPER_ONLY"):
         return
     if not has_live_broker:
         raise RuntimeError("FAIL_CLOSED: LIVE_BROKER_NOT_WIRED (cannot submit LIVE orders via PaperExecutionAdapter).")
+    if not _is_finite_num(max_readiness_age_seconds) or float(max_readiness_age_seconds) <= 0.0 or float(max_readiness_age_seconds) > 300.0:
+        raise RuntimeError(
+            f"FAIL_CLOSED: Invalid max_readiness_age_seconds={max_readiness_age_seconds} (must be in (0, 300])."
+        )
     if readiness_result is None or not readiness_result.ready or readiness_result.mode != "LIVE_ELIGIBLE":
         reasons = readiness_result.blockers if readiness_result else ["NO_READINESS_RESULT"]
         raise RuntimeError(f"FAIL_CLOSED: Live order submission blocked by LiveReadinessGate: {reasons}")
@@ -355,12 +360,27 @@ def enforce_execution_mode_gate(
         age_s = (datetime.now(timezone.utc) - ev_dt).total_seconds()
     except Exception as exc:
         raise RuntimeError(f"FAIL_CLOSED: Invalid LiveReadinessResult.evaluated_at: {exc}") from exc
-    if age_s < -60.0 or age_s > max_readiness_age_seconds:
-        raise RuntimeError(f"FAIL_CLOSED: Stale LiveReadinessResult (age={age_s:.1f}s > {max_readiness_age_seconds}s).")
+    if age_s < -60.0 or age_s > float(max_readiness_age_seconds):
+        raise RuntimeError(
+            f"FAIL_CLOSED: Stale LiveReadinessResult (age={age_s:.1f}s > {max_readiness_age_seconds}s)."
+        )
+    # Submission-time risk revalidation: a fresh LiveReadinessResult alone cannot authorize orders
+    # if CRO, data freshness, reconciliation, or execution health degraded since evaluation.
+    if not isinstance(live_risk_snapshot, dict):
+        raise RuntimeError("FAIL_CLOSED: Submission-time live_risk_snapshot required for LIVE execution.")
+    if live_risk_snapshot.get("cro_is_halted") is not False:
+        raise RuntimeError("FAIL_CLOSED: Submission-time revalidation blocked by CRO halt/missing flag.")
+    if live_risk_snapshot.get("is_stale") is not False:
+        raise RuntimeError("FAIL_CLOSED: Submission-time revalidation blocked by stale data/missing flag.")
+    if live_risk_snapshot.get("execution_healthy") is not True:
+        raise RuntimeError("FAIL_CLOSED: Submission-time revalidation blocked by unhealthy execution.")
+    gap = live_risk_snapshot.get("worst_reconciliation_gap_pct")
+    if not _is_finite_num(gap) or float(gap) > 0.005:
+        raise RuntimeError(f"FAIL_CLOSED: Submission-time revalidation blocked by reconciliation gap ({gap}).")
 
 
 class CapitalRampLedger:
-    """Durable JSON-backed sequential capital-ramp tracker requiring stage-specific clean days."""
+    """Durable JSON-backed sequential capital-ramp tracker derived from verified session records."""
 
     def __init__(self, state_file: str):
         self.state_file = state_file
@@ -371,12 +391,17 @@ class CapitalRampLedger:
         import os
         if os.path.exists(self.state_file) and os.path.getsize(self.state_file) > 0:
             with open(self.state_file, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            data.setdefault("seen_session_ids", [])
+            data.setdefault("seen_session_dates", [])
+            return data
         return {
             "current_stage": "STAGE_0_PAPER",
             "capital_pct": 0.0,
             "stage_clean_days": 0,
             "stage_entered_at": datetime.now(timezone.utc).isoformat(),
+            "seen_session_ids": [],
+            "seen_session_dates": [],
             "history": [],
         }
 
@@ -392,18 +417,76 @@ class CapitalRampLedger:
         os.replace(tmp, self.state_file)
 
     def advance(self, additional_clean_days: int, readiness: LiveReadinessResult) -> Tuple[str, float]:
+        """Disabled raw-count entry point; fails closed to prevent trusting unverified day counts."""
+        raise RuntimeError(
+            "FAIL_CLOSED: Use advance_from_sessions() with verified session records; raw day counts are not trusted."
+        )
+
+    def advance_from_sessions(
+        self,
+        sessions: List[Dict[str, Any]],
+        readiness: LiveReadinessResult,
+    ) -> Tuple[str, float]:
         """
-        Accumulates `additional_clean_days` toward the *current* stage's requirement.
+        Derives eligible clean days from verified session records with unique session_id and
+        chronological session_date, rejecting duplicates or unverified records.
         On promotion, resets `stage_clean_days = 0` so each stage must earn its own period.
         """
+        if not isinstance(sessions, list) or len(sessions) == 0:
+            raise ValueError("FAIL_CLOSED: sessions must be a non-empty list of verified session records.")
+
+        seen_ids = set(self.state.get("seen_session_ids", []))
+        seen_dates = list(self.state.get("seen_session_dates", []))
+        last_date = pd.Timestamp(seen_dates[-1]) if seen_dates else None
+
+        batch_ids: List[str] = []
+        batch_dates: List[str] = []
+        eligible_clean = 0
+        all_clean = True
+
+        for idx, rec in enumerate(sessions):
+            if not isinstance(rec, dict):
+                raise ValueError(f"FAIL_CLOSED: Session record at index {idx} is not a dict.")
+            sid = str(rec.get("session_id") or "").strip()
+            sdate_raw = rec.get("session_date")
+            if not sid:
+                raise ValueError(f"FAIL_CLOSED: Session record at index {idx} missing session_id.")
+            if sid in seen_ids or sid in batch_ids:
+                raise ValueError(f"FAIL_CLOSED: Duplicate session_id '{sid}' rejected.")
+            try:
+                sdate = pd.Timestamp(sdate_raw)
+                if pd.isna(sdate):
+                    raise ValueError("NaT")
+            except Exception as exc:
+                raise ValueError(f"FAIL_CLOSED: Invalid session_date '{sdate_raw}' for '{sid}'.") from exc
+            if last_date is not None and sdate <= last_date:
+                raise ValueError(
+                    f"FAIL_CLOSED: Non-chronological or duplicate session_date '{sdate.date()}' <= '{last_date.date()}'."
+                )
+            last_date = sdate
+            clean = rec.get("clean")
+            cro_halted = rec.get("cro_halted")
+            gap = rec.get("reconciliation_gap_pct")
+            if not isinstance(clean, bool) or not isinstance(cro_halted, bool):
+                raise ValueError(f"FAIL_CLOSED: Session '{sid}' requires explicit bool clean and cro_halted.")
+            if not _is_finite_num(gap):
+                raise ValueError(f"FAIL_CLOSED: Session '{sid}' has invalid reconciliation_gap_pct={gap}.")
+
+            batch_ids.append(sid)
+            batch_dates.append(str(sdate.date()))
+            if clean and not cro_halted and float(gap) <= 0.005:
+                eligible_clean += 1
+            else:
+                all_clean = False
+
         prev = self.state["current_stage"]
-        if not readiness.ready or not _is_finite_num(additional_clean_days) or int(additional_clean_days) < 0:
+        if not readiness.ready or not all_clean:
             self.state["current_stage"] = "STAGE_0_PAPER"
             self.state["capital_pct"] = 0.0
             self.state["stage_clean_days"] = 0
             nxt_stage, nxt_pct = "STAGE_0_PAPER", 0.0
         else:
-            accum = int(self.state.get("stage_clean_days", 0)) + int(additional_clean_days)
+            accum = int(self.state.get("stage_clean_days", 0)) + eligible_clean
             nxt_stage, nxt_pct = compute_next_capital_stage(prev, accum, readiness)
             self.state["current_stage"] = nxt_stage
             self.state["capital_pct"] = nxt_pct
@@ -413,13 +496,17 @@ class CapitalRampLedger:
             else:
                 self.state["stage_clean_days"] = accum
 
+        self.state["seen_session_ids"] = list(seen_ids) + batch_ids
+        self.state["seen_session_dates"] = seen_dates + batch_dates
         self.state["history"].append(
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "from_stage": prev,
                 "to_stage": nxt_stage,
-                "capital_pct": nxt_pct,
+                "sessions_count": len(batch_ids),
+                "eligible_clean_days": eligible_clean,
                 "stage_clean_days": self.state["stage_clean_days"],
+                "capital_pct": nxt_pct,
                 "ready": readiness.ready,
             }
         )

@@ -182,6 +182,8 @@ class PurgedWalkForwardValidator:
 
     def __init__(self, holdout_start: pd.Timestamp, embargo_days: int = 5):
         self.holdout_start = pd.Timestamp(holdout_start)
+        if int(embargo_days) < 0:
+            raise ValueError(f"FAIL_CLOSED: embargo_days must be >= 0 (got {embargo_days}).")
         self.embargo_days = int(embargo_days)
 
     def generate_splits(
@@ -190,6 +192,14 @@ class PurgedWalkForwardValidator:
         train_bars: int = 252,
         oos_bars: int = 63,
     ) -> List[Tuple[pd.DatetimeIndex, pd.DatetimeIndex]]:
+        if not isinstance(index, pd.DatetimeIndex) or len(index) == 0:
+            raise ValueError("FAIL_CLOSED: index must be a non-empty DatetimeIndex.")
+        if index.has_duplicates:
+            raise ValueError("FAIL_CLOSED: index contains duplicate timestamps.")
+        if not index.is_monotonic_increasing:
+            raise ValueError("FAIL_CLOSED: index must be strictly chronologically ordered.")
+        if int(train_bars) <= 0 or int(oos_bars) <= 0:
+            raise ValueError("FAIL_CLOSED: train_bars and oos_bars must be positive.")
         eligible = index[index < self.holdout_start]
         if len(eligible) < train_bars + self.embargo_days + oos_bars:
             raise ValueError("FAIL_CLOSED: Insufficient pre-holdout bars for purged walk-forward validation.")
@@ -237,8 +247,10 @@ class PurgedWalkForwardValidator:
             best_train_sharpe = -float("inf")
             for params in param_grid:
                 tr_rets = evaluate_window_fn(tr_idx, params).dropna().astype(float)
-                if len(tr_rets) > 0 and tr_rets.index.max() > tr_idx.max():
-                    raise RuntimeError("FAIL_CLOSED: Train evaluation returned future timestamps beyond train window.")
+                if tr_rets.index.has_duplicates:
+                    raise RuntimeError("FAIL_CLOSED: Train evaluation returned duplicate timestamps.")
+                if len(tr_rets) > 0 and (not tr_rets.index.isin(tr_idx).all() or tr_rets.index.max() > tr_idx.max()):
+                    raise RuntimeError("FAIL_CLOSED: Train evaluation accessed timestamps outside train window.")
                 std = float(tr_rets.std()) if len(tr_rets) > 1 else 0.0
                 sr = float((tr_rets.mean() / std) * math.sqrt(252.0)) if std > 1e-9 else -float("inf")
                 if sr > best_train_sharpe:
