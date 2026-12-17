@@ -136,8 +136,9 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
         intended_prices={"o1": 100.0},
     )["healthy"] is False
 
-    # Stale LiveReadinessResult, invalid TTL, or unsafe submission-time risk snapshot must fail closed
+    # Stale LiveReadinessResult, invalid TTL, or unsafe/stale submission-time risk snapshot must fail closed
     from dataclasses import replace
+    from datetime import datetime, timezone
     stale_ready = replace(ready, evaluated_at="2020-01-01T00:00:00Z")
     with pytest.raises(RuntimeError, match="Stale LiveReadinessResult"):
         enforce_execution_mode_gate("LIVE", stale_ready, has_live_broker=True)
@@ -147,6 +148,19 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
         enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, max_readiness_age_seconds=900.0)
     with pytest.raises(RuntimeError, match="live_risk_snapshot required"):
         enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, live_risk_snapshot=None)
+    with pytest.raises(RuntimeError, match="Stale submission-time risk snapshot"):
+        enforce_execution_mode_gate(
+            "LIVE",
+            ready,
+            has_live_broker=True,
+            live_risk_snapshot={
+                "snapshot_timestamp": "2020-01-01T00:00:00Z",
+                "cro_is_halted": False,
+                "is_stale": False,
+                "execution_healthy": True,
+                "worst_reconciliation_gap_pct": 0.0,
+            },
+        )
     with pytest.raises(RuntimeError, match="CRO halt"):
         enforce_execution_mode_gate(
             "LIVE",
@@ -154,12 +168,34 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
             has_live_broker=True,
             live_risk_snapshot={"cro_is_halted": True, "is_stale": False, "execution_healthy": True, "worst_reconciliation_gap_pct": 0.0},
         )
-    # Valid fresh readiness + clean submission-time snapshot passes
+    with pytest.raises(RuntimeError, match="Invalid CRO exposure_scale_factor"):
+        enforce_execution_mode_gate(
+            "LIVE",
+            ready,
+            has_live_broker=True,
+            live_risk_snapshot={
+                "snapshot_timestamp": datetime.now(timezone.utc).isoformat(),
+                "cro_is_halted": False,
+                "cro_exposure_scale_factor": 0.0,
+                "is_stale": False,
+                "execution_healthy": True,
+                "worst_reconciliation_gap_pct": 0.0,
+            },
+        )
+    # Authoritative risk_snapshot_provider passes when fresh and authorized
     enforce_execution_mode_gate(
         "LIVE",
         ready,
         has_live_broker=True,
-        live_risk_snapshot={"cro_is_halted": False, "is_stale": False, "execution_healthy": True, "worst_reconciliation_gap_pct": 0.0},
+        risk_snapshot_provider=lambda: {
+            "snapshot_timestamp": datetime.now(timezone.utc).isoformat(),
+            "cro_is_halted": False,
+            "cro_throttle_level": "NONE",
+            "cro_exposure_scale_factor": 1.0,
+            "is_stale": False,
+            "execution_healthy": True,
+            "worst_reconciliation_gap_pct": 0.0,
+        },
     )
 
     # Non-boolean inputs must fail closed in readiness gate
@@ -208,6 +244,23 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     assert ramp2.state["stage_clean_days"] == 10
     assert ramp2.advance_from_sessions(_make_sessions(24, 20), ready) == ("STAGE_2_25PCT", 0.25)
     assert ramp2.state["stage_clean_days"] == 0
+
+    # Authoritative manager_ledger.csv + cro_state.json provenance test (idempotent across restarts)
+    ledger_csv = tmp_path / "manager_ledger.csv"
+    cro_json = tmp_path / "cro_state.json"
+    cro_json.write_text('{"emergency_halt_active": false}', encoding="utf-8")
+    pd.DataFrame(
+        [
+            {"date": f"2026-02-{d:02d}", "status": "OK", "reconciliation_gap_pct": 0.0}
+            for d in range(1, 15)
+        ]
+    ).to_csv(ledger_csv, index=False)
+    ramp_ledger = CapitalRampLedger(str(tmp_path / "ramp_ledger.json"))
+    assert ramp_ledger.advance_from_manager_ledger(str(ledger_csv), ready, str(cro_json)) == ("STAGE_1_10PCT", 0.10)
+    # Re-running after restart on same ledger is idempotent (no double counting)
+    ramp_ledger_restart = CapitalRampLedger(str(tmp_path / "ramp_ledger.json"))
+    assert ramp_ledger_restart.advance_from_manager_ledger(str(ledger_csv), ready, str(cro_json)) == ("STAGE_1_10PCT", 0.10)
+    assert ramp_ledger_restart.state["stage_clean_days"] == 0
 
     # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))

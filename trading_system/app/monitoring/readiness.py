@@ -333,12 +333,35 @@ def evaluate_live_readiness_gate(
     )
 
 
+def build_authoritative_risk_snapshot(
+    manager_path: Optional[str] = None,
+    worst_reconciliation_gap_pct: float = 0.0,
+    execution_healthy: bool = True,
+) -> Dict[str, Any]:
+    """Reads fresh CRO & manager authorization from disk at submission time."""
+    from trading_system.app.risk.cro import read_pretrade_cro_authorization
+
+    auth = read_pretrade_cro_authorization(manager_path=manager_path)
+    return {
+        "snapshot_timestamp": datetime.now(timezone.utc).isoformat(),
+        "cro_is_halted": not bool(auth.get("authorized", False)),
+        "cro_throttle_level": auth.get("throttle_level", "UNKNOWN"),
+        "cro_exposure_scale_factor": float(auth.get("exposure_scale_factor", 0.0)),
+        "is_stale": auth.get("reason") == "STALE_AUTHORIZATION",
+        "execution_healthy": bool(execution_healthy),
+        "worst_reconciliation_gap_pct": float(worst_reconciliation_gap_pct),
+        "source": "AUTHORITATIVE_DISK_STATE",
+    }
+
+
 def enforce_execution_mode_gate(
     execution_mode: str,
     readiness_result: Optional[LiveReadinessResult] = None,
     has_live_broker: bool = False,
     max_readiness_age_seconds: float = 300.0,
     live_risk_snapshot: Optional[Dict[str, Any]] = None,
+    risk_snapshot_provider: Optional[Any] = None,
+    max_snapshot_age_seconds: float = 60.0,
 ) -> None:
     """Enforces fresh LiveReadinessGate, submission-time risk revalidation, and broker separation."""
     mode = str(execution_mode or "").upper()
@@ -364,17 +387,35 @@ def enforce_execution_mode_gate(
         raise RuntimeError(
             f"FAIL_CLOSED: Stale LiveReadinessResult (age={age_s:.1f}s > {max_readiness_age_seconds}s)."
         )
-    # Submission-time risk revalidation: a fresh LiveReadinessResult alone cannot authorize orders
-    # if CRO, data freshness, reconciliation, or execution health degraded since evaluation.
-    if not isinstance(live_risk_snapshot, dict):
+    # Submission-time risk revalidation: obtain fresh snapshot from provider if supplied.
+    snapshot = risk_snapshot_provider() if callable(risk_snapshot_provider) else live_risk_snapshot
+    if not isinstance(snapshot, dict):
         raise RuntimeError("FAIL_CLOSED: Submission-time live_risk_snapshot required for LIVE execution.")
-    if live_risk_snapshot.get("cro_is_halted") is not False:
+    snap_ts = snapshot.get("snapshot_timestamp")
+    if snap_ts is not None:
+        try:
+            sdt = datetime.fromisoformat(str(snap_ts))
+            if sdt.tzinfo is None:
+                sdt = sdt.replace(tzinfo=timezone.utc)
+            snap_age = (datetime.now(timezone.utc) - sdt).total_seconds()
+        except Exception as exc:
+            raise RuntimeError(f"FAIL_CLOSED: Invalid snapshot_timestamp: {exc}") from exc
+        if snap_age < -10.0 or snap_age > float(max_snapshot_age_seconds):
+            raise RuntimeError(f"FAIL_CLOSED: Stale submission-time risk snapshot (age={snap_age:.1f}s).")
+    if snapshot.get("cro_is_halted") is not False:
         raise RuntimeError("FAIL_CLOSED: Submission-time revalidation blocked by CRO halt/missing flag.")
-    if live_risk_snapshot.get("is_stale") is not False:
+    throttle = str(snapshot.get("cro_throttle_level", "NONE")).upper()
+    if throttle in ("HALT", "EMERGENCY_HALT"):
+        raise RuntimeError(f"FAIL_CLOSED: Submission-time revalidation blocked by CRO throttle={throttle}.")
+    if "cro_exposure_scale_factor" in snapshot:
+        exp_scale = snapshot.get("cro_exposure_scale_factor")
+        if not _is_finite_num(exp_scale) or float(exp_scale) <= 0.0 or float(exp_scale) > 1.0:
+            raise RuntimeError(f"FAIL_CLOSED: Invalid CRO exposure_scale_factor={exp_scale}.")
+    if snapshot.get("is_stale") is not False:
         raise RuntimeError("FAIL_CLOSED: Submission-time revalidation blocked by stale data/missing flag.")
-    if live_risk_snapshot.get("execution_healthy") is not True:
+    if snapshot.get("execution_healthy") is not True:
         raise RuntimeError("FAIL_CLOSED: Submission-time revalidation blocked by unhealthy execution.")
-    gap = live_risk_snapshot.get("worst_reconciliation_gap_pct")
+    gap = snapshot.get("worst_reconciliation_gap_pct")
     if not _is_finite_num(gap) or float(gap) > 0.005:
         raise RuntimeError(f"FAIL_CLOSED: Submission-time revalidation blocked by reconciliation gap ({gap}).")
 
@@ -512,6 +553,58 @@ class CapitalRampLedger:
         )
         self._save()
         return nxt_stage, nxt_pct
+
+    def advance_from_manager_ledger(
+        self,
+        ledger_csv_path: str,
+        readiness: LiveReadinessResult,
+        cro_state_path: Optional[str] = None,
+        max_gap_pct: float = 0.005,
+    ) -> Tuple[str, float]:
+        """
+        Reads authoritative persisted `manager_ledger.csv` (and optional `cro_state.json`) from disk,
+        deriving verified session records for any unseen session dates rather than trusting caller dicts.
+        """
+        import json
+        import os
+
+        if not os.path.exists(ledger_csv_path) or os.path.getsize(ledger_csv_path) == 0:
+            raise ValueError(f"FAIL_CLOSED: Authoritative ledger missing or empty: {ledger_csv_path}")
+        df = pd.read_csv(ledger_csv_path)
+        if df.empty or "date" not in df.columns:
+            raise ValueError("FAIL_CLOSED: Authoritative ledger missing required 'date' column.")
+
+        cro_halted_global = False
+        if cro_state_path:
+            if not os.path.exists(cro_state_path):
+                raise ValueError(f"FAIL_CLOSED: CRO state file missing: {cro_state_path}")
+            with open(cro_state_path, "r", encoding="utf-8") as cf:
+                cro_data = json.load(cf)
+            cro_halted_global = bool(cro_data.get("emergency_halt_active", False))
+
+        seen_ids = set(self.state.get("seen_session_ids", []))
+        sessions: List[Dict[str, Any]] = []
+        for _, row in df.sort_values("date").iterrows():
+            sdate = str(pd.Timestamp(row["date"]).date())
+            sid = f"LEDGER-{sdate}"
+            if sid in seen_ids:
+                continue
+            status = str(row.get("status", "OK")).upper()
+            gap = float(row.get("reconciliation_gap_pct", 0.0)) if pd.notna(row.get("reconciliation_gap_pct")) else 0.0
+            is_halted = bool(row.get("cro_halted", cro_halted_global))
+            is_clean = status in ("OK", "CLEAN", "VERIFIED", "PAPER_OK") and not is_halted and gap <= max_gap_pct
+            sessions.append(
+                {
+                    "session_id": sid,
+                    "session_date": sdate,
+                    "clean": is_clean,
+                    "cro_halted": is_halted,
+                    "reconciliation_gap_pct": gap,
+                }
+            )
+        if not sessions:
+            return self.state["current_stage"], float(self.state["capital_pct"])
+        return self.advance_from_sessions(sessions, readiness)
 
 
 # ---------------------------------------------------------------------------

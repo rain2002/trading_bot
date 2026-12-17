@@ -500,8 +500,13 @@ class ETFGoldsPaperRunner:
                 self.state["positions"][sym]["last_price"] = quotes[sym]
 
         now_dt = datetime.now(timezone.utc)
-        from trading_system.app.monitoring.readiness import enforce_execution_mode_gate
-        enforce_execution_mode_gate(self.execution_mode, self.readiness_result, has_live_broker=False)
+        from trading_system.app.monitoring.readiness import build_authoritative_risk_snapshot, enforce_execution_mode_gate
+        enforce_execution_mode_gate(
+            self.execution_mode,
+            self.readiness_result,
+            has_live_broker=False,
+            risk_snapshot_provider=build_authoritative_risk_snapshot,
+        )
         self.process_open_partial_orders(
             quotes,
             now_dt,
@@ -528,8 +533,13 @@ class ETFGoldsPaperRunner:
         should_rebal, rebal_reason = self.evaluate_rebalance_trigger(current_weights, target_weights, now_dt)
 
         if should_rebal:
-            from trading_system.app.monitoring.readiness import enforce_execution_mode_gate
-            enforce_execution_mode_gate(self.execution_mode, self.readiness_result)
+            from trading_system.app.monitoring.readiness import build_authoritative_risk_snapshot, enforce_execution_mode_gate
+            enforce_execution_mode_gate(
+                self.execution_mode,
+                self.readiness_result,
+                has_live_broker=False,
+                risk_snapshot_provider=build_authoritative_risk_snapshot,
+            )
             logger.info(f"Rebalance triggered: {rebal_reason}")
 
             # 1. Sells first to free cash
@@ -744,8 +754,13 @@ class ETFGoldsPaperRunner:
         fill_qty: Optional[float] = None,
     ) -> int:
         """Reauthorizes and advances open PARTIAL_FILL orders in SQLite; cancels stale ones."""
-        from trading_system.app.monitoring.readiness import enforce_execution_mode_gate
-        enforce_execution_mode_gate(self.execution_mode, self.readiness_result, has_live_broker=False)
+        from trading_system.app.monitoring.readiness import build_authoritative_risk_snapshot, enforce_execution_mode_gate
+        enforce_execution_mode_gate(
+            self.execution_mode,
+            self.readiness_result,
+            has_live_broker=False,
+            risk_snapshot_provider=build_authoritative_risk_snapshot,
+        )
         progressed = 0
         for order in self.order_journal.get_open_partial_orders():
             order_id = order["order_id"]

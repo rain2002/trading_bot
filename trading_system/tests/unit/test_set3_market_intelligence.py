@@ -173,6 +173,13 @@ def test_set3_regime_controller_multiprocess_concurrency(tmp_path):
     reloaded = RegimeTransitionController(state_file=state_file, min_dwell_bars=1)
     assert reloaded.dominant_regime in REGIMES
     assert reloaded.bars_in_regime >= 0
+    assert reloaded.update_count == 10
+
+    # Orphaned .tmp file from an interrupted write does not corrupt persisted state
+    with open(f"{state_file}.tmp", "w", encoding="utf-8") as tf:
+        tf.write("{partial")
+    reloaded2 = RegimeTransitionController(state_file=state_file, min_dwell_bars=1)
+    assert reloaded2.update_count == 10
 
 
 

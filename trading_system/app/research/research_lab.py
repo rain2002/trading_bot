@@ -180,11 +180,22 @@ class PurgedWalkForwardValidator:
     a strict locked holdout period (default: most recent 2 years untouched).
     """
 
-    def __init__(self, holdout_start: pd.Timestamp, embargo_days: int = 5):
+    def __init__(
+        self,
+        holdout_start: pd.Timestamp,
+        embargo_days: int = 5,
+        label_horizon_bars: int = 1,
+        feature_lookback_bars: int = 0,
+    ):
         self.holdout_start = pd.Timestamp(holdout_start)
-        if int(embargo_days) < 0:
-            raise ValueError(f"FAIL_CLOSED: embargo_days must be >= 0 (got {embargo_days}).")
+        if int(embargo_days) < 0 or int(label_horizon_bars) < 0 or int(feature_lookback_bars) < 0:
+            raise ValueError(
+                f"FAIL_CLOSED: embargo_days ({embargo_days}), label_horizon_bars ({label_horizon_bars}), "
+                f"and feature_lookback_bars ({feature_lookback_bars}) must be >= 0."
+            )
         self.embargo_days = int(embargo_days)
+        self.label_horizon_bars = int(label_horizon_bars)
+        self.feature_lookback_bars = int(feature_lookback_bars)
 
     def generate_splits(
         self,
@@ -201,13 +212,14 @@ class PurgedWalkForwardValidator:
         if int(train_bars) <= 0 or int(oos_bars) <= 0:
             raise ValueError("FAIL_CLOSED: train_bars and oos_bars must be positive.")
         eligible = index[index < self.holdout_start]
-        if len(eligible) < train_bars + self.embargo_days + oos_bars:
+        purge_gap = self.label_horizon_bars + self.embargo_days
+        if len(eligible) < max(train_bars, self.feature_lookback_bars) + purge_gap + oos_bars:
             raise ValueError("FAIL_CLOSED: Insufficient pre-holdout bars for purged walk-forward validation.")
         splits: List[Tuple[pd.DatetimeIndex, pd.DatetimeIndex]] = []
         pos = train_bars
-        while pos + self.embargo_days + oos_bars <= len(eligible):
+        while pos + purge_gap + oos_bars <= len(eligible):
             train_idx = eligible[:pos]
-            oos_start_pos = pos + self.embargo_days
+            oos_start_pos = pos + purge_gap
             oos_idx = eligible[oos_start_pos : oos_start_pos + oos_bars]
             if oos_idx.max() >= self.holdout_start:
                 raise RuntimeError("FAIL_CLOSED: OOS split overlapped locked holdout window.")

@@ -112,6 +112,7 @@ class RegimeTransitionController:
         self.smoothed: Optional[Dict[str, float]] = None
         self.dominant_regime: Optional[str] = None
         self.bars_in_regime: int = 0
+        self.update_count: int = 0
         if self.state_file:
             self._load()
 
@@ -120,6 +121,7 @@ class RegimeTransitionController:
             "smoothed": self.smoothed,
             "dominant_regime": self.dominant_regime,
             "bars_in_regime": self.bars_in_regime,
+            "update_count": self.update_count,
         }
 
     def load_dict(self, data: Dict[str, object]) -> None:
@@ -134,41 +136,52 @@ class RegimeTransitionController:
         bars = int(data.get("bars_in_regime", 0) or 0)
         if bars < 0:
             raise ValueError(f"FAIL_CLOSED: Negative bars_in_regime {bars}.")
+        ucount = int(data.get("update_count", 0) or 0)
+        if ucount < 0:
+            raise ValueError(f"FAIL_CLOSED: Negative update_count {ucount}.")
         self.smoothed = dict(smoothed) if smoothed else None  # type: ignore[arg-type]
         self.dominant_regime = str(dom) if dom else None
         self.bars_in_regime = bars
+        self.update_count = ucount
+
+    def _load_unlocked(self) -> None:
+        import json
+        import os
+        if self.state_file and os.path.exists(self.state_file) and os.path.getsize(self.state_file) > 0:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                self.load_dict(json.load(f))
+
+    def _save_unlocked(self, lease: object) -> None:
+        import json
+        import os
+        os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
+        tmp = f"{self.state_file}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        with lease.atomic_write_guard():
+            os.replace(tmp, self.state_file)
 
     def _load(self) -> None:
-        import json
         import os
         from trading_system.app.bots.recovery_integrity import _file_lock
         if self.state_file and os.path.exists(self.state_file) and os.path.getsize(self.state_file) > 0:
             with _file_lock(self.state_file):
-                with open(self.state_file, "r", encoding="utf-8") as f:
-                    self.load_dict(json.load(f))
+                self._load_unlocked()
 
     def _save(self) -> None:
-        import json
-        import os
         from trading_system.app.bots.recovery_integrity import _file_lock
         if self.state_file:
-            os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
             with _file_lock(self.state_file) as lease:
-                tmp = f"{self.state_file}.tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.to_dict(), f, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                with lease.atomic_write_guard():
-                    os.replace(tmp, self.state_file)
+                self._save_unlocked(lease)
 
-    def update(self, raw_probs: Dict[str, float]) -> Tuple[Dict[str, float], str]:
-        _validate_probability_distribution(raw_probs)
+    def _apply_update_in_memory(self, raw_probs: Dict[str, float]) -> Tuple[Dict[str, float], str]:
         if self.smoothed is None:
             self.smoothed = dict(raw_probs)
             self.dominant_regime = max(self.smoothed, key=self.smoothed.get)
             self.bars_in_regime = 1
-            self._save()
+            self.update_count += 1
             return dict(self.smoothed), self.dominant_regime
 
         updated = {
@@ -195,8 +208,19 @@ class RegimeTransitionController:
                 self.bars_in_regime += 1
         else:
             self.bars_in_regime += 1
-        self._save()
+        self.update_count += 1
         return dict(self.smoothed), self.dominant_regime
+
+    def update(self, raw_probs: Dict[str, float]) -> Tuple[Dict[str, float], str]:
+        _validate_probability_distribution(raw_probs)
+        if self.state_file:
+            from trading_system.app.bots.recovery_integrity import _file_lock
+            with _file_lock(self.state_file) as lease:
+                self._load_unlocked()
+                res = self._apply_update_in_memory(raw_probs)
+                self._save_unlocked(lease)
+                return res
+        return self._apply_update_in_memory(raw_probs)
 
 
 # ---------------------------------------------------------------------------

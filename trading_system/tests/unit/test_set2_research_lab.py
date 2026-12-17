@@ -224,7 +224,7 @@ def test_set2_wfa_completeness_and_dsr_reference_check():
     assert compute_deflated_sharpe_ratio(rets, trial_count=trial_count) == pytest.approx(ref_dsr, rel=1e-6, abs=1e-6)
 
     # Unsorted/duplicate index, negative embargo, and train-window OOS leakage must fail closed
-    with pytest.raises(ValueError, match="embargo_days must be >= 0"):
+    with pytest.raises(ValueError, match="must be >= 0"):
         PurgedWalkForwardValidator(holdout_start=pd.Timestamp("2024-06-01"), embargo_days=-1)
     unsorted_dates = dates[::-1]
     with pytest.raises(ValueError, match="chronologically ordered"):
@@ -240,6 +240,14 @@ def test_set2_wfa_completeness_and_dsr_reference_check():
 
     with pytest.raises(RuntimeError, match="accessed timestamps outside train window"):
         wfa.run_walk_forward_backtest(dates, [{"k": 1}], leaky_train_eval, train_bars=60, oos_bars=20)
+
+    # Horizon-aware purging: label_horizon_bars + embargo_days must separate train and OOS
+    with pytest.raises(ValueError, match="label_horizon_bars"):
+        PurgedWalkForwardValidator(holdout_start=pd.Timestamp("2024-06-01"), label_horizon_bars=-1)
+    wfa_h = PurgedWalkForwardValidator(holdout_start=pd.Timestamp("2024-06-01"), embargo_days=5, label_horizon_bars=5)
+    h_splits = wfa_h.generate_splits(dates, train_bars=60, oos_bars=20)
+    for tr_idx, oos_idx in h_splits:
+        assert (dates.get_loc(oos_idx[0]) - dates.get_loc(tr_idx[-1])) >= 10
 
 
 
