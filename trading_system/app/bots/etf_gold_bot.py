@@ -505,7 +505,7 @@ class ETFGoldsPaperRunner:
             self.execution_mode,
             self.readiness_result,
             has_live_broker=False,
-            risk_snapshot_provider=build_authoritative_risk_snapshot,
+            risk_snapshot_provider=self._build_risk_snapshot,
         )
         self.process_open_partial_orders(
             quotes,
@@ -538,7 +538,7 @@ class ETFGoldsPaperRunner:
                 self.execution_mode,
                 self.readiness_result,
                 has_live_broker=False,
-                risk_snapshot_provider=build_authoritative_risk_snapshot,
+                risk_snapshot_provider=self._build_risk_snapshot,
             )
             logger.info(f"Rebalance triggered: {rebal_reason}")
 
@@ -742,6 +742,19 @@ class ETFGoldsPaperRunner:
             applied_fills.append(fill_id)
         return delta_sh
 
+    def _build_risk_snapshot(self) -> Dict[str, Any]:
+        from trading_system.app.monitoring.readiness import build_authoritative_risk_snapshot
+
+        data_dir = os.path.dirname(os.path.abspath(self.state_file))
+        mgr_state = os.path.join(data_dir, "manager_state.json")
+        mgr_ledger = os.path.join(data_dir, "manager_ledger.csv")
+        ledgers = [mgr_ledger] if os.path.exists(mgr_ledger) else [self.equity_log_file]
+        return build_authoritative_risk_snapshot(
+            manager_path=mgr_state,
+            ledger_csv_paths=ledgers,
+            order_journal_db_path=self.order_journal_file,
+        )
+
     def process_open_partial_orders(
         self,
         quotes: Dict[str, float],
@@ -759,7 +772,7 @@ class ETFGoldsPaperRunner:
             self.execution_mode,
             self.readiness_result,
             has_live_broker=False,
-            risk_snapshot_provider=build_authoritative_risk_snapshot,
+            risk_snapshot_provider=self._build_risk_snapshot,
         )
         progressed = 0
         for order in self.order_journal.get_open_partial_orders():

@@ -291,12 +291,32 @@ def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path
     with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
         enforce_execution_mode_gate("LIVE", ready, has_live_broker=True, live_risk_snapshot=incomplete_snap)
 
-    # Stale ledger evidence (> max_evidence_age_days) fails closed
+    # Stale ledger evidence (> max_evidence_age_days exact elapsed time) or future-dated ledger fails closed
     stale_ledger_snap = build_authoritative_risk_snapshot(
         ledger_csv_path=str(ledger_csv),
-        as_of=datetime(2026, 12, 16, tzinfo=timezone.utc),
+        as_of=datetime(2026, 2, 19, 12, 0, tzinfo=timezone.utc),  # 5.5 days after 2026-02-14
     )
     assert stale_ledger_snap["worst_reconciliation_gap_pct"] is None
+    future_ledger_snap = build_authoritative_risk_snapshot(
+        ledger_csv_path=str(ledger_csv),
+        as_of=datetime(2026, 2, 1, 0, 0, tzinfo=timezone.utc),
+    )
+    assert future_ledger_snap["worst_reconciliation_gap_pct"] is None
+
+    # Pending order with missing remaining_quantity or stale journal fails closed
+    import sqlite3
+    bad_db = tmp_path / "bad_orders.db"
+    conn = sqlite3.connect(str(bad_db))
+    conn.execute("CREATE TABLE paper_orders (status TEXT, remaining_quantity REAL, created_at TEXT)")
+    conn.execute("INSERT INTO paper_orders VALUES ('PARTIAL_FILL', NULL, ?)", (datetime.now(timezone.utc).isoformat(),))
+    conn.commit()
+    conn.close()
+    bad_j_snap = build_authoritative_risk_snapshot(
+        ledger_csv_path=str(ledger_csv),
+        order_journal_db_path=str(bad_db),
+        as_of=datetime(2026, 2, 15, 0, 0, tzinfo=timezone.utc),
+    )
+    assert bad_j_snap["execution_healthy"] is False
 
 
 def test_cro_exposure_scaling_constrains_order_quantities(tmp_path):
@@ -322,8 +342,19 @@ def test_cro_exposure_scaling_constrains_order_quantities(tmp_path):
     r_half.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=True, cro_exposure_scale=0.5)
     risky_half = sum(p["shares"] for s, p in r_half.state["positions"].items() if s != "LTGILTBEES.NS")
 
+    # CRO halt (cro_can_enter=False) blocks new risky buys
+    r_halt = ETFGoldsPaperRunner(
+        state_file=str(tmp_path / "s_halt.json"),
+        trades_file=str(tmp_path / "t_halt.csv"),
+        equity_log_file=str(tmp_path / "e_halt.csv"),
+    )
+    r_halt.run_daily_cycle(quotes=quotes, inav_quotes=inav, cro_can_enter=False, cro_exposure_scale=0.0)
+    risky_halt = sum(p["shares"] for s, p in r_halt.state["positions"].items() if s != "LTGILTBEES.NS")
+
     assert risky_full > 0
     assert risky_half == pytest.approx(risky_full * 0.5, rel=0.05)
+    assert risky_halt == 0
+    assert isinstance(r_full._build_risk_snapshot(), dict)
 
     # Kill-switch drill is strictly non-destructive to cro.state
     cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))

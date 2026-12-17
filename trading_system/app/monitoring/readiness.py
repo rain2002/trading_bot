@@ -383,7 +383,8 @@ def build_authoritative_risk_snapshot(
                 last_date = pd.Timestamp(last_row["date"])
                 if last_date.tzinfo is None:
                     last_date = last_date.tz_localize(timezone.utc)
-                if (now_dt - last_date.to_pydatetime()).days > max_evidence_age_days:
+                ledger_age_s = (now_dt - last_date.to_pydatetime()).total_seconds()
+                if ledger_age_s < -60.0 or ledger_age_s > float(max_evidence_age_days) * 86400.0:
                     all_valid = False
                     break
                 g = float(last_row["reconciliation_gap_pct"])
@@ -402,40 +403,68 @@ def build_authoritative_risk_snapshot(
         try:
             conn = sqlite3.connect(order_journal_db_path)
             try:
-                rows = conn.execute(
+                max_ts_row = conn.execute("SELECT MAX(created_at) FROM paper_orders").fetchone()
+                open_rows = conn.execute(
+                    "SELECT status, remaining_quantity, created_at FROM paper_orders "
+                    "WHERE UPPER(COALESCE(status, '')) IN ('PARTIAL_FILL', 'SUBMITTED', 'PENDING') "
+                    "OR (remaining_quantity IS NOT NULL AND remaining_quantity > 0)"
+                ).fetchall()
+                recent_rows = conn.execute(
                     "SELECT status, remaining_quantity, created_at FROM paper_orders ORDER BY rowid DESC LIMIT 50"
                 ).fetchall()
             finally:
                 conn.close()
-            if rows:
-                healthy = True
-                for status_raw, rem_qty, created_raw in rows:
-                    st = str(status_raw or "").upper()
-                    if st not in valid_statuses:
-                        healthy = False
-                        break
-                    if st == "REJECTED":
-                        # Recent rejection within lookback window flags execution unhealthy
-                        if created_raw:
+
+            if recent_rows and max_ts_row and max_ts_row[0]:
+                latest_j_dt = datetime.fromisoformat(str(max_ts_row[0]))
+                if latest_j_dt.tzinfo is None:
+                    latest_j_dt = latest_j_dt.replace(tzinfo=timezone.utc)
+                j_age_s = (now_dt - latest_j_dt).total_seconds()
+                healthy = (-60.0 <= j_age_s <= float(max_evidence_age_days) * 86400.0)
+
+                # Validate ALL outstanding / non-terminal orders without cap
+                if healthy:
+                    for status_raw, rem_qty, created_raw in open_rows:
+                        st = str(status_raw or "").upper()
+                        if st not in valid_statuses:
+                            healthy = False
+                            break
+                        if st in ("PARTIAL_FILL", "SUBMITTED", "PENDING"):
+                            if rem_qty is None or not _is_finite_num(rem_qty) or float(rem_qty) <= 0.0:
+                                healthy = False
+                                break
+                            if not created_raw:
+                                healthy = False
+                                break
                             cdt = datetime.fromisoformat(str(created_raw))
                             if cdt.tzinfo is None:
                                 cdt = cdt.replace(tzinfo=timezone.utc)
-                            if (now_dt - cdt).total_seconds() <= max_evidence_age_days * 86400.0:
+                            o_age_s = (now_dt - cdt).total_seconds()
+                            if o_age_s < -60.0 or o_age_s > 36.0 * 3600.0:
                                 healthy = False
                                 break
-                        else:
+                        elif st not in ("CANCELLED", "FILLED") or (rem_qty is not None and float(rem_qty) > 0.0 and st == "FILLED"):
                             healthy = False
                             break
-                    if st in ("PARTIAL_FILL", "SUBMITTED", "PENDING") and rem_qty is not None and float(rem_qty) > 0.0:
-                        if not created_raw:
+
+                # Validate recent terminal orders for unknown statuses or recent rejections
+                if healthy:
+                    for status_raw, _rem_qty, created_raw in recent_rows:
+                        st = str(status_raw or "").upper()
+                        if st not in valid_statuses:
                             healthy = False
                             break
-                        cdt = datetime.fromisoformat(str(created_raw))
-                        if cdt.tzinfo is None:
-                            cdt = cdt.replace(tzinfo=timezone.utc)
-                        if (now_dt - cdt).total_seconds() > 36.0 * 3600.0:
-                            healthy = False
-                            break
+                        if st == "REJECTED":
+                            if not created_raw:
+                                healthy = False
+                                break
+                            cdt = datetime.fromisoformat(str(created_raw))
+                            if cdt.tzinfo is None:
+                                cdt = cdt.replace(tzinfo=timezone.utc)
+                            r_age_s = (now_dt - cdt).total_seconds()
+                            if r_age_s < -60.0 or r_age_s <= float(max_evidence_age_days) * 86400.0:
+                                healthy = False
+                                break
                 derived_exec_healthy = healthy
         except Exception:
             derived_exec_healthy = False
