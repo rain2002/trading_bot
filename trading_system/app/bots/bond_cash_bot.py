@@ -781,6 +781,8 @@ class BondCashPaperRunner:
             self.state["cash"] += net_proceeds
             pos["shares"] -= sell_sh
 
+            if tax > 0:
+                self.order_journal.record_fill_tax(fill_id, tax)
             self.log_trade(
                 symbol=sym,
                 side="SELL",

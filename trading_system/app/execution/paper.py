@@ -98,10 +98,14 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     fill_qty REAL NOT NULL,
                     fill_price REAL NOT NULL,
                     fill_fees REAL NOT NULL,
+                    fill_tax REAL NOT NULL DEFAULT 0.0,
                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );
                 """
             )
+            fill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(paper_fills);").fetchall()]
+            if "fill_tax" not in fill_cols:
+                conn.execute("ALTER TABLE paper_fills ADD COLUMN fill_tax REAL NOT NULL DEFAULT 0.0;")
             conn.execute("COMMIT;")
 
     def _fingerprint(self, order: Any) -> str:
@@ -365,6 +369,20 @@ class PaperExecutionAdapter(ExecutionAdapter):
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def record_fill_tax(self, fill_id: str, fill_tax: float) -> None:
+        """Persists realized tax for a fill directly inside the authoritative SQLite journal."""
+        with self._conn_ctx() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    "UPDATE paper_fills SET fill_tax = ? WHERE fill_id = ?",
+                    (round(float(fill_tax), 4), fill_id),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
     def get_all_fills(self) -> List[Dict[str, Any]]:
         """Returns every recorded fill event across all orders in chronological order."""
         with self._conn_ctx() as conn:
@@ -388,11 +406,17 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     sym = str(rec.get("symbol", ""))
                     px = float(rec.get("price", 0.0) or 0.0)
                     fees = float(rec.get("fees_paid", rec.get("fees", 0.0)) or 0.0)
+                    tax = float(rec.get("tax_paid", 0.0) or 0.0)
                     ts_raw = str(rec.get("timestamp", ""))
                     date_tag = ts_raw[:10].replace("-", "") if len(ts_raw) >= 10 else "HIST"
                     signed_qty = shares if side == "BUY" else -shares
-                    order_id = f"{bot_prefix}-RECON-{date_tag}-{sym}-{side}-{int(round(shares))}-{idx}"
-                    fill_id = f"{order_id}#fill-1"
+                    existing_fid = str(rec.get("fill_id", "") or "").strip()
+                    if existing_fid and existing_fid not in ("nan", "None"):
+                        fill_id = existing_fid
+                        order_id = existing_fid.split("#fill-")[0]
+                    else:
+                        order_id = f"{bot_prefix}-RECON-{date_tag}-{sym}-{side}-{int(round(shares))}-{idx}"
+                        fill_id = f"{order_id}#fill-1"
                     fp = self._fingerprint({"symbol": sym, "quantity": signed_qty, "price_hint": px})
                     conn.execute(
                         """
@@ -407,10 +431,10 @@ class PaperExecutionAdapter(ExecutionAdapter):
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO paper_fills (
-                            fill_id, order_id, symbol, fill_qty, fill_price, fill_fees, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            fill_id, order_id, symbol, fill_qty, fill_price, fill_fees, fill_tax, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (fill_id, order_id, sym, signed_qty, px, fees, ts_raw or None),
+                        (fill_id, order_id, sym, signed_qty, px, fees, tax, ts_raw or None),
                     )
                     reconstructed.append({"order_id": order_id, "fill_id": fill_id, "shares": shares})
                 conn.execute("COMMIT;")

@@ -692,6 +692,8 @@ class ETFGoldsPaperRunner:
             pos["shares"] -= sell_sh
             if pos["shares"] <= 0:
                 del self.state["positions"][sym]
+            if tax > 0:
+                self.order_journal.record_fill_tax(fill_id, tax)
             self.log_trade(sym, "SELL", sell_sh, fill_px, proceeds, fill_fees, tax, fill_id=fill_id, trade_timestamp=now_dt)
             logger.info(f"Sold {sell_sh} shs of {sym} @ INR {fill_px:.2f} (Proceeds: INR {proceeds:.2f})")
             applied_map[order_id] = already_applied + sell_sh

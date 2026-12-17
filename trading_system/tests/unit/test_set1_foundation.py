@@ -991,5 +991,130 @@ def test_set126_multiple_partial_fills_restart_recovery(tmp_path):
     assert len(pd.read_csv(t_f)) == 2
 
 
+def test_set127_invalid_fill_timestamp_fails_closed(tmp_path):
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    s_f = str(tmp_path / "s.json")
+    t_f = str(tmp_path / "t.csv")
+    e_f = str(tmp_path / "e.csv")
+    r1 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    r1.order_journal.submit_order({
+        "client_order_id": "ETF-BAD-FILL-TS",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 10,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    with r1.order_journal._conn_ctx() as conn:
+        conn.execute("UPDATE paper_fills SET created_at = 'not-a-date' WHERE order_id = 'ETF-BAD-FILL-TS'")
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED: Invalid historical fill timestamp"):
+        ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+
+def test_set127_1to1_trade_log_reconciliation_catches_duplicate_and_unexpected(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    s_f = str(tmp_path / "s.json")
+    t_f = str(tmp_path / "t.csv")
+    e_f = str(tmp_path / "e.csv")
+    r1 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-1TO1-1",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 10,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    r1._apply_order_fill("GOLDBEES.NS", "BUY", rec, datetime.now(timezone.utc))
+    r1._save_state()
+
+    # 1. Duplicate fill_id row in CSV -> fails closed
+    df = pd.read_csv(t_f, dtype={"fill_id": str})
+    pd.concat([df, df], ignore_index=True).to_csv(t_f, index=False)
+    with pytest.raises(RuntimeError, match="Duplicate fill_id detected"):
+        ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+    # 2. Equal count but wrong/unexpected fill_id -> fails closed
+    df_bad = df.copy()
+    df_bad.loc[0, "fill_id"] = "UNEXPECTED-FILL-999"
+    df_bad.to_csv(t_f, index=False)
+    with pytest.raises(RuntimeError, match="Trade log missing fill_id"):
+        ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+
+def test_set127_independent_sqlite_fill_tax_reconciliation(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
+
+    s_f = str(tmp_path / "s.json")
+    t_f = str(tmp_path / "t.csv")
+    e_f = str(tmp_path / "e.csv")
+    r1 = ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    buy_rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-TAX-BUY",
+        "symbol": "GOLDBEES.NS",
+        "quantity": 10,
+        "price_hint": 100.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    r1._apply_order_fill("GOLDBEES.NS", "BUY", buy_rec, datetime(2025, 1, 1, tzinfo=timezone.utc))
+    sell_rec = r1.order_journal.submit_order({
+        "client_order_id": "ETF-TAX-SELL",
+        "symbol": "GOLDBEES.NS",
+        "quantity": -10,
+        "price_hint": 200.0,
+        "fee_bps": 0.0,
+        "flat_fee": 0.0,
+    })
+    r1._apply_order_fill("GOLDBEES.NS", "SELL", sell_rec, datetime(2025, 6, 1, tzinfo=timezone.utc))
+    r1._save_state()
+
+    # Verify fill_tax is persisted directly in SQLite
+    fills = r1.order_journal.get_order_fills("ETF-TAX-SELL")
+    assert fills[0]["fill_tax"] == pytest.approx(150.0)
+
+    # Tamper with CSV tax_paid -> independent SQLite fill_tax check catches mismatch
+    df = pd.read_csv(t_f, dtype={"fill_id": str})
+    df.loc[df["side"] == "SELL", "tax_paid"] = 0.0
+    df.to_csv(t_f, index=False)
+    with pytest.raises(RuntimeError, match="Tax ledger mismatch"):
+        ETFGoldsPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+
+def test_set127_locked_atomic_csv_logging(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import pandas as pd
+    from trading_system.app.bots.recovery_integrity import append_trade_idempotent
+
+    t_f = str(tmp_path / "concurrent_trades.csv")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(
+                lambda _: append_trade_idempotent(
+                    trades_file=t_f,
+                    bot_name="ETF_AND_GOLD",
+                    symbol="GOLDBEES.NS",
+                    side="BUY",
+                    shares=10,
+                    price=100.0,
+                    total_cost=1001.0,
+                    fees=1.0,
+                    tax=0.0,
+                    fill_id="CONC-FILL-1",
+                ),
+                range(8),
+            )
+        )
+    assert results.count(True) == 1
+    assert len(pd.read_csv(t_f)) == 1
+    assert not (tmp_path / "concurrent_trades.csv.lock").exists()
+
+
+
 
 
