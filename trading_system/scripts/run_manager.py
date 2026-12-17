@@ -37,10 +37,15 @@ from trading_system.app.risk.cro import ChiefRiskOfficer
 logger = logging.getLogger("CentralPortfolioManager")
 
 
-def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -> bool:
+def is_bot_state_stale(
+    last_run_timestamp_str: Optional[str],
+    as_of: datetime,
+    holidays: Optional[set] = None,
+    special_sessions: Optional[set] = None,
+) -> bool:
     """
-    Checks if bot state is older than one full trading day (48h max threshold for weekdays).
-    Fails closed (returns True) if last_run_timestamp_str is missing or unparseable.
+    Checks if bot state has missed more than one NSE trading session relative to `as_of`
+    (using `is_nse_trading_day`). Fails closed (returns True) on missing, invalid, or future timestamps.
     """
     if not last_run_timestamp_str:
         return True
@@ -48,10 +53,23 @@ def is_bot_state_stale(last_run_timestamp_str: Optional[str], as_of: datetime) -
         ts = datetime.fromisoformat(last_run_timestamp_str)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
-        diff = as_of - ts
-        # Over weekend allow up to 72h, on weekdays 48h
-        max_allowed_hours = 72 if as_of.weekday() in (0, 6) else 48
-        return diff > timedelta(hours=max_allowed_hours)
+        as_of_utc = as_of.astimezone(timezone.utc) if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+        if ts > as_of_utc + timedelta(minutes=5):
+            return True
+
+        ist = timezone(timedelta(hours=5, minutes=30))
+        ts_d = ts.astimezone(ist).date()
+        as_of_d = as_of_utc.astimezone(ist).date()
+        if as_of_d <= ts_d:
+            return False
+
+        nse_days = 0
+        d = ts_d + timedelta(days=1)
+        while d <= as_of_d:
+            if is_nse_trading_day(d, holidays=holidays, special_sessions=special_sessions):
+                nse_days += 1
+            d += timedelta(days=1)
+        return nse_days > 1
     except Exception:
         return True
 
@@ -65,25 +83,32 @@ def check_missed_session_gap(
     """
     Returns the number of NSE trading sessions elapsed between prev_session_date
     and cur_session_date if > 1 (indicating missed trading session(s)), else None.
-    Uses `is_nse_trading_day` (holidays + special sessions) rather than plain weekdays.
+    Fails closed (raises ValueError) on malformed or reversed dates.
     """
     if not prev_session_date or not cur_session_date:
         return None
     try:
-        from datetime import timedelta as _td
-        prev_d = pd.Timestamp(str(prev_session_date)[:10]).date()
-        cur_d = pd.Timestamp(str(cur_session_date)[:10]).date()
-        if cur_d <= prev_d:
-            return None
-        nse_days = 0
-        d = prev_d + _td(days=1)
-        while d <= cur_d:
-            if is_nse_trading_day(d, holidays=holidays, special_sessions=special_sessions):
-                nse_days += 1
-            d += _td(days=1)
-        return nse_days if nse_days > 1 else None
-    except Exception:
+        prev_d = datetime.strptime(str(prev_session_date)[:10], "%Y-%m-%d").date()
+        cur_d = datetime.strptime(str(cur_session_date)[:10], "%Y-%m-%d").date()
+    except Exception as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: Invalid session date in gap check: prev={prev_session_date!r}, cur={cur_session_date!r}"
+        ) from exc
+
+    if cur_d < prev_d:
+        raise ValueError(
+            f"FAIL_CLOSED: Regression in session dates: cur={cur_session_date} < prev={prev_session_date}"
+        )
+    if cur_d == prev_d:
         return None
+
+    nse_days = 0
+    d = prev_d + timedelta(days=1)
+    while d <= cur_d:
+        if is_nse_trading_day(d, holidays=holidays, special_sessions=special_sessions):
+            nse_days += 1
+        d += timedelta(days=1)
+    return nse_days if nse_days > 1 else None
 
 
 # Official NSE Equity Trading Holidays
@@ -823,7 +848,7 @@ def execute_manager_cycle(
     missed_session_warning = None
     if missed_bdays is not None:
         missed_session_warning = (
-            f"MISSED_SESSION_DETECTED: {missed_bdays - 1} weekday session(s) missed "
+            f"MISSED_SESSION_DETECTED: {missed_bdays - 1} NSE trading session(s) missed "
             f"between {prev_session_date} and {session_date}"
         )
         logger.warning(f"[ALERT] {missed_session_warning}")

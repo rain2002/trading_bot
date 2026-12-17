@@ -1132,6 +1132,22 @@ def test_set1211_manager_missed_session_uses_nse_calendar():
     assert check_missed_session_gap("2026-10-19", "2026-10-22") == 2
 
 
+def test_set1212_manager_staleness_and_gap_fail_closed():
+    from trading_system.scripts.run_manager import is_bot_state_stale, check_missed_session_gap
+
+    # Monday 2026-10-19 -> Wednesday 2026-10-21 (Tuesday 2026-10-20 is NSE holiday -> 1 NSE session -> fresh)
+    assert is_bot_state_stale("2026-10-19T10:30:00+00:00", datetime(2026, 10, 21, 10, 30, tzinfo=timezone.utc)) is False
+    # Monday 2026-10-19 -> Thursday 2026-10-22 (2 NSE sessions -> stale)
+    assert is_bot_state_stale("2026-10-19T10:30:00+00:00", datetime(2026, 10, 22, 10, 30, tzinfo=timezone.utc)) is True
+
+    # Invalid or reversed session dates must fail closed (raise ValueError)
+    with pytest.raises(ValueError, match="FAIL_CLOSED: Invalid session date"):
+        check_missed_session_gap("not-a-date", "2026-12-16")
+    with pytest.raises(ValueError, match="FAIL_CLOSED: Regression in session dates"):
+        check_missed_session_gap("2026-12-17", "2026-12-16")
+
+
+
 
 
 

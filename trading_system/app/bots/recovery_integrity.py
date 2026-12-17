@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -64,14 +65,46 @@ def _get_thread_lock(lock_path: str) -> threading.RLock:
 
 
 class _FenceLease:
-    """Represents an active lock lease with fencing-token validation."""
+    """
+    Represents an active lock lease with atomic renewal, SQLite-backed fencing
+    (`BEGIN IMMEDIATE`), and atomic write guarding.
+    """
 
-    def __init__(self, lock_path: str, host: str, pid: int, fence_token: str, stale_after_s: float):
+    def __init__(self, target_path: str, lock_path: str, host: str, pid: int, fence_token: str, stale_after_s: float):
+        self.target_path = target_path
         self.lock_path = lock_path
+        self.lease_db_path = f"{target_path}.lease.db"
         self.host = host
         self.pid = pid
         self.fence_token = fence_token
         self.stale_after_s = stale_after_s
+
+    def _connect_lease_db(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.lease_db_path, timeout=10.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=DELETE;")
+        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lock_leases (
+                resource TEXT PRIMARY KEY,
+                fence_token TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            """
+        )
+        return conn
+
+    def register_in_db(self) -> None:
+        conn = self._connect_lease_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "INSERT OR REPLACE INTO lock_leases (resource, fence_token, updated_at) VALUES (?, ?, ?)",
+                (self.target_path, self.fence_token, time.time()),
+            )
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
 
     def read_owner(self) -> Tuple[str, int, float, str]:
         with open(self.lock_path, "r", encoding="utf-8") as lf:
@@ -92,17 +125,57 @@ class _FenceLease:
             raise RuntimeError(
                 f"FAIL_CLOSED: Lock fencing token lost (expected={self.fence_token}, actual={tok})."
             )
+        conn = self._connect_lease_db()
+        try:
+            row = conn.execute(
+                "SELECT fence_token FROM lock_leases WHERE resource = ?", (self.target_path,)
+            ).fetchone()
+            if row is not None and row[0] != self.fence_token:
+                raise RuntimeError(
+                    f"FAIL_CLOSED: Lock fencing token lost in lease DB (expected={self.fence_token}, actual={row[0]})."
+                )
+        finally:
+            conn.close()
+
+    @contextmanager
+    def atomic_write_guard(self):
+        """
+        Holds an OS-enforced SQLite `BEGIN IMMEDIATE` exclusive transaction on `lease.db`
+        and verifies the fencing token inside that transaction before & during the protected write.
+        """
+        conn = self._connect_lease_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            self.assert_valid()
+            yield
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def renew(self) -> bool:
-        """Extends lease expiration only if this lease still owns the fencing token."""
+        """Atomically extends lease expiration via temp file + os.replace (never truncating in-place)."""
         try:
             _, _, _, tok = self.read_owner()
             if tok != self.fence_token:
                 return False
             new_exp = time.time() + self.stale_after_s
-            with open(self.lock_path, "w", encoding="utf-8") as lf:
+            tmp_renew = f"{self.lock_path}.renew.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+            with open(tmp_renew, "w", encoding="utf-8") as lf:
                 lf.write(f"{self.host}|{self.pid}|{new_exp:.3f}|{self.fence_token}")
                 lf.flush()
+                os.fsync(lf.fileno())
+            # Re-verify ownership before atomic replace
+            _, _, _, tok2 = self.read_owner()
+            if tok2 != self.fence_token:
+                os.unlink(tmp_renew)
+                return False
+            os.replace(tmp_renew, self.lock_path)
             return True
         except OSError:
             return False
@@ -133,7 +206,8 @@ def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float =
                 os.write(fd, f"{local_host}|{os.getpid()}|{lease_expires:.3f}|{fence_token}".encode("utf-8"))
                 os.close(fd)
                 fd = None
-                lease = _FenceLease(lock_path, local_host, os.getpid(), fence_token, stale_after_s)
+                lease = _FenceLease(target_path, lock_path, local_host, os.getpid(), fence_token, stale_after_s)
+                lease.register_in_db()
                 break
             except FileExistsError:
                 try:
@@ -249,8 +323,8 @@ def append_trade_idempotent(
             new_df = pd.concat([existing_df, pd.DataFrame([record])], ignore_index=True)
         else:
             new_df = pd.DataFrame([record])
-        lease.assert_valid()
-        _atomic_write_df(new_df, trades_file)
+        with lease.atomic_write_guard():
+            _atomic_write_df(new_df, trades_file)
         return True
 
 
@@ -591,7 +665,7 @@ def _reconcile_cash_events_1to1(all_cash_events: List[Dict[str, Any]], cash_csv_
             round(float(ev["amount"]), 2),
             str(ev.get("event_date") or "")[:10],
         )
-        match_idx = None
+        matches = []
         for idx, tr in enumerate(unmatched):
             c_key = (
                 str(tr["side"]).upper(),
@@ -600,8 +674,11 @@ def _reconcile_cash_events_1to1(all_cash_events: List[Dict[str, Any]], cash_csv_
                 str(tr.get("timestamp") or "")[:10],
             )
             if c_key == j_key:
-                match_idx = idx
-                break
-        if match_idx is None:
+                matches.append(idx)
+        if not matches:
             raise RuntimeError(f"FAIL_CLOSED: SQLite cash event {ev['event_id']} {j_key} has no matching CSV row.")
-        unmatched.pop(match_idx)
+        if len(matches) > 1:
+            raise RuntimeError(
+                f"FAIL_CLOSED: Ambiguous legacy cash-event match ({len(matches)} CSV rows) for {ev['event_id']} {j_key}."
+            )
+        unmatched.pop(matches[0])

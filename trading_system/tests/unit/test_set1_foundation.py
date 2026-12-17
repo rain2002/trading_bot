@@ -1408,6 +1408,40 @@ def test_set1211_cash_event_date_reconciliation(tmp_path):
         BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
 
 
+def test_set1212_atomic_write_guard_blocks_stolen_lease_and_ambiguous_legacy(tmp_path):
+    import time
+    from trading_system.app.bots.recovery_integrity import _file_lock, _reconcile_cash_events_1to1
+
+    target = str(tmp_path / "fenced.csv")
+    with _file_lock(target, timeout_s=1.0, stale_after_s=0.2) as lease:
+        assert lease.renew() is True
+        # Steal fencing token in lease DB before atomic_write_guard()
+        conn = lease._connect_lease_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("UPDATE lock_leases SET fence_token = 'COMPETITOR' WHERE resource = ?", (target,))
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+
+        with pytest.raises(RuntimeError, match="Lock fencing token lost in lease DB"):
+            with lease.atomic_write_guard():
+                pass
+
+    # Ambiguous legacy cash-event match without fill_id must fail closed
+    events = [
+        {"event_id": "E1", "event_type": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "amount": 4.5, "event_date": "2026-12-15"},
+        {"event_id": "E2", "event_type": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "amount": 4.5, "event_date": "2026-12-15"},
+    ]
+    csv_rows = [
+        {"side": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "net_cash_impact": -4.5, "timestamp": "2026-12-15 10:00:00"},
+        {"side": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "net_cash_impact": -4.5, "timestamp": "2026-12-15 10:00:00"},
+    ]
+    with pytest.raises(RuntimeError, match="Ambiguous legacy cash-event match"):
+        _reconcile_cash_events_1to1(events, csv_rows)
+
+
+
 
 
 
