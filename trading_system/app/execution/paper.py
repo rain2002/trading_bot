@@ -422,16 +422,35 @@ class PaperExecutionAdapter(ExecutionAdapter):
         with self._conn_ctx() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                cur = conn.execute(
+                existing = conn.execute(
+                    "SELECT event_type, symbol, amount, event_date FROM paper_cash_events WHERE event_id = ?",
+                    (event_id,),
+                ).fetchone()
+                if existing is not None:
+                    same = (
+                        str(existing["event_type"]).upper() == str(event_type).upper()
+                        and str(existing["symbol"] or "") == str(symbol or "")
+                        and abs(float(existing["amount"]) - round(float(amount), 4)) <= 1e-4
+                        and str(existing["event_date"]) == str(event_date)
+                    )
+                    if not same:
+                        raise RuntimeError(
+                            f"FAIL_CLOSED: CASH_EVENT_CONFLICT for event_id={event_id}: "
+                            f"existing={dict(existing)}, new=({event_type}, {symbol}, {amount}, {event_date})"
+                        )
+                    conn.execute("COMMIT;")
+                    return False
+
+                conn.execute(
                     """
-                    INSERT OR IGNORE INTO paper_cash_events (
+                    INSERT INTO paper_cash_events (
                         event_id, event_type, symbol, amount, event_date, notes
                     ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (event_id, str(event_type).upper(), symbol, round(float(amount), 4), str(event_date), notes),
                 )
                 conn.execute("COMMIT;")
-                return cur.rowcount == 1
+                return True
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise

@@ -1297,6 +1297,78 @@ def test_set129_ownership_aware_lock_protects_live_pid_and_races_dead_pid(tmp_pa
     assert not os.path.exists(lock_path)
 
 
+def test_set1210_cash_event_1to1_reconciliation_and_conflict(tmp_path):
+    import pandas as pd
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+
+    s_f = str(tmp_path / "b_state.json")
+    t_f = str(tmp_path / "b_trades.csv")
+    e_f = str(tmp_path / "b_eq.csv")
+
+    b1 = BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    b_quotes = {"LIQUIDBEES.NS": 1000.0, "LTGILTBEES.NS": 30.0}
+    b1.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=datetime(2026, 12, 14, 10, 30, tzinfo=timezone.utc))
+    res2 = b1.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=datetime(2026, 12, 15, 10, 30, tzinfo=timezone.utc))
+    amt = res2["daily_carry_credited"]
+
+    # 1. Identical duplicate event_id is idempotent (returns False); conflicting amount fails closed
+    assert b1.order_journal.record_cash_event("CARRY-2026-12-15", "DIVIDEND_CARRY", amt, "2026-12-15", "LIQUIDBEES.NS") is False
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: CASH_EVENT_CONFLICT"):
+        b1.order_journal.record_cash_event("CARRY-2026-12-15", "DIVIDEND_CARRY", amt + 10.0, "2026-12-15", "LIQUIDBEES.NS")
+
+    # 2. Tamper CSV cash event amount -> 1-to-1 cash-event reconciliation fails closed
+    df = pd.read_csv(t_f, dtype={"fill_id": str})
+    df.loc[df["fill_id"] == "CARRY-2026-12-15", "net_cash_impact"] = -999.0
+    df.to_csv(t_f, index=False)
+    with pytest.raises(RuntimeError, match="Cash event mismatch"):
+        BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+
+
+def test_set1210_carry_replay_restores_last_carry_date_and_same_session_idempotency(tmp_path):
+    from trading_system.app.bots.bond_cash_bot import BondCashPaperRunner
+
+    s_f = str(tmp_path / "b_state.json")
+    t_f = str(tmp_path / "b_trades.csv")
+    e_f = str(tmp_path / "b_eq.csv")
+
+    b1 = BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    b_quotes = {"LIQUIDBEES.NS": 1000.0, "LTGILTBEES.NS": 30.0}
+    b1.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=datetime(2026, 12, 14, 10, 30, tzinfo=timezone.utc))
+
+    # Crash after SQLite carry insert before JSON save
+    b1.order_journal.record_cash_event("CARRY-2026-12-15", "DIVIDEND_CARRY", 4.5, "2026-12-15", "LIQUIDBEES.NS")
+    b2 = BondCashPaperRunner(state_file=s_f, trades_file=t_f, equity_log_file=e_f)
+    assert b2.state["last_carry_date"] == "2026-12-15"
+
+    # Running another cycle on the same session date reports 0.0 newly credited carry
+    res_repeat = b2.run_daily_cycle(quotes=b_quotes, market_data={}, as_of=datetime(2026, 12, 15, 10, 30, tzinfo=timezone.utc))
+    assert res_repeat["daily_carry_credited"] == pytest.approx(0.0)
+
+
+def test_set1210_remote_host_expired_lease_reclamation(tmp_path):
+    import os
+    import time
+    from trading_system.app.bots.recovery_integrity import _file_lock
+
+    target = str(tmp_path / "remote.csv")
+    lock_path = f"{target}.lock"
+
+    # 1. Active (unexpired) remote lease -> times out fail-closed
+    with open(lock_path, "w") as f:
+        f.write(f"remote-runner-2|4321|{time.time() + 60.0:.3f}|abc123")
+    with pytest.raises(TimeoutError, match="FAIL_CLOSED: Timed out acquiring trade log lock"):
+        with _file_lock(target, timeout_s=0.1, stale_after_s=60.0):
+            pass
+
+    # 2. Expired remote lease -> safely reclaimed atomically
+    with open(lock_path, "w") as f:
+        f.write(f"remote-runner-2|4321|{time.time() - 10.0:.3f}|abc123")
+    with _file_lock(target, timeout_s=0.5, stale_after_s=60.0):
+        assert os.path.exists(lock_path)
+    assert not os.path.exists(lock_path)
+
+
+
 
 
 

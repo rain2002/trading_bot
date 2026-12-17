@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 import os
 import socket
 import sys
+import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -50,52 +52,81 @@ def _is_pid_alive(pid: int) -> bool:
         return True
 
 
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _get_thread_lock(lock_path: str) -> threading.RLock:
+    with _THREAD_LOCKS_GUARD:
+        if lock_path not in _THREAD_LOCKS:
+            _THREAD_LOCKS[lock_path] = threading.RLock()
+        return _THREAD_LOCKS[lock_path]
+
+
 @contextmanager
 def _file_lock(target_path: str, timeout_s: float = 10.0, stale_after_s: float = 60.0):
     """
-    Ownership-aware exclusive lockfile guard for atomic CSV read-check-write.
-    Only reclaims an aged lock if the owning PID on the same host is confirmed dead.
+    Lease-based ownership-aware exclusive lockfile guard for atomic CSV read-check-write.
+    - Same-host locks: never reclaimed while owning PID is alive; dead PIDs are reclaimed atomically.
+    - Remote-host locks: reclaimed atomically only after explicit lease expiration (`lease_expires_at`).
     """
     lock_path = f"{target_path}.lock"
+    tlock = _get_thread_lock(os.path.abspath(lock_path))
+    if not tlock.acquire(timeout=timeout_s):
+        raise TimeoutError(f"FAIL_CLOSED: Timed out acquiring thread lock {lock_path}")
     deadline = time.monotonic() + timeout_s
     local_host = socket.gethostname()
     fd = None
-    while True:
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{local_host}|{os.getpid()}|{time.time():.3f}".encode("utf-8"))
-            break
-        except FileExistsError:
+    try:
+        while True:
             try:
-                age_s = time.time() - os.path.getmtime(lock_path)
-                if age_s > stale_after_s:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                lease_expires = time.time() + stale_after_s
+                fence_token = uuid.uuid4().hex[:8]
+                os.write(fd, f"{local_host}|{os.getpid()}|{lease_expires:.3f}|{fence_token}".encode("utf-8"))
+                break
+            except FileExistsError:
+                try:
+                    now_ts = time.time()
+                    age_s = now_ts - os.path.getmtime(lock_path)
                     with open(lock_path, "r", encoding="utf-8") as lf:
                         parts = lf.read().strip().split("|")
                     owner_host = parts[0] if len(parts) >= 2 else ""
                     owner_pid = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
-                    if owner_host == local_host and owner_pid > 0 and not _is_pid_alive(owner_pid):
-                        # Atomic claim before unlink so concurrent reclaimers cannot delete a fresh lock
-                        reclaim_path = f"{lock_path}.reclaim.{os.getpid()}"
+                    lease_exp = float(parts[2]) if len(parts) >= 3 else (os.path.getmtime(lock_path) + stale_after_s)
+                    can_reclaim = False
+                    if owner_host == local_host:
+                        if owner_pid > 0 and not _is_pid_alive(owner_pid) and (age_s > stale_after_s or now_ts > lease_exp):
+                            can_reclaim = True
+                    elif now_ts > lease_exp or age_s > stale_after_s:
+                        can_reclaim = True
+
+                    if can_reclaim:
+                        reclaim_path = f"{lock_path}.reclaim.{os.getpid()}.{uuid.uuid4().hex[:6]}"
                         try:
                             os.rename(lock_path, reclaim_path)
                             os.unlink(reclaim_path)
                             continue
                         except OSError:
                             pass
-            except OSError:
-                pass
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"FAIL_CLOSED: Timed out acquiring trade log lock {lock_path}")
-            time.sleep(0.02)
-    try:
+                except (OSError, ValueError):
+                    pass
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"FAIL_CLOSED: Timed out acquiring trade log lock {lock_path}")
+                time.sleep(0.02)
         yield
     finally:
         if fd is not None:
             os.close(fd)
-        try:
-            os.unlink(lock_path)
-        except OSError:
-            pass
+            for _ in range(10):
+                try:
+                    os.unlink(lock_path)
+                    break
+                except PermissionError:
+                    time.sleep(0.01)
+                except OSError:
+                    break
+        tlock.release()
 
 
 def _atomic_write_df(df: pd.DataFrame, path: str) -> None:
@@ -344,8 +375,14 @@ def ensure_journal_integrity_and_replay(
         if eid not in applied_ev:
             amt = float(ev["amount"])
             bot.state["cash"] = round(float(bot.state["cash"]) + amt, 2)
-            if ev["event_type"] == "DIVIDEND_CARRY" and "total_carry_earned" in bot.state:
-                bot.state["total_carry_earned"] = round(float(bot.state.get("total_carry_earned", 0.0)) + amt, 2)
+            if ev["event_type"] == "DIVIDEND_CARRY":
+                if "total_carry_earned" in bot.state:
+                    bot.state["total_carry_earned"] = round(float(bot.state.get("total_carry_earned", 0.0)) + amt, 2)
+                if ev.get("event_date"):
+                    prev_cd = bot.state.get("last_carry_date")
+                    ev_cd = str(ev["event_date"])
+                    if prev_cd is None or ev_cd > str(prev_cd):
+                        bot.state["last_carry_date"] = ev_cd
             applied_ev.append(eid)
             bot.log_trade(
                 symbol=str(ev.get("symbol") or "LIQUIDBEES.NS"),
@@ -431,5 +468,51 @@ def ensure_journal_integrity_and_replay(
                 f"FAIL_CLOSED: Tax ledger mismatch: SQLite fill_tax={journal_total_tax:.2f}, csv={csv_total_tax:.2f}."
             )
 
-        # 3. Exact 1-to-1 journal-to-trade reconciliation
+        # 3. Exact 1-to-1 journal-to-trade and cash-event reconciliation
         _reconcile_journal_and_trades_1to1(all_fills, trades_records)
+        _reconcile_cash_events_1to1(all_cash_events, cash_csv_records)
+
+
+def _reconcile_cash_events_1to1(all_cash_events: List[Dict[str, Any]], cash_csv_records: List[Dict[str, Any]]) -> None:
+    """Enforces exact one-to-one reconciliation between SQLite paper_cash_events and CSV cash rows."""
+    csv_ids = [
+        str(r.get("fill_id", "")).strip()
+        for r in cash_csv_records
+        if r.get("fill_id") is not None and str(r.get("fill_id", "")).strip() not in ("", "nan", "None")
+    ]
+    if len(csv_ids) != len(set(csv_ids)):
+        raise RuntimeError("FAIL_CLOSED: Duplicate cash event_id detected in trade log.")
+
+    if csv_ids and len(csv_ids) == len(cash_csv_records):
+        journal_by_id = {str(ev["event_id"]): ev for ev in all_cash_events}
+        csv_by_id = {str(r["fill_id"]).strip(): r for r in cash_csv_records}
+        missing = set(journal_by_id.keys()) - set(csv_by_id.keys())
+        unexpected = set(csv_by_id.keys()) - set(journal_by_id.keys())
+        if missing:
+            raise RuntimeError(f"FAIL_CLOSED: Trade log missing cash event_id(s): {sorted(missing)}")
+        if unexpected:
+            raise RuntimeError(f"FAIL_CLOSED: Trade log has unexpected cash event_id(s): {sorted(unexpected)}")
+        for eid, ev in journal_by_id.items():
+            tr = csv_by_id[eid]
+            j_key = (str(ev["event_type"]).upper(), str(ev.get("symbol") or ""), round(float(ev["amount"]), 2))
+            c_key = (str(tr["side"]).upper(), str(tr.get("symbol") or ""), round(-float(tr.get("net_cash_impact", 0.0) or 0.0), 2))
+            if j_key != c_key:
+                raise RuntimeError(f"FAIL_CLOSED: Cash event mismatch for {eid}: journal={j_key}, csv={c_key}")
+        return
+
+    if len(cash_csv_records) != len(all_cash_events):
+        raise RuntimeError(
+            f"FAIL_CLOSED: Cash event CSV row count ({len(cash_csv_records)}) does not match SQLite ({len(all_cash_events)})."
+        )
+    unmatched = list(cash_csv_records)
+    for ev in all_cash_events:
+        j_key = (str(ev["event_type"]).upper(), str(ev.get("symbol") or ""), round(float(ev["amount"]), 2))
+        match_idx = None
+        for idx, tr in enumerate(unmatched):
+            c_key = (str(tr["side"]).upper(), str(tr.get("symbol") or ""), round(-float(tr.get("net_cash_impact", 0.0) or 0.0), 2))
+            if c_key == j_key:
+                match_idx = idx
+                break
+        if match_idx is None:
+            raise RuntimeError(f"FAIL_CLOSED: SQLite cash event {ev['event_id']} {j_key} has no matching CSV row.")
+        unmatched.pop(match_idx)

@@ -593,6 +593,8 @@ class BondCashPaperRunner:
                     self.state["cash"] = round(self.state["cash"] + daily_carry_credited, 2)
                     self.state["total_carry_earned"] = round(self.state.get("total_carry_earned", 0.0) + daily_carry_credited, 2)
                     applied_ev.append(carry_event_id)
+                else:
+                    daily_carry_credited = 0.0
                 self.state["last_carry_date"] = session_date
                 logger.info(f"Credited daily overnight carry: INR {daily_carry_credited:.2f} (Cumulative: INR {self.state['total_carry_earned']:.2f})")
 
