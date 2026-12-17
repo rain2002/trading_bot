@@ -1,0 +1,77 @@
+"""Unit tests for Set 3: Market Intelligence & Multi-Strategy Portfolio (Tasks 13-18)."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from trading_system.app.portfolio.market_intelligence import (
+    ProbabilisticRegimeEngine,
+    REGIMES,
+    RegimeTransitionController,
+    allocate_multi_strategy_portfolio,
+    apply_portfolio_risk_and_liquidity_overlay,
+    map_regimes_to_strategy_budgets,
+)
+
+
+def test_task13_probabilistic_regime_engine_distributions():
+    engine = ProbabilisticRegimeEngine()
+    # Bull trend series
+    bull_px = pd.Series(100.0 * np.cumprod(1.0 + np.full(80, 0.003)))
+    probs_bull = engine.estimate_probabilities(bull_px)
+    assert set(probs_bull.keys()) == set(REGIMES)
+    assert sum(probs_bull.values()) == pytest.approx(1.0, abs=1e-4)
+    assert probs_bull["BULL_TREND"] > probs_bull["CRISIS"]
+
+    # Crisis drawdown + high vol series
+    rng = np.random.default_rng(1)
+    crash_rets = np.concatenate([np.zeros(40), np.full(20, -0.02) + rng.normal(0, 0.03, 20)])
+    crash_px = pd.Series(100.0 * np.cumprod(1.0 + crash_rets))
+    probs_crisis = engine.estimate_probabilities(crash_px)
+    assert sum(probs_crisis.values()) == pytest.approx(1.0, abs=1e-4)
+    assert probs_crisis["CRISIS"] + probs_crisis["BEAR_TREND"] + probs_crisis["HIGH_VOL"] > 0.5
+
+
+def test_task14_and_task15_smoothing_hysteresis_and_strategy_mapping():
+    ctrl = RegimeTransitionController(ema_alpha=0.25, switch_margin=0.10)
+    p1 = {r: (0.7 if r == "BULL_TREND" else 0.06) for r in REGIMES}
+    _, dom1 = ctrl.update(p1)
+    assert dom1 == "BULL_TREND"
+
+    # Small noisy spike in SIDEWAYS shouldn't immediately flip dominant regime
+    p2 = {r: (0.40 if r == "SIDEWAYS" else (0.35 if r == "BULL_TREND" else 0.0625)) for r in REGIMES}
+    smoothed, dom2 = ctrl.update(p2)
+    assert dom2 == "BULL_TREND"
+
+    budgets = map_regimes_to_strategy_budgets(smoothed, eligible_families=["trend_momentum", "mean_reversion", "macro_asset_allocation"])
+    assert sum(budgets.values()) == pytest.approx(1.0, abs=1e-4)
+    assert "breakout" not in budgets
+
+
+def test_task16_and_task17_risk_budgeted_allocator_and_correlation_penalty():
+    rng = np.random.default_rng(11)
+    base = rng.normal(0.0005, 0.01, size=120)
+    # s1 and s2 are ~0.98 correlated; s3 is uncorrelated
+    df_rets = pd.DataFrame({
+        "trend_momentum": base,
+        "breakout": base * 0.95 + rng.normal(0, 0.001, size=120),
+        "macro_asset_allocation": rng.normal(0.0004, 0.01, size=120),
+    })
+    budgets = {"trend_momentum": 0.34, "breakout": 0.33, "macro_asset_allocation": 0.33}
+    weights = allocate_multi_strategy_portfolio(budgets, df_rets, max_strategy_weight=0.50, max_pair_corr=0.75)
+    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-3)
+    # Uncorrelated strategy should receive more weight than either correlated momentum/breakout twin
+    assert weights["macro_asset_allocation"] > weights["trend_momentum"]
+
+
+def test_task18_portfolio_drawdown_and_liquidity_overlay():
+    target = {"NIFTYBEES.NS": 0.60, "ILLIQUID.NS": 0.40}
+    adv = {"NIFTYBEES.NS": 1_000_000_000.0, "ILLIQUID.NS": 100_000.0}
+    # With NAV=100,000 and max_adv_participation=0.05, ILLIQUID.NS is capped at (100_000*0.05)/100_000 = 0.05
+    out = apply_portfolio_risk_and_liquidity_overlay(target, adv, portfolio_nav=100_000.0, cro_exposure_scale=0.5)
+    assert out["NIFTYBEES.NS"] == pytest.approx(0.30)
+    assert out["ILLIQUID.NS"] == pytest.approx(0.05)
+
+    # Halted CRO (scale=0.0) zeroes all weights
+    halted = apply_portfolio_risk_and_liquidity_overlay(target, adv, portfolio_nav=100_000.0, cro_exposure_scale=0.0)
+    assert halted == {}

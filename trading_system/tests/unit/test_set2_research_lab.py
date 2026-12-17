@@ -1,0 +1,147 @@
+"""Unit tests for Set 2: Quant Research Lab & Strategy Families (Tasks 7-12)."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from trading_system.app.research.research_lab import (
+    BENCHMARK_SUITE,
+    DonchianBreakoutStrategy,
+    ExperimentRecord,
+    ExperimentRegistry,
+    MacroRiskParityAllocation,
+    PurgedWalkForwardValidator,
+    STRATEGY_FAMILY_CATALOG,
+    VolatilityTargetingOverlay,
+    compare_against_benchmark,
+    evaluate_net_robustness,
+    promote_candidate_to_paper_shadow,
+)
+
+
+def test_task7_experiment_registry_reproducibility(tmp_path):
+    reg = ExperimentRegistry(str(tmp_path / "experiments.db"))
+    fp1 = reg.compute_fingerprint("trend_momentum", {"lookback": 126}, seed=42, data_vintage_hash="v2026-12-01")
+    fp2 = reg.compute_fingerprint("trend_momentum", {"lookback": 126}, seed=42, data_vintage_hash="v2026-12-01")
+    fp3 = reg.compute_fingerprint("trend_momentum", {"lookback": 63}, seed=42, data_vintage_hash="v2026-12-01")
+    assert fp1 == fp2
+    assert fp1 != fp3
+
+    reg.record(
+        ExperimentRecord(
+            experiment_id="EXP-001",
+            hypothesis="6M momentum improves Sharpe over static benchmark",
+            strategy_family="trend_momentum",
+            params={"lookback": 126},
+            seed=42,
+            data_vintage_hash="v2026-12-01",
+            train_start="2018-01-01",
+            train_end="2023-12-31",
+            oos_start="2024-01-01",
+            oos_end="2024-12-31",
+            net_cagr=0.14,
+            net_sharpe=0.95,
+            max_drawdown=-0.18,
+            deflated_sharpe=0.88,
+            status="PASSED_WFA",
+        )
+    )
+    assert reg.total_trials() == 1
+    assert reg.get("EXP-001")["fingerprint"] == fp1
+
+
+def test_task8_purged_walk_forward_and_holdout_guard():
+    dates = pd.bdate_range("2020-01-01", "2026-12-01")
+    holdout_start = pd.Timestamp("2025-01-01")
+    wfa = PurgedWalkForwardValidator(holdout_start=holdout_start, embargo_days=5)
+    splits = wfa.generate_splits(dates, train_bars=252, oos_bars=63)
+    assert len(splits) > 5
+    for tr_idx, oos_idx in splits:
+        assert tr_idx.max() < oos_idx.min()
+        assert oos_idx.max() < holdout_start
+
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: Attempted to touch locked holdout window"):
+        wfa.assert_not_holdout(pd.Timestamp("2025-06-01"))
+
+
+def test_task9_benchmarks_preserved_and_compared():
+    assert set(BENCHMARK_SUITE.keys()) == {"ETF_AND_GOLD", "BOND_AND_CASH", "NSE_S2", "US_QC_LONG6"}
+    ok, _ = compare_against_benchmark(0.16, 1.05, -0.15, "ETF_AND_GOLD")
+    assert ok is True
+    bad_sharpe, reason = compare_against_benchmark(0.20, 0.50, -0.15, "ETF_AND_GOLD")
+    assert bad_sharpe is False and "SHARPE_BELOW_BENCHMARK" in reason
+    bad_dd, reason2 = compare_against_benchmark(0.20, 1.10, -0.35, "ETF_AND_GOLD")
+    assert bad_dd is False and "DRAWDOWN_WORSE_THAN_BENCHMARK" in reason2
+
+
+def test_task10_six_strategy_families_produce_valid_allocations():
+    assert len(STRATEGY_FAMILY_CATALOG) == 6
+    rng = np.random.default_rng(7)
+    dates = pd.bdate_range("2025-01-01", periods=100)
+    mkt = {}
+    for sym, drift in [("EQ", 0.001), ("GOLD", 0.0005), ("GILT", 0.0002)]:
+        rets = drift + rng.normal(0.0, 0.01, size=len(dates))
+        close = 100.0 * np.cumprod(1.0 + rets)
+        mkt[sym] = pd.DataFrame(
+            {"Open": close, "High": close * 1.005, "Low": close * 0.995, "Close": close, "Volume": 1000},
+            index=dates,
+        )
+    # Force clear breakout on EQ
+    mkt["EQ"].iloc[-1, mkt["EQ"].columns.get_loc("Close")] = mkt["EQ"]["High"].iloc[-21:-1].max() * 1.02
+
+    cur = dates[-1]
+    b_alloc = DonchianBreakoutStrategy().evaluate_allocations(cur, mkt, {"positions": {}})
+    assert "EQ" in b_alloc and abs(sum(b_alloc.values()) - 1.0) <= 1e-4
+
+    v_alloc = VolatilityTargetingOverlay(target_vol=0.12).evaluate_allocations(cur, mkt, {})
+    assert len(v_alloc) == 3 and 0.0 < sum(v_alloc.values()) <= 1.0
+
+    m_alloc = MacroRiskParityAllocation().evaluate_allocations(cur, mkt, {})
+    assert len(m_alloc) == 3 and abs(sum(m_alloc.values()) - 1.0) <= 1e-4
+
+
+def test_task11_and_task12_robustness_and_human_approved_promotion(tmp_path):
+    rng = np.random.default_rng(99)
+    strong_rets = pd.Series(rng.normal(0.0008, 0.006, size=504))
+    rep_good = evaluate_net_robustness(strong_rets, annual_turnover=1.0, cost_bps_one_way=10.0, trial_count=5, mc_paths=200)
+    assert rep_good.passed is True
+    assert rep_good.net_sharpe > 0.75
+
+    weak_rets = pd.Series(rng.normal(-0.0002, 0.015, size=504))
+    rep_bad = evaluate_net_robustness(weak_rets, mc_paths=200)
+    assert rep_bad.passed is False
+
+    reg = ExperimentRegistry(str(tmp_path / "exp.db"))
+    reg.record(
+        ExperimentRecord(
+            experiment_id="EXP-PROMOTE-1",
+            hypothesis="Risk parity challenger",
+            strategy_family="macro_asset_allocation",
+            params={"lookback": 60},
+            seed=99,
+            data_vintage_hash="v1",
+            train_start="2020-01-01",
+            train_end="2023-12-31",
+            oos_start="2024-01-01",
+            oos_end="2024-12-31",
+            net_cagr=rep_good.net_cagr,
+            net_sharpe=rep_good.net_sharpe,
+            max_drawdown=rep_good.max_drawdown,
+            deflated_sharpe=rep_good.deflated_sharpe,
+            status="PASSED_WFA",
+        )
+    )
+
+    # Missing or unauthorized approver fails closed
+    ok_no_auth, msg = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", None, {"rain2002"})
+    assert ok_no_auth is False and "FAIL_CLOSED" in msg
+
+    # Failed robustness fails closed even with valid approver
+    ok_bad_rep, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_bad, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    assert ok_bad_rep is False
+
+    # Valid approver + passing robustness + beats benchmark -> promoted to PAPER_SHADOW
+    ok_good, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    assert ok_good is True
+    assert reg.get("EXP-PROMOTE-1")["status"] == "PAPER_SHADOW"
+    assert reg.get("EXP-PROMOTE-1")["approved_by"] == "rain2002"

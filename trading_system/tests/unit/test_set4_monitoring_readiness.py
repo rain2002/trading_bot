@@ -1,0 +1,106 @@
+"""Unit tests for Set 4: Degradation Monitoring & Live Deployment Readiness (Tasks 19-24)."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from trading_system.app.monitoring.readiness import (
+    audit_execution_quality,
+    compare_paper_vs_backtest,
+    compute_next_capital_stage,
+    detect_strategy_degradation,
+    evaluate_live_readiness_gate,
+    generate_research_approval_report,
+    run_kill_switch_drill,
+)
+from trading_system.app.risk.cro import ChiefRiskOfficer
+
+
+def test_task19_and_task20_paper_vs_bt_and_degradation():
+    rng = np.random.default_rng(5)
+    healthy_rets = pd.Series(0.0006 + np.sin(np.arange(90)) * 0.003)
+    cmp_ok = compare_paper_vs_backtest(healthy_rets, expected_backtest_cagr=0.14, expected_backtest_sharpe=1.0)
+    assert cmp_ok.aligned is True
+    assert detect_strategy_degradation(healthy_rets, window=63)["status"] == "HEALTHY"
+
+    decayed_rets = pd.Series(rng.normal(-0.003, 0.015, size=90))
+    cmp_bad = compare_paper_vs_backtest(decayed_rets, expected_backtest_cagr=0.14, expected_backtest_sharpe=1.0)
+    assert cmp_bad.aligned is False
+    deg = detect_strategy_degradation(decayed_rets, window=63)
+    assert deg["status"] == "RETIRED"
+    assert deg["scale"] == 0.0
+
+
+def test_task21_and_task22_execution_audit_and_approval_report():
+    orders = [
+        {"order_id": "o1", "status": "FILLED", "avg_fill_price": 100.10},
+        {"order_id": "o2", "status": "FILLED", "avg_fill_price": 100.05},
+    ]
+    intended = {"o1": 100.0, "o2": 100.0}
+    rep = audit_execution_quality(orders, intended)
+    assert rep["healthy"] is True
+    assert rep["avg_slippage_bps"] < 15.0
+
+    bad_orders = [{"order_id": "o1", "status": "REJECTED", "avg_fill_price": 0.0}]
+    assert audit_execution_quality(bad_orders)["healthy"] is False
+
+    md = generate_research_approval_report(
+        {
+            "experiment_id": "EXP-001",
+            "strategy_family": "macro_asset_allocation",
+            "fingerprint": "abc123",
+            "commit_hash": "925b770",
+            "hypothesis": "Risk parity reduces drawdown",
+            "oos_start": "2024-01-01",
+            "oos_end": "2024-12-31",
+            "net_cagr": 0.14,
+            "net_sharpe": 1.05,
+            "max_drawdown": -0.15,
+            "deflated_sharpe": 0.92,
+            "status": "PASSED_WFA",
+        },
+        "BEATS_ETF_AND_GOLD",
+    )
+    assert "EXP-001" in md
+    assert "Human approval required" in md
+
+
+def test_task23_and_task24_readiness_gate_scaling_and_kill_switch_drill(tmp_path):
+    # Not ready when incubation < 60 or missing human sign-off
+    blocked = evaluate_live_readiness_gate(
+        verified_incubation_days=31,
+        missed_sessions=0,
+        worst_reconciliation_gap_pct=0.0,
+        cro_is_halted=False,
+        is_stale=False,
+        execution_healthy=True,
+        oos_net_sharpe=1.05,
+        oos_max_dd=-0.15,
+        human_signed_off=False,
+    )
+    assert blocked.ready is False
+    assert blocked.mode == "PAPER_ONLY"
+    assert compute_next_capital_stage("STAGE_0_PAPER", 0, blocked) == ("STAGE_0_PAPER", 0.0)
+
+    ready = evaluate_live_readiness_gate(
+        verified_incubation_days=91,
+        missed_sessions=0,
+        worst_reconciliation_gap_pct=0.0,
+        cro_is_halted=False,
+        is_stale=False,
+        execution_healthy=True,
+        oos_net_sharpe=1.05,
+        oos_max_dd=-0.15,
+        human_signed_off=True,
+    )
+    assert ready.ready is True
+    assert ready.mode == "LIVE_ELIGIBLE"
+    assert compute_next_capital_stage("STAGE_1_10PCT", 35, ready) == ("STAGE_2_25PCT", 0.25)
+
+    # Kill-switch drill on isolated CRO state file
+    cro = ChiefRiskOfficer(state_file=str(tmp_path / "cro_drill.json"))
+    drill = run_kill_switch_drill(cro, current_nav=100_000.0, hwm_nav=100_000.0)
+    assert drill["drill_passed"] is True
+    assert drill["is_halted"] is True
+    assert drill["can_enter_new_trades"] is False
+    assert drill["exposure_scale_factor"] == 0.0
