@@ -679,6 +679,15 @@ def _reconcile_cash_events_1to1(all_cash_events: List[Dict[str, Any]], cash_csv_
         if not matches:
             raise RuntimeError(f"FAIL_CLOSED: SQLite cash event {ev['event_id']} {j_key} has no matching CSV row.")
         if len(matches) > 1:
+            ev_ts = str(ev.get("created_at") or "").strip()[:19]
+            if len(ev_ts) >= 19:
+                exact_matches = [
+                    idx for idx in matches
+                    if str(unmatched[idx].get("timestamp") or "").strip()[:19] == ev_ts
+                ]
+                if len(exact_matches) == 1:
+                    unmatched.pop(exact_matches[0])
+                    continue
             raise RuntimeError(
                 f"FAIL_CLOSED: Ambiguous legacy cash-event match ({len(matches)} CSV rows) for {ev['event_id']} {j_key}."
             )

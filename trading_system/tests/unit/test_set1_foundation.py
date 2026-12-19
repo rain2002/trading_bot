@@ -1458,6 +1458,43 @@ def test_set1_missing_lease_row_fails_closed(tmp_path):
             lease.assert_valid()
 
 
+def test_set1_distinct_timestamp_legacy_carry_reconciles_1to1():
+    from trading_system.app.bots.recovery_integrity import _reconcile_cash_events_1to1
+
+    # Mirrors real origin/state Nov 17 Bond/Cash carry events (session 2026-11-16 & 2026-11-17)
+    events = [
+        {
+            "event_id": "BOND-CASH-2026-11-17-DIVIDEND_CARRY-0",
+            "event_type": "DIVIDEND_CARRY",
+            "symbol": "LIQUIDBEES.NS",
+            "amount": 4.5,
+            "event_date": "2026-11-17",
+            "created_at": "2026-11-17 00:31:37",
+        },
+        {
+            "event_id": "BOND-CASH-2026-11-17-DIVIDEND_CARRY-1",
+            "event_type": "DIVIDEND_CARRY",
+            "symbol": "LIQUIDBEES.NS",
+            "amount": 4.5,
+            "event_date": "2026-11-17",
+            "created_at": "2026-11-17 19:12:16",
+        },
+    ]
+    csv_rows = [
+        {"side": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "net_cash_impact": -4.5, "timestamp": "2026-11-17 00:31:37"},
+        {"side": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "net_cash_impact": -4.5, "timestamp": "2026-11-17 19:12:16"},
+    ]
+    _reconcile_cash_events_1to1(events, csv_rows)
+
+    # Identical timestamps remain strictly ambiguous and must fail closed
+    dup_csv = [
+        {"side": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "net_cash_impact": -4.5, "timestamp": "2026-11-17 00:31:37"},
+        {"side": "DIVIDEND_CARRY", "symbol": "LIQUIDBEES.NS", "net_cash_impact": -4.5, "timestamp": "2026-11-17 00:31:37"},
+    ]
+    with pytest.raises(RuntimeError, match="Ambiguous legacy cash-event match"):
+        _reconcile_cash_events_1to1(events, dup_csv)
+
+
 
 
 
