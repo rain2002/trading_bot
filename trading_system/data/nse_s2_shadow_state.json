@@ -118,7 +118,7 @@
   "radar_summary": "BULL_TRENDING (^NSEI 25729 vs 200-SMA 24013, 20D Vol 15.6%, MaxExp 100%)",
   "last_bar_date": "2026-12-18",
   "days_shadowed": 10,
-  "last_updated": "2026-12-18T16:29:55.503272+00:00",
-  "is_stale": false,
-  "stale_reason": null
+  "last_updated": "2026-12-21T19:56:27.649969+00:00",
+  "is_stale": true,
+  "stale_reason": "STALE_SESSION: NSE S2 shadow bar 2026-12-18 < expected 2026-12-21"
 }
