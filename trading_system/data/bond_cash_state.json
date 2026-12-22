@@ -5,9 +5,9 @@
   "strategy_id": "B0",
   "incubation_start_date": "2026-11-15T01:44:13.726023+00:00",
   "incubation_target_weeks": 13,
-  "days_incubated": 36,
+  "days_incubated": 37,
   "initial_capital": 20000.0,
-  "cash": 76.56,
+  "cash": 81.08,
   "positions": {
     "LIQUIDBEES.NS": {
       "shares": 20,
@@ -16,17 +16,17 @@
       "last_price": 1000.0
     }
   },
-  "nav": 20076.56,
-  "hwm": 20076.56,
+  "nav": 20081.08,
+  "hwm": 20081.08,
   "current_drawdown_pct": 0.0,
   "max_drawdown_pct": -0.07,
-  "max_duration_scale": 0.0,
-  "last_run_timestamp": "2026-12-21T19:51:57.864732+00:00",
-  "last_rebalance_date": "2026-12-21T19:51:57.860126+00:00",
-  "last_bar_date": "2026-12-21",
+  "max_duration_scale": 1.0,
+  "last_run_timestamp": "2026-12-22T17:36:40.389302+00:00",
+  "last_rebalance_date": "2026-12-22T17:36:40.384630+00:00",
+  "last_bar_date": "2026-12-22",
   "status": "HEALTHY_ACTIVE",
-  "total_carry_earned": 90.24,
-  "last_carry_date": "2026-12-21",
+  "total_carry_earned": 94.76,
+  "last_carry_date": "2026-12-22",
   "applied_order_fills": {
     "BOND-RECON-20261115-LIQUIDBEES.NS-BUY-19-0": 19.0,
     "BOND-RECON-20261119-LIQUIDBEES.NS-BUY-1-1": 1.0
@@ -55,6 +55,7 @@
     "BOND-CASH-2026-12-12-DIVIDEND_CARRY-16",
     "BOND-CASH-2026-12-15-DIVIDEND_CARRY-17",
     "BOND-CASH-2026-12-16-DIVIDEND_CARRY-18",
-    "CARRY-2026-12-21"
+    "CARRY-2026-12-21",
+    "CARRY-2026-12-22"
   ]
 }

@@ -2,10 +2,10 @@
   "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
   "phase": "PHASE_2",
   "policy": "FIXED_SHARES_PLUS_KILL_SWITCH",
-  "unitized_nav": 97.06,
+  "unitized_nav": 96.6135,
   "hwm_unit_nav": 100.0,
-  "current_drawdown": -0.0294,
-  "max_drawdown": -0.0294,
+  "current_drawdown": -0.0339,
+  "max_drawdown": -0.0339,
   "throttle_level": 0,
   "consecutive_recovery_days": 0,
   "is_halted": false,
@@ -18,7 +18,7 @@
     "BOND_AND_CASH": 0.0,
     "CASH_SLEEVE": 0.0
   },
-  "last_update": "2026-12-21T19:51:58.930466+00:00",
+  "last_update": "2026-12-22T17:36:41.857697+00:00",
   "mode": "PAPER",
   "max_duration_scale": 1.0,
   "sleeves": {
@@ -26,8 +26,8 @@
       "bot_name": "ETF_AND_GOLD_BOT",
       "mandate": "Active Multi-Asset Equity & Gold Growth (Phase 1)",
       "target_capital": 80000.0,
-      "reported_nav": 77647.99,
-      "independent_nav": 77647.99,
+      "reported_nav": 77290.78,
+      "independent_nav": 77290.78,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -38,8 +38,8 @@
       "bot_name": "BOND_AND_CASH_BOT",
       "mandate": "Dedicated Safe Carry & Retreat Haven Partition (Phase 3 Champion B0)",
       "target_capital": 20000.0,
-      "reported_nav": 20076.56,
-      "independent_nav": 20076.56,
+      "reported_nav": 20081.08,
+      "independent_nav": 20081.08,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -47,7 +47,7 @@
       "stale": false
     }
   },
-  "combined_fund_nav": 97724.55,
+  "combined_fund_nav": 97371.86,
   "combined_target_capital": 100000.0,
   "consecutive_unverified_quote_days": 0,
   "unverified_quotes_warning": null,
@@ -56,7 +56,7 @@
   "last_cycle_status": "OK",
   "is_stale": false,
   "stale_reason": null,
-  "verified_days_incubated": 36,
+  "verified_days_incubated": 37,
   "cro_status": {
     "ladder_level": "NORMAL",
     "exposure_scale_factor": 1.0,
@@ -65,6 +65,6 @@
     "boss_away_active": false,
     "active_breaches": []
   },
-  "last_session_date": "2026-12-21",
-  "missed_session_warning": "MISSED_SESSION_DETECTED: 2 NSE trading session(s) missed between 2026-12-16 and 2026-12-21"
+  "last_session_date": "2026-12-22",
+  "missed_session_warning": null
 }
