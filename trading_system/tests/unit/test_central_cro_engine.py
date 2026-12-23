@@ -166,3 +166,139 @@ def test_cro_exchange_surveillance_and_circuit_band_filter(cro):
 
     # Normal liquid stock (+2.5%) -> permitted
     assert cro.check_exchange_surveillance_and_circuits("RELIANCE.NS", 0.025, is_asm_gsm_list=False, daily_circuit_limit_pct=0.20) is True
+
+
+def test_cro_persisted_state_integrity_fail_closed(tmp_path: Path):
+    """
+    Covers all 12 CRO persisted-state integrity scenarios:
+    1. First-time init (allowed vs disallowed)
+    2. Existing valid state restoration (origin/state schema)
+    3. Corrupted JSON (fails closed, file untouched)
+    4. Empty existing file (fails closed, file untouched)
+    5. Non-dict JSON (fails closed, file untouched)
+    6. Missing required fields (fails closed; omitted last_boss_ping never refreshed)
+    7. Invalid/future timestamps (fails closed)
+    8. Persisted emergency halt survives restart
+    9. Expired watchdog stays tripped across restart
+    10. Restart after failed state recovery still fails closed
+    11. Manager execution with corrupt CRO state aborts without overwriting manager_state.json
+    12. Attempted trade authorization cannot proceed after corruption
+    """
+    import json
+    from trading_system.app.risk.cro import read_pretrade_cro_authorization
+    from trading_system.scripts.run_manager import execute_manager_cycle
+
+    # 1. First-time initialization
+    missing = tmp_path / "missing_cro.json"
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: CRO state file missing"):
+        ChiefRiskOfficer(state_file=str(missing), allow_init_if_missing=False)
+    fresh = ChiefRiskOfficer(state_file=str(missing), allow_init_if_missing=True)
+    assert fresh.state["emergency_halt_active"] is False
+
+    # 2. Existing valid state restoration
+    now = datetime.now(timezone.utc)
+    valid_path = tmp_path / "valid_cro.json"
+    valid_payload = {
+        "high_water_mark": 102618.17,
+        "start_of_day_nav": 97371.86,
+        "last_calendar_day": now.strftime("%Y-%m-%d"),
+        "last_boss_ping": (now - timedelta(days=2)).isoformat(),
+        "confirmed_regime": "TRENDING_BULL",
+        "last_regime_flip_date": None,
+        "emergency_halt_active": False,
+        "regime_candidate": None,
+        "regime_candidate_count": 0,
+    }
+    valid_path.write_text(json.dumps(valid_payload), encoding="utf-8")
+    loaded = ChiefRiskOfficer(state_file=str(valid_path))
+    assert loaded.state["high_water_mark"] == pytest.approx(102618.17)
+
+    # 3. Corrupted JSON (and 10. restart after failed recovery)
+    corrupt_path = tmp_path / "corrupt_cro.json"
+    corrupt_bytes = b'{"emergency_halt_active": true, "high_water_ma'
+    corrupt_path.write_bytes(corrupt_bytes)
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: Corrupt CRO state JSON"):
+        ChiefRiskOfficer(state_file=str(corrupt_path))
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: Corrupt CRO state JSON"):
+        ChiefRiskOfficer(state_file=str(corrupt_path))
+    assert corrupt_path.read_bytes() == corrupt_bytes
+
+    # 4. Empty existing file
+    empty_path = tmp_path / "empty_cro.json"
+    empty_path.write_bytes(b"")
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: CRO state file is empty"):
+        ChiefRiskOfficer(state_file=str(empty_path))
+    assert empty_path.read_bytes() == b""
+
+    # 5. Non-dict JSON
+    arr_path = tmp_path / "array_cro.json"
+    arr_path.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: CRO state root must be a JSON object"):
+        ChiefRiskOfficer(state_file=str(arr_path))
+
+    # 6. Missing required fields & omitted last_boss_ping never refreshed
+    no_halt_path = tmp_path / "no_halt.json"
+    no_halt_path.write_text(json.dumps({"high_water_mark": 100000.0, "start_of_day_nav": 100000.0}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="emergency_halt_active"):
+        ChiefRiskOfficer(state_file=str(no_halt_path))
+
+    bad_hwm_path = tmp_path / "bad_hwm.json"
+    bad_hwm_path.write_text(json.dumps({"emergency_halt_active": False, "high_water_mark": -1.0, "start_of_day_nav": 100000.0}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="high_water_mark"):
+        ChiefRiskOfficer(state_file=str(bad_hwm_path))
+
+    no_ping_path = tmp_path / "no_ping.json"
+    no_ping_path.write_text(json.dumps({"emergency_halt_active": False, "high_water_mark": 100000.0, "start_of_day_nav": 100000.0}), encoding="utf-8")
+    no_ping_cro = ChiefRiskOfficer(state_file=str(no_ping_path))
+    assert no_ping_cro.state["last_boss_ping"] is None
+    st_no_ping = no_ping_cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
+    assert st_no_ping.boss_away_active is True
+    assert st_no_ping.can_enter_new_trades is False
+
+    # 7. Invalid & future timestamps
+    bad_ts_path = tmp_path / "bad_ts.json"
+    bad_ts_path.write_text(json.dumps({**valid_payload, "last_boss_ping": "not-a-date"}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unparseable 'last_boss_ping'"):
+        ChiefRiskOfficer(state_file=str(bad_ts_path))
+
+    future_ts_path = tmp_path / "future_ts.json"
+    future_ts_path.write_text(json.dumps({**valid_payload, "last_boss_ping": (now + timedelta(days=2)).isoformat()}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="future-dated 'last_boss_ping'"):
+        ChiefRiskOfficer(state_file=str(future_ts_path))
+
+    # 8. Persisted emergency halt survives restart
+    halt_path = tmp_path / "halt_cro.json"
+    halt_path.write_text(json.dumps({**valid_payload, "emergency_halt_active": True}), encoding="utf-8")
+    halt_cro = ChiefRiskOfficer(state_file=str(halt_path))
+    st_halt = halt_cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
+    assert st_halt.can_enter_new_trades is False
+    assert st_halt.exposure_scale_factor == 0.0
+    assert st_halt.ladder_level == "EMERGENCY_HALT"
+
+    # 9. Expired watchdog stays tripped across restart
+    exp_path = tmp_path / "expired_cro.json"
+    exp_path.write_text(json.dumps({**valid_payload, "last_boss_ping": (now - timedelta(days=20)).isoformat()}), encoding="utf-8")
+    exp_cro = ChiefRiskOfficer(state_file=str(exp_path))
+    st_exp = exp_cro.evaluate_daily_cycle(current_nav=100000.0, as_of_time=now)
+    assert st_exp.boss_away_active is True
+    assert st_exp.can_enter_new_trades is False
+
+    # 11 & 12. Manager execution with corrupt cro_state.json fails loudly & never authorizes trades
+    m_dir = tmp_path / "mgr"
+    m_dir.mkdir()
+    etf_s = m_dir / "etf_gold_state.json"
+    etf_s.write_text(json.dumps({"nav": 78000.0, "cash": 78000.0, "positions": {}, "days_incubated": 30, "last_run_timestamp": now.isoformat(), "last_bar_date": now.strftime("%Y-%m-%d")}), encoding="utf-8")
+    bond_s = m_dir / "bond_cash_state.json"
+    bond_s.write_text(json.dumps({"nav": 20000.0, "cash": 20000.0, "positions": {}, "days_incubated": 30, "last_run_timestamp": now.isoformat(), "last_bar_date": now.strftime("%Y-%m-%d")}), encoding="utf-8")
+    mgr_s = m_dir / "manager_state.json"
+    (m_dir / "cro_state.json").write_bytes(corrupt_bytes)
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED: Corrupt CRO state JSON"):
+        execute_manager_cycle(
+            etf_state_path=str(etf_s),
+            bond_cash_state_path=str(bond_s),
+            manager_state_path=str(mgr_s),
+            equity_log_path=str(m_dir / "manager_equity_log.csv"),
+            as_of=now,
+        )
+    assert (m_dir / "cro_state.json").read_bytes() == corrupt_bytes
+    assert read_pretrade_cro_authorization(manager_path=str(mgr_s), as_of=now)["authorized"] is False

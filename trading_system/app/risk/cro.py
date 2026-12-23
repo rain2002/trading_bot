@@ -56,18 +56,27 @@ class ChiefRiskOfficer:
     def __init__(
         self,
         state_file: Optional[str] = None,
-        notifier: Optional[Any] = None
+        notifier: Optional[Any] = None,
+        allow_init_if_missing: bool = True,
     ):
         if state_file is None:
             root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             state_file = os.path.join(root_dir, "data", "cro_state.json")
         self.state_file = os.path.abspath(state_file)
         self.notifier = notifier
+        self.allow_init_if_missing = bool(allow_init_if_missing)
         self._load_state()
 
     def _load_state(self):
-        """Loads CRO persistent state (high-water mark, start of day NAV, watchdog ping, regime history)."""
-        self.state: Dict[str, Any] = {
+        """
+        Loads CRO persistent state with strict fail-closed validation on recovery.
+        - Missing file: initializes baseline state only when `allow_init_if_missing=True`.
+        - Existing file: empty, corrupt, non-dict, or schema-invalid state raises
+          RuntimeError("FAIL_CLOSED: ...") and leaves the file untouched on disk.
+        """
+        import math
+
+        baseline: Dict[str, Any] = {
             "high_water_mark": 100000.0,
             "start_of_day_nav": 100000.0,
             "last_calendar_day": None,
@@ -76,15 +85,59 @@ class ChiefRiskOfficer:
             "last_regime_flip_date": None,
             "emergency_halt_active": False,
             "regime_candidate": None,
-            "regime_candidate_count": 0
+            "regime_candidate_count": 0,
         }
-        if os.path.isfile(self.state_file):
+
+        if not os.path.exists(self.state_file):
+            if not self.allow_init_if_missing:
+                raise RuntimeError(f"FAIL_CLOSED: CRO state file missing: {self.state_file}")
+            self.state = baseline
+            return
+
+        if not os.path.isfile(self.state_file):
+            raise RuntimeError(f"FAIL_CLOSED: CRO state path is not a regular file: {self.state_file}")
+        if os.path.getsize(self.state_file) == 0:
+            raise RuntimeError(f"FAIL_CLOSED: CRO state file is empty: {self.state_file}")
+
+        try:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            raise RuntimeError(f"FAIL_CLOSED: Corrupt CRO state JSON ({self.state_file}): {e}") from e
+
+        if not isinstance(data, dict):
+            raise RuntimeError(f"FAIL_CLOSED: CRO state root must be a JSON object (got {type(data).__name__}).")
+
+        if not isinstance(data.get("emergency_halt_active"), bool):
+            raise RuntimeError("FAIL_CLOSED: CRO state missing or invalid bool 'emergency_halt_active'.")
+
+        for num_key in ("high_water_mark", "start_of_day_nav"):
+            val = data.get(num_key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+                raise RuntimeError(f"FAIL_CLOSED: CRO state invalid '{num_key}'={val!r} (must be finite > 0).")
+
+        ping_raw = data.get("last_boss_ping")
+        if ping_raw is not None:
+            if not isinstance(ping_raw, str) or not ping_raw.strip():
+                raise RuntimeError(f"FAIL_CLOSED: CRO state invalid 'last_boss_ping'={ping_raw!r}.")
             try:
-                with open(self.state_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    self.state.update(data)
+                ping_dt = datetime.fromisoformat(ping_raw)
+                if ping_dt.tzinfo is None:
+                    ping_dt = ping_dt.replace(tzinfo=timezone.utc)
             except Exception as e:
-                logger.warning(f"Could not load CRO state: {e}. Using baseline state.")
+                raise RuntimeError(f"FAIL_CLOSED: CRO state unparseable 'last_boss_ping'={ping_raw!r}: {e}") from e
+            if (ping_dt - datetime.now(timezone.utc)).total_seconds() > 300:
+                raise RuntimeError(f"FAIL_CLOSED: CRO state future-dated 'last_boss_ping'={ping_raw!r}.")
+
+        rc_count = data.get("regime_candidate_count")
+        if rc_count is not None:
+            if isinstance(rc_count, bool) or not isinstance(rc_count, int) or rc_count < 0:
+                raise RuntimeError(f"FAIL_CLOSED: CRO state invalid 'regime_candidate_count'={rc_count!r}.")
+
+        merged = dict(baseline)
+        merged["last_boss_ping"] = None  # Never refresh watchdog on recovery of existing state
+        merged.update(data)
+        self.state = merged
 
     def _save_state(self):
         """Persists CRO state atomically to disk."""

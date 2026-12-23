@@ -27,7 +27,9 @@ class TestQuantBotCROIntegration:
                 "high_water_mark": 100000.0,
                 "start_of_day_nav": 100000.0,
                 "last_calendar_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                "confirmed_regime": "TRENDING_BULL"
+                "last_boss_ping": datetime.now(timezone.utc).isoformat(),
+                "confirmed_regime": "TRENDING_BULL",
+                "emergency_halt_active": False,
             }, f)
 
         cro = ChiefRiskOfficer(state_file=state_file)
@@ -60,7 +62,9 @@ class TestQuantBotCROIntegration:
                 "high_water_mark": 100000.0,
                 "start_of_day_nav": 88000.0,
                 "last_calendar_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                "confirmed_regime": "TRENDING_BULL"
+                "last_boss_ping": datetime.now(timezone.utc).isoformat(),
+                "confirmed_regime": "TRENDING_BULL",
+                "emergency_halt_active": False,
             }, f)
 
         cro = ChiefRiskOfficer(state_file=state_file)

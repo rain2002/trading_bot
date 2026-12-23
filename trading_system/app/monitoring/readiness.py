@@ -818,8 +818,9 @@ def run_kill_switch_drill(cro: Any, current_nav: float, hwm_nav: float) -> Dict[
     saved_state = copy.deepcopy(cro.state)
     tf = tempfile.NamedTemporaryFile(prefix="cro_drill_", suffix=".json", delete=False)
     tf.close()
+    os.unlink(tf.name)
     try:
-        drill_cro = ChiefRiskOfficer(state_file=tf.name)
+        drill_cro = ChiefRiskOfficer(state_file=tf.name, allow_init_if_missing=True)
         drill_cro.state = copy.deepcopy(saved_state)
         drill_cro.state["high_water_mark"] = float(hwm_nav)
 
