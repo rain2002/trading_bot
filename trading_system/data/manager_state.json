@@ -2,9 +2,9 @@
   "manager_name": "CENTRAL_PORTFOLIO_MANAGER",
   "phase": "PHASE_2",
   "policy": "FIXED_SHARES_PLUS_KILL_SWITCH",
-  "unitized_nav": 96.6135,
+  "unitized_nav": 96.7257,
   "hwm_unit_nav": 100.0,
-  "current_drawdown": -0.0339,
+  "current_drawdown": -0.0327,
   "max_drawdown": -0.0339,
   "throttle_level": 0,
   "consecutive_recovery_days": 0,
@@ -18,7 +18,7 @@
     "BOND_AND_CASH": 0.0,
     "CASH_SLEEVE": 0.0
   },
-  "last_update": "2026-12-22T17:36:41.857697+00:00",
+  "last_update": "2026-12-23T17:26:17.678188+00:00",
   "mode": "PAPER",
   "max_duration_scale": 1.0,
   "sleeves": {
@@ -26,8 +26,8 @@
       "bot_name": "ETF_AND_GOLD_BOT",
       "mandate": "Active Multi-Asset Equity & Gold Growth (Phase 1)",
       "target_capital": 80000.0,
-      "reported_nav": 77290.78,
-      "independent_nav": 77290.78,
+      "reported_nav": 77380.57,
+      "independent_nav": 77380.57,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -38,8 +38,8 @@
       "bot_name": "BOND_AND_CASH_BOT",
       "mandate": "Dedicated Safe Carry & Retreat Haven Partition (Phase 3 Champion B0)",
       "target_capital": 20000.0,
-      "reported_nav": 20081.08,
-      "independent_nav": 20081.08,
+      "reported_nav": 20085.4,
+      "independent_nav": 20085.4,
       "reconciliation_gap_pct": 0.0,
       "reconciliation_passed": true,
       "reconciliation_status": "PASSED",
@@ -47,7 +47,7 @@
       "stale": false
     }
   },
-  "combined_fund_nav": 97371.86,
+  "combined_fund_nav": 97465.97,
   "combined_target_capital": 100000.0,
   "consecutive_unverified_quote_days": 0,
   "unverified_quotes_warning": null,
@@ -56,7 +56,7 @@
   "last_cycle_status": "OK",
   "is_stale": false,
   "stale_reason": null,
-  "verified_days_incubated": 37,
+  "verified_days_incubated": 38,
   "cro_status": {
     "ladder_level": "NORMAL",
     "exposure_scale_factor": 1.0,
@@ -65,6 +65,6 @@
     "boss_away_active": false,
     "active_breaches": []
   },
-  "last_session_date": "2026-12-22",
+  "last_session_date": "2026-12-23",
   "missed_session_warning": null
 }
