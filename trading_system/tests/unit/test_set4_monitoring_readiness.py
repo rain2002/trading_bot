@@ -432,7 +432,7 @@ def test_bond_cash_runner_blocks_live_mode_fail_closed(tmp_path):
         readiness_result=None,
     )
     with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
-        runner.run_daily_cycle(quotes={"LIQUIDBEES.NS": 1000.0, "LTGILTBEES.NS": 30.0})
+        runner.run_daily_cycle(quotes={"LIQUIDBEES.NS": 1000.0, "LTGILTBEES.NS": 30.0}, market_data={})
     with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
         runner.process_open_partial_orders(100.0, "2026-12-16")
 

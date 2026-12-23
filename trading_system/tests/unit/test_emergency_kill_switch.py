@@ -40,6 +40,7 @@ class TestEmergencyKillSwitch:
         """
         state_file = str(tmp_path / "cro_state.json")
         cro = ChiefRiskOfficer(state_file=state_file)
+        cro.register_boss_ping(actor="boss", authorized_actors=["boss"])
 
         cro.trigger_emergency_kill_switch(reason="Test Trigger")
         assert cro.state["emergency_halt_active"] is True

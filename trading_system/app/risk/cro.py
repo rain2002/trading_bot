@@ -80,7 +80,7 @@ class ChiefRiskOfficer:
             "high_water_mark": 100000.0,
             "start_of_day_nav": 100000.0,
             "last_calendar_day": None,
-            "last_boss_ping": datetime.now(timezone.utc).isoformat(),
+            "last_boss_ping": None,  # Never fabricate a human check-in timestamp
             "confirmed_regime": "TRENDING_BULL",
             "last_regime_flip_date": None,
             "emergency_halt_active": False,
@@ -133,6 +133,29 @@ class ChiefRiskOfficer:
         if rc_count is not None:
             if isinstance(rc_count, bool) or not isinstance(rc_count, int) or rc_count < 0:
                 raise RuntimeError(f"FAIL_CLOSED: CRO state invalid 'regime_candidate_count'={rc_count!r}.")
+
+        for date_key in ("last_calendar_day", "last_regime_flip_date"):
+            dval = data.get(date_key)
+            if dval is not None:
+                if not isinstance(dval, str) or not dval.strip():
+                    raise RuntimeError(f"FAIL_CLOSED: CRO state invalid '{date_key}'={dval!r}.")
+                try:
+                    datetime.strptime(dval.strip(), "%Y-%m-%d")
+                except Exception as e:
+                    raise RuntimeError(f"FAIL_CLOSED: CRO state invalid date '{date_key}'={dval!r}: {e}") from e
+
+        conf_reg = data.get("confirmed_regime")
+        if conf_reg is not None and (not isinstance(conf_reg, str) or not conf_reg.strip()):
+            raise RuntimeError(f"FAIL_CLOSED: CRO state invalid 'confirmed_regime'={conf_reg!r}.")
+
+        reg_cand = data.get("regime_candidate")
+        if reg_cand is not None and (not isinstance(reg_cand, str) or not reg_cand.strip()):
+            raise RuntimeError(f"FAIL_CLOSED: CRO state invalid 'regime_candidate'={reg_cand!r}.")
+
+        if reg_cand is None and rc_count not in (None, 0):
+            raise RuntimeError(
+                f"FAIL_CLOSED: CRO state inconsistent regime_candidate=None with regime_candidate_count={rc_count}."
+            )
 
         merged = dict(baseline)
         merged["last_boss_ping"] = None  # Never refresh watchdog on recovery of existing state

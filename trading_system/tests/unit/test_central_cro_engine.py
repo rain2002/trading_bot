@@ -9,7 +9,10 @@ from trading_system.app.risk.cro import ChiefRiskOfficer, CRORiskStatus
 @pytest.fixture
 def cro(tmp_path: Path):
     state_file = str(tmp_path / "cro_test_state.json")
-    return ChiefRiskOfficer(state_file=state_file)
+    c = ChiefRiskOfficer(state_file=state_file)
+    # Explicit authorized human check-in (fresh init starts with last_boss_ping=None)
+    c.register_boss_ping(timestamp=datetime(2026, 11, 4, 9, 0, tzinfo=timezone.utc), actor="boss", authorized_actors=["boss"])
+    return c
 
 
 def test_cro_daily_loss_circuit_breaker(cro):
@@ -188,12 +191,26 @@ def test_cro_persisted_state_integrity_fail_closed(tmp_path: Path):
     from trading_system.app.risk.cro import read_pretrade_cro_authorization
     from trading_system.scripts.run_manager import execute_manager_cycle
 
-    # 1. First-time initialization
+    # 1. First-time initialization: never fabricates last_boss_ping; blocks new entries until check-in
     missing = tmp_path / "missing_cro.json"
     with pytest.raises(RuntimeError, match="FAIL_CLOSED: CRO state file missing"):
         ChiefRiskOfficer(state_file=str(missing), allow_init_if_missing=False)
     fresh = ChiefRiskOfficer(state_file=str(missing), allow_init_if_missing=True)
     assert fresh.state["emergency_halt_active"] is False
+    assert fresh.state["last_boss_ping"] is None
+    st_fresh = fresh.evaluate_daily_cycle(current_nav=100000.0, as_of_time=datetime.now(timezone.utc))
+    assert st_fresh.boss_away_active is True
+    assert st_fresh.can_enter_new_trades is False
+    assert st_fresh.exposure_scale_factor == 0.0
+    # Unauthorized check-in rejected and watchdog stays blocked
+    with pytest.raises(PermissionError):
+        fresh.register_boss_ping(actor="intruder", authorized_actors=["rain2002"])
+    assert fresh.state["last_boss_ping"] is None
+    # Authorized human check-in restores eligibility
+    fresh.register_boss_ping(timestamp=datetime.now(timezone.utc), actor="rain2002", authorized_actors=["rain2002"])
+    st_after_ping = fresh.evaluate_daily_cycle(current_nav=100000.0, as_of_time=datetime.now(timezone.utc))
+    assert st_after_ping.boss_away_active is False
+    assert st_after_ping.can_enter_new_trades is True
 
     # 2. Existing valid state restoration
     now = datetime.now(timezone.utc)
@@ -265,6 +282,30 @@ def test_cro_persisted_state_integrity_fail_closed(tmp_path: Path):
     future_ts_path.write_text(json.dumps({**valid_payload, "last_boss_ping": (now + timedelta(days=2)).isoformat()}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="future-dated 'last_boss_ping'"):
         ChiefRiskOfficer(state_file=str(future_ts_path))
+
+    # 7b. Remaining 9-field schema & consistency checks
+    bad_cal_path = tmp_path / "bad_cal.json"
+    bad_cal_path.write_text(json.dumps({**valid_payload, "last_calendar_day": "2026/12/22"}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="last_calendar_day"):
+        ChiefRiskOfficer(state_file=str(bad_cal_path))
+
+    bad_flip_path = tmp_path / "bad_flip.json"
+    bad_flip_path.write_text(json.dumps({**valid_payload, "last_regime_flip_date": "not-a-date"}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="last_regime_flip_date"):
+        ChiefRiskOfficer(state_file=str(bad_flip_path))
+
+    bad_reg_path = tmp_path / "bad_reg.json"
+    bad_reg_path.write_text(json.dumps({**valid_payload, "confirmed_regime": ""}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="confirmed_regime"):
+        ChiefRiskOfficer(state_file=str(bad_reg_path))
+
+    inconsistent_cand_path = tmp_path / "inconsistent_cand.json"
+    inconsistent_cand_path.write_text(
+        json.dumps({**valid_payload, "regime_candidate": None, "regime_candidate_count": 2}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="inconsistent regime_candidate=None"):
+        ChiefRiskOfficer(state_file=str(inconsistent_cand_path))
 
     # 8. Persisted emergency halt survives restart
     halt_path = tmp_path / "halt_cro.json"

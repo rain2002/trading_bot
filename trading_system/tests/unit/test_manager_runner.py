@@ -395,6 +395,10 @@ def test_manager_runner_ingests_bond_cash_state_and_publishes_duration_scale(tmp
     with open(bond_state_path, "w") as f:
         json.dump(bond_state, f)
 
+    from trading_system.app.risk.cro import ChiefRiskOfficer
+    cro_init = ChiefRiskOfficer(state_file=str(tmp_path / "cro_state.json"))
+    cro_init.register_boss_ping(timestamp=now, actor="boss", authorized_actors=["boss"])
+
     res = execute_manager_cycle(
         etf_state_path=etf_state_path,
         bond_cash_state_path=bond_state_path,
