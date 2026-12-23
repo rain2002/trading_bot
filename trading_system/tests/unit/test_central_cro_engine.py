@@ -343,3 +343,78 @@ def test_cro_persisted_state_integrity_fail_closed(tmp_path: Path):
         )
     assert (m_dir / "cro_state.json").read_bytes() == corrupt_bytes
     assert read_pretrade_cro_authorization(manager_path=str(mgr_s), as_of=now)["authorized"] is False
+
+
+def test_preflight_cro_authorization_blocks_both_bots_on_invalid_state(tmp_path: Path):
+    import json
+    from trading_system.app.risk.cro import read_pretrade_cro_authorization, verify_preflight_cro_authorization
+    from trading_system.scripts.run_etf_gold_bot import get_pretrade_cro_limits
+    from trading_system.scripts.run_bond_cash_bot import get_manager_duration_scale
+
+    now = datetime.now(timezone.utc)
+    mgr = tmp_path / "manager_state.json"
+    cro_f = tmp_path / "cro_state.json"
+    green_mgr = {
+        "is_halted": False,
+        "is_stale": False,
+        "throttle_level": 0,
+        "last_update": now.isoformat(),
+        "max_duration_scale": 1.0,
+        "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0, "ladder_level": "NORMAL", "boss_away_active": False},
+    }
+    valid_cro = {
+        "high_water_mark": 100000.0,
+        "start_of_day_nav": 100000.0,
+        "last_boss_ping": (now - timedelta(days=1)).isoformat(),
+        "emergency_halt_active": False,
+        "confirmed_regime": "TRENDING_BULL",
+        "regime_candidate": None,
+        "regime_candidate_count": 0,
+    }
+    mgr.write_text(json.dumps(green_mgr), encoding="utf-8")
+
+    # 1. Missing cro_state.json blocks both bots despite green manager_state.json
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MISSING_CRO_STATE"
+    assert get_pretrade_cro_limits(str(mgr), as_of=now) == (False, 0.0)
+    assert get_manager_duration_scale(str(mgr), as_of=now) == 0.0
+    with pytest.raises(RuntimeError, match="MISSING_CRO_STATE"):
+        verify_preflight_cro_authorization(str(mgr), str(cro_f), as_of=now)
+
+    # 2. Corrupt cro_state.json blocks both bots & preserves corrupt bytes across restarts
+    corrupt = b"{broken"
+    cro_f.write_bytes(corrupt)
+    with pytest.raises(RuntimeError, match="CORRUPT_OR_INVALID_CRO_STATE"):
+        verify_preflight_cro_authorization(str(mgr), str(cro_f), as_of=now)
+    with pytest.raises(RuntimeError, match="CORRUPT_OR_INVALID_CRO_STATE"):
+        verify_preflight_cro_authorization(str(mgr), str(cro_f), as_of=now)
+    assert cro_f.read_bytes() == corrupt
+    assert get_pretrade_cro_limits(str(mgr), as_of=now) == (False, 0.0)
+    assert get_manager_duration_scale(str(mgr), as_of=now) == 0.0
+
+    # 3. Active emergency halt in cro_state.json blocks both bots despite green manager_state.json
+    cro_f.write_text(json.dumps({**valid_cro, "emergency_halt_active": True}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "CRO_EMERGENCY_HALT_ACTIVE"
+    assert get_pretrade_cro_limits(str(mgr), as_of=now) == (False, 0.0)
+    assert get_manager_duration_scale(str(mgr), as_of=now) == 0.0
+
+    # 4. Expired watchdog ping blocks both bots despite green manager_state.json
+    cro_f.write_text(json.dumps({**valid_cro, "last_boss_ping": (now - timedelta(days=20)).isoformat()}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "CRO_WATCHDOG_EXPIRED"
+
+    # 5. Stale manager_state.json blocks both bots even with valid cro_state.json
+    cro_f.write_text(json.dumps(valid_cro), encoding="utf-8")
+    mgr.write_text(json.dumps({**green_mgr, "last_update": (now - timedelta(days=5)).isoformat()}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "STALE_AUTHORIZATION"
+
+    # 6. Inconsistent manager state (can_enter=True with scale=0.0, or boss_away_active=True) blocked
+    mgr.write_text(json.dumps({**green_mgr, "cro_status": {**green_mgr["cro_status"], "exposure_scale_factor": 0.0}}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_INCONSISTENT_SCALE"
+    mgr.write_text(json.dumps({**green_mgr, "cro_status": {**green_mgr["cro_status"], "boss_away_active": True}}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_INCONSISTENT_HALT_OR_WATCHDOG"
+
+    # 7. Fully valid & consistent pair passes preflight
+    mgr.write_text(json.dumps(green_mgr), encoding="utf-8")
+    auth_ok = verify_preflight_cro_authorization(str(mgr), str(cro_f), as_of=now)
+    assert auth_ok["authorized"] is True
+    assert auth_ok["can_enter_new_trades"] is True
+    assert auth_ok["exposure_scale_factor"] == 1.0

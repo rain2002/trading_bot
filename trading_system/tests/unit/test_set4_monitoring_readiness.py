@@ -374,6 +374,20 @@ def test_cro_exposure_scaling_constrains_order_quantities(tmp_path):
         ),
         encoding="utf-8",
     )
+    (tmp_path / "cro_state.json").write_text(
+        json.dumps(
+            {
+                "high_water_mark": 100000.0,
+                "start_of_day_nav": 100000.0,
+                "last_boss_ping": now_iso,
+                "emergency_halt_active": False,
+                "confirmed_regime": "TRENDING_BULL",
+                "regime_candidate": None,
+                "regime_candidate_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
     pd.DataFrame(
         [{"date": datetime.now(timezone.utc).date().isoformat(), "status": "OK", "reconciliation_gap_pct": 0.0, "cro_halted": False}]
     ).to_csv(tmp_path / "manager_ledger.csv", index=False)

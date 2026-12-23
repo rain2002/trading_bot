@@ -502,11 +502,15 @@ class ChiefRiskOfficer:
 def read_pretrade_cro_authorization(
     manager_path: Optional[str] = None,
     as_of: Optional[datetime] = None,
+    cro_state_path: Optional[str] = None,
+    require_cro_state: bool = True,
 ) -> Dict[str, Any]:
     """
     Shared fail-closed pre-trade CRO authorization reader for all production bots.
-    Rejects missing/corrupt files, halts, stale or future-dated timestamps,
-    and invalid/out-of-range exposure scales.
+    Validates BOTH manager_state.json AND the current persisted cro_state.json:
+    rejects missing/corrupt/schema-invalid files, emergency halts, missing/expired
+    human watchdog pings, stale/future timestamps, out-of-range scales, and
+    CRO/manager authorization inconsistencies.
     """
     import math
 
@@ -587,6 +591,40 @@ def read_pretrade_cro_authorization(
         return _deny("DURATION_SCALE_OUT_OF_RANGE")
 
     can_enter = bool(cro_status["can_enter_new_trades"])
+    if can_enter and scale <= 0.0:
+        return _deny("MANAGER_CRO_INCONSISTENT_SCALE")
+    if cro_status.get("boss_away_active") is True or str(cro_status.get("ladder_level", "")).upper() == "EMERGENCY_HALT":
+        if can_enter or scale > 0.0:
+            return _deny("MANAGER_CRO_INCONSISTENT_HALT_OR_WATCHDOG")
+
+    # Independently validate current persisted cro_state.json (never trust manager_state.json alone)
+    c_path = cro_state_path or os.path.join(os.path.dirname(os.path.abspath(m_path)), "cro_state.json")
+    if require_cro_state or os.path.exists(c_path):
+        try:
+            cro_inst = ChiefRiskOfficer(state_file=c_path, allow_init_if_missing=False)
+        except Exception as e:
+            msg = str(e)
+            if "missing" in msg.lower():
+                return _deny("MISSING_CRO_STATE")
+            return _deny("CORRUPT_OR_INVALID_CRO_STATE")
+
+        if cro_inst.state.get("emergency_halt_active") is True:
+            return _deny("CRO_EMERGENCY_HALT_ACTIVE")
+
+        ping_raw = cro_inst.state.get("last_boss_ping")
+        if not ping_raw:
+            return _deny("CRO_WATCHDOG_MISSING_PING")
+        try:
+            ping_dt = datetime.fromisoformat(str(ping_raw))
+            if ping_dt.tzinfo is None:
+                ping_dt = ping_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return _deny("CRO_WATCHDOG_INVALID_PING")
+        if (ping_dt - now).total_seconds() > 300:
+            return _deny("CRO_WATCHDOG_FUTURE_PING")
+        if (now - ping_dt).days > ChiefRiskOfficer.BOSS_AWAY_TIMEOUT_DAYS:
+            return _deny("CRO_WATCHDOG_EXPIRED")
+
     return {
         "authorized": True,
         "can_enter_new_trades": can_enter,
@@ -594,3 +632,20 @@ def read_pretrade_cro_authorization(
         "max_duration_scale": min(dur_scale, scale) if can_enter else 0.0,
         "reason": "OK",
     }
+
+
+def verify_preflight_cro_authorization(
+    manager_path: Optional[str] = None,
+    cro_state_path: Optional[str] = None,
+    as_of: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Deterministic preflight gate run before Bot 1 and Bot 2 execute."""
+    auth = read_pretrade_cro_authorization(
+        manager_path=manager_path,
+        cro_state_path=cro_state_path,
+        as_of=as_of,
+        require_cro_state=True,
+    )
+    if not auth.get("authorized", False):
+        raise RuntimeError(f"FAIL_CLOSED: Pre-trade CRO preflight failed ({auth.get('reason')}).")
+    return auth

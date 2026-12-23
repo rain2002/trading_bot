@@ -134,6 +134,19 @@ jobs:
               print(f'Preflight Boss check-in registered: scale={st.exposure_scale_factor}, can_enter={st.can_enter_new_trades}')
           "
 
+      - name: "Preflight - Validate CRO & Manager Pre-Trade Authorization"
+        env:
+          PYTHONPATH: .
+        run: |
+          python -c "
+          from trading_system.app.risk.cro import verify_preflight_cro_authorization
+          auth = verify_preflight_cro_authorization(
+              manager_path='trading_system/data/manager_state.json',
+              cro_state_path='trading_system/data/cro_state.json',
+          )
+          print(f'Preflight CRO authorization PASSED: can_enter={auth[\"can_enter_new_trades\"]}, scale={auth[\"exposure_scale_factor\"]}')
+          "
+
       - name: "Step 1 - Execute Bot 1 (ETF & Gold Bot)"
         env:
           PYTHONPATH: .
