@@ -365,6 +365,7 @@ def test_cro_exposure_scaling_constrains_order_quantities(tmp_path):
                 "is_halted": False,
                 "is_stale": False,
                 "throttle_level": 0,
+                "combined_fund_nav": 100000.0,
                 "last_update": now_iso,
                 "cro_status": {
                     "can_enter_new_trades": True,

@@ -358,6 +358,7 @@ def test_preflight_cro_authorization_blocks_both_bots_on_invalid_state(tmp_path:
         "is_halted": False,
         "is_stale": False,
         "throttle_level": 0,
+        "combined_fund_nav": 100000.0,
         "last_update": now.isoformat(),
         "max_duration_scale": 1.0,
         "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0, "ladder_level": "NORMAL", "boss_away_active": False},
@@ -413,11 +414,20 @@ def test_preflight_cro_authorization_blocks_both_bots_on_invalid_state(tmp_path:
     assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_INCONSISTENT_HALT_OR_WATCHDOG"
 
     # 6b. Manager NORMAL/1.0 disagrees with CRO drawdown freeze (-25% DD) or throttle (-12% DD)
-    mgr.write_text(json.dumps(green_mgr), encoding="utf-8")
+    mgr.write_text(json.dumps({**green_mgr, "combined_fund_nav": 75000.0}), encoding="utf-8")
     cro_f.write_text(json.dumps({**valid_cro, "high_water_mark": 100000.0, "start_of_day_nav": 75000.0}), encoding="utf-8")
     assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_FREEZE_DISAGREEMENT"
+    mgr.write_text(json.dumps({**green_mgr, "combined_fund_nav": 88000.0}), encoding="utf-8")
     cro_f.write_text(json.dumps({**valid_cro, "high_water_mark": 100000.0, "start_of_day_nav": 88000.0}), encoding="utf-8")
     assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_SCALE_DISAGREEMENT"
+
+    # 6b2. Missing or materially inconsistent NAV between manager_state.json and cro_state.json fails closed
+    cro_f.write_text(json.dumps(valid_cro), encoding="utf-8")
+    no_nav_mgr = {k: v for k, v in green_mgr.items() if k != "combined_fund_nav"}
+    mgr.write_text(json.dumps(no_nav_mgr), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MISSING_OR_INVALID_MANAGER_NAV"
+    mgr.write_text(json.dumps({**green_mgr, "combined_fund_nav": 95000.0}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_NAV_INCONSISTENT"
 
     # 6c. Inconsistent CRO schema (regime_candidate=None with count>0) blocked
     cro_f.write_text(json.dumps({**valid_cro, "regime_candidate": None, "regime_candidate_count": 2}), encoding="utf-8")
@@ -430,3 +440,61 @@ def test_preflight_cro_authorization_blocks_both_bots_on_invalid_state(tmp_path:
     assert auth_ok["authorized"] is True
     assert auth_ok["can_enter_new_trades"] is True
     assert auth_ok["exposure_scale_factor"] == 1.0
+
+
+def test_cro_drawdown_threshold_boundaries(tmp_path: Path):
+    """Tests values immediately above, exactly at, and immediately below every CRO DD threshold."""
+    import json
+    from trading_system.app.risk.cro import read_pretrade_cro_authorization
+
+    now = datetime.now(timezone.utc)
+    cases = [
+        # (nav on 100k HWM, expected_ladder, expected_scale, expected_can_enter)
+        (90010.0, "NORMAL", 1.0, True),                # -9.99% (above -10%)
+        (90000.0, "LADDER_STEP_1_LYNCH", 0.70, True),  # -10.00% (at -10%)
+        (89990.0, "LADDER_STEP_1_LYNCH", 0.70, True),  # -10.01% (below -10%)
+        (82010.0, "LADDER_STEP_1_LYNCH", 0.70, True),  # -17.99% (above -18%)
+        (82000.0, "LADDER_STEP_2_BUFFETT", 0.10, True),# -18.00% (at -18%)
+        (81990.0, "LADDER_STEP_2_BUFFETT", 0.10, True),# -18.01% (below -18%)
+        (76010.0, "LADDER_STEP_2_BUFFETT", 0.10, True),# -23.99% (above -24%)
+        (76000.0, "LADDER_STEP_3_FREEZE", 0.0, False), # -24.00% (at -24%)
+        (75990.0, "LADDER_STEP_3_FREEZE", 0.0, False), # -24.01% (below -24%)
+        (70010.0, "LADDER_STEP_3_FREEZE", 0.0, False), # -29.99% (above -30%)
+        (70000.0, "EMERGENCY_HALT", 0.0, False),       # -30.00% (at -30%)
+        (69990.0, "EMERGENCY_HALT", 0.0, False),       # -30.01% (below -30%)
+    ]
+    for idx, (nav, exp_ladder, exp_scale, exp_enter) in enumerate(cases):
+        c_path = tmp_path / f"cro_b_{idx}.json"
+        m_path = tmp_path / f"mgr_b_{idx}.json"
+        cro = ChiefRiskOfficer(state_file=str(c_path))
+        cro.register_boss_ping(timestamp=now, actor="boss", authorized_actors=["boss"])
+        cro.state["high_water_mark"] = 100000.0
+        cro.state["start_of_day_nav"] = nav
+        cro.state["last_calendar_day"] = now.strftime("%Y-%m-%d")
+        cro._save_state()
+
+        st = cro.evaluate_daily_cycle(current_nav=nav, as_of_time=now)
+        assert st.ladder_level == exp_ladder, f"NAV={nav}: got {st.ladder_level}"
+        assert st.exposure_scale_factor == pytest.approx(exp_scale), f"NAV={nav}: got {st.exposure_scale_factor}"
+        assert st.can_enter_new_trades is exp_enter, f"NAV={nav}: got {st.can_enter_new_trades}"
+
+        # Verify pre-trade auth rejects manager claiming scale=1.0 whenever DD <= -10%
+        m_path.write_text(
+            json.dumps(
+                {
+                    "is_halted": False,
+                    "is_stale": False,
+                    "throttle_level": 0,
+                    "combined_fund_nav": nav,
+                    "max_duration_scale": 1.0,
+                    "last_update": now.isoformat(),
+                    "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = read_pretrade_cro_authorization(str(m_path), as_of=now, cro_state_path=str(c_path))
+        if exp_scale == 1.0:
+            assert res["authorized"] is True
+        else:
+            assert res["authorized"] is False, f"NAV={nav} should have rejected manager scale=1.0"

@@ -625,10 +625,24 @@ def read_pretrade_cro_authorization(
         if (now - ping_dt).days > ChiefRiskOfficer.BOSS_AWAY_TIMEOUT_DAYS:
             return _deny("CRO_WATCHDOG_EXPIRED")
 
-        # Cross-check manager authorization against CRO drawdown ladder derived from persisted HWM/NAV
+        # Validate NAV consistency between manager_state.json and cro_state.json
+        # Tolerance: 0.5% (0.005) allows minor EOD rounding/carry drift while blocking stale or divergent files.
+        NAV_CONSISTENCY_TOLERANCE_PCT = 0.005
+        mgr_nav_raw = data.get("combined_fund_nav")
+        if isinstance(mgr_nav_raw, bool) or not isinstance(mgr_nav_raw, (int, float)) or not math.isfinite(float(mgr_nav_raw)) or float(mgr_nav_raw) <= 0.0:
+            return _deny("MISSING_OR_INVALID_MANAGER_NAV")
+        mgr_nav = float(mgr_nav_raw)
         hwm = float(cro_inst.state["high_water_mark"])
         sod_nav = float(cro_inst.state["start_of_day_nav"])
-        cro_dd = (sod_nav - hwm) / hwm if hwm > 0 else -1.0
+        nav_gap_pct = abs(mgr_nav - sod_nav) / max(mgr_nav, sod_nav)
+        if nav_gap_pct > NAV_CONSISTENCY_TOLERANCE_PCT:
+            return _deny("MANAGER_CRO_NAV_INCONSISTENT")
+
+        # Cross-check manager authorization against CRO drawdown ladder using conservative lower NAV
+        effective_nav = min(mgr_nav, sod_nav)
+        cro_dd = (effective_nav - hwm) / hwm if hwm > 0 else -1.0
+        if cro_dd <= ChiefRiskOfficer.EMERGENCY_HALT_DD_PCT and (can_enter or scale > 0.0):
+            return _deny("MANAGER_CRO_EMERGENCY_HALT_DISAGREEMENT")
         if cro_dd <= ChiefRiskOfficer.FREEZE_DRAWDOWN_PCT and (can_enter or scale > 0.0):
             return _deny("MANAGER_CRO_FREEZE_DISAGREEMENT")
         if cro_dd <= ChiefRiskOfficer.BUFFETT_DRAWDOWN_PCT and scale > 0.10 + 1e-6:
