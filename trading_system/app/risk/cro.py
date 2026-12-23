@@ -625,6 +625,17 @@ def read_pretrade_cro_authorization(
         if (now - ping_dt).days > ChiefRiskOfficer.BOSS_AWAY_TIMEOUT_DAYS:
             return _deny("CRO_WATCHDOG_EXPIRED")
 
+        # Cross-check manager authorization against CRO drawdown ladder derived from persisted HWM/NAV
+        hwm = float(cro_inst.state["high_water_mark"])
+        sod_nav = float(cro_inst.state["start_of_day_nav"])
+        cro_dd = (sod_nav - hwm) / hwm if hwm > 0 else -1.0
+        if cro_dd <= ChiefRiskOfficer.FREEZE_DRAWDOWN_PCT and (can_enter or scale > 0.0):
+            return _deny("MANAGER_CRO_FREEZE_DISAGREEMENT")
+        if cro_dd <= ChiefRiskOfficer.BUFFETT_DRAWDOWN_PCT and scale > 0.10 + 1e-6:
+            return _deny("MANAGER_CRO_SCALE_DISAGREEMENT")
+        if cro_dd <= ChiefRiskOfficer.LYNCH_DRAWDOWN_PCT and scale > 0.70 + 1e-6:
+            return _deny("MANAGER_CRO_SCALE_DISAGREEMENT")
+
     return {
         "authorized": True,
         "can_enter_new_trades": can_enter,

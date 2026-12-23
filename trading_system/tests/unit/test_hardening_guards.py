@@ -378,6 +378,21 @@ def test_pretrade_cro_limits_and_duration_scale_fail_closed(tmp_path):
         "cro_status": {"can_enter_new_trades": True, "exposure_scale_factor": 1.0},
     }
     valid_path.write_text(json.dumps(valid_payload), encoding="utf-8")
+    # Valid sibling cro_state.json with fresh authorized human check-in (no legacy bypass)
+    (tmp_path / "cro_state.json").write_text(
+        json.dumps(
+            {
+                "high_water_mark": 100000.0,
+                "start_of_day_nav": 100000.0,
+                "last_boss_ping": (now - timedelta(hours=2)).isoformat(),
+                "emergency_halt_active": False,
+                "confirmed_regime": "TRENDING_BULL",
+                "regime_candidate": None,
+                "regime_candidate_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
     assert get_pretrade_cro_limits(manager_path=str(valid_path), as_of=now) == (True, 1.0)
     assert get_manager_duration_scale(manager_path=str(valid_path)) == 1.0
 

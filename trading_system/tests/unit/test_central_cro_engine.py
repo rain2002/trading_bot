@@ -412,7 +412,19 @@ def test_preflight_cro_authorization_blocks_both_bots_on_invalid_state(tmp_path:
     mgr.write_text(json.dumps({**green_mgr, "cro_status": {**green_mgr["cro_status"], "boss_away_active": True}}), encoding="utf-8")
     assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_INCONSISTENT_HALT_OR_WATCHDOG"
 
+    # 6b. Manager NORMAL/1.0 disagrees with CRO drawdown freeze (-25% DD) or throttle (-12% DD)
+    mgr.write_text(json.dumps(green_mgr), encoding="utf-8")
+    cro_f.write_text(json.dumps({**valid_cro, "high_water_mark": 100000.0, "start_of_day_nav": 75000.0}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_FREEZE_DISAGREEMENT"
+    cro_f.write_text(json.dumps({**valid_cro, "high_water_mark": 100000.0, "start_of_day_nav": 88000.0}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "MANAGER_CRO_SCALE_DISAGREEMENT"
+
+    # 6c. Inconsistent CRO schema (regime_candidate=None with count>0) blocked
+    cro_f.write_text(json.dumps({**valid_cro, "regime_candidate": None, "regime_candidate_count": 2}), encoding="utf-8")
+    assert read_pretrade_cro_authorization(str(mgr), as_of=now, cro_state_path=str(cro_f))["reason"] == "CORRUPT_OR_INVALID_CRO_STATE"
+
     # 7. Fully valid & consistent pair passes preflight
+    cro_f.write_text(json.dumps(valid_cro), encoding="utf-8")
     mgr.write_text(json.dumps(green_mgr), encoding="utf-8")
     auth_ok = verify_preflight_cro_authorization(str(mgr), str(cro_f), as_of=now)
     assert auth_ok["authorized"] is True
