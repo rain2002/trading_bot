@@ -1,35 +1,42 @@
 """
-Stage 2, Step 1 (Hardened): Versioned Signal Registry & Signal Evaluation Harness.
+Stage 2, Step 1 (Security & Compatibility Hardened): Versioned Signal Registry.
 
 Strictly isolated from production bots (etf_gold_bot, bond_cash_bot, run_manager, cro).
 Key invariants:
-- Forward-return holdout isolation requires timezone-aware signal AND label-end timestamps,
-  rejecting any observation whose signal or label horizon enters or crosses holdout_start.
-- Privileged lifecycle transitions require a trusted SignalAuthorizationPolicy configured on
-  the registry plus a single-use, scoped, non-expired ApprovalToken (never caller-supplied
-  allowlists; self-approval and replays fail closed).
-- Immutable SHA-256 fingerprint covers every meaning-affecting signal field.
-- Explicit observation_frequency drives annualization; unsupported frequencies fail closed.
-- Effective sample size adjusts t-stats / decay SE for overlapping forward-return horizons.
+- Cryptographically authenticated HMAC-SHA256 ApprovalTokens issued by a separate
+  SignalApprovalIssuer boundary; caller-constructed dataclasses or tampered tokens
+  fail closed. Residual limitation: production deployment must source secrets from an
+  external KMS/OIDC boundary rather than in-process memory.
+- Idempotent, transactional SQLite schema migrations from legacy v1 (fa47047) to v2.
+- Immutable SHA-256 fingerprint covers all 13 meaning-affecting fields (mutable
+  lifecycle/annotation fields `stage`, `notes`, and `metadata` are intentionally excluded).
+- Ambiguous frequency aliases (such as `1m`) are rejected; intraday annualization uses
+  explicit `market_session_hours` rather than silently assuming US equity hours globally.
+- Holdout isolation requires explicit, 1-to-1 aligned, timezone-aware signal AND
+  label-end timestamps; reordered/duplicated/missing/mismatched mappings fail closed.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from statistics import NormalDist
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+
+CURRENT_SCHEMA_VERSION = 2
 
 SIGNAL_LIFECYCLE_STAGES: Tuple[str, ...] = (
     "discovered",
@@ -59,29 +66,67 @@ ALLOWED_TRANSITIONS: Dict[str, Set[str]] = {
 
 APPROVAL_REQUIRED_STAGES: Set[str] = {"validated", "paper", "approved", "retired"}
 
-# Explicit annualization factors (bars per trading year, assuming 6.5h equity session for intraday)
-FREQUENCY_PERIODS_PER_YEAR: Dict[str, float] = {
-    "daily": 252.0,
-    "1d": 252.0,
-    "weekly": 52.0,
-    "1w": 52.0,
-    "monthly": 12.0,
-    "1m": 12.0,
-    "hourly": 252.0 * 6.5,
-    "1h": 252.0 * 6.5,
-    "15min": 252.0 * 26.0,
-    "5min": 252.0 * 78.0,
+# Market session hours reference (must be supplied explicitly for non-US intraday evaluations)
+MARKET_SESSION_HOURS: Dict[str, float] = {
+    "US_EQUITY": 6.5,
+    "NSE_EQUITY": 6.25,
+}
+
+# Explicit, unambiguous frequency names only ('1m' intentionally removed)
+SUPPORTED_FREQUENCIES: Set[str] = {
+    "daily",
+    "1d",
+    "weekly",
+    "1w",
+    "monthly",
+    "hourly",
+    "1h",
+    "15min",
+    "5min",
+    "1min",
 }
 
 
-def resolve_annualization_factor(observation_frequency: str) -> float:
+def resolve_annualization_factor(
+    observation_frequency: str,
+    market_session_hours: Optional[float] = None,
+) -> float:
+    """
+    Resolves annualization periods/year from an explicit, unambiguous frequency name.
+    For intraday frequencies, `market_session_hours` MUST be provided explicitly
+    (e.g., 6.5 for US equities, 6.25 for NSE) so US assumptions are never silently applied.
+    """
     key = str(observation_frequency or "").strip().lower()
-    if key not in FREQUENCY_PERIODS_PER_YEAR:
+    if key not in SUPPORTED_FREQUENCIES:
         raise ValueError(
             f"FAIL_CLOSED: Unsupported or ambiguous observation_frequency={observation_frequency!r}. "
-            f"Supported: {sorted(FREQUENCY_PERIODS_PER_YEAR.keys())}."
+            f"Supported (note '1m' removed; use 'monthly' or '1min'): {sorted(SUPPORTED_FREQUENCIES)}."
         )
-    return float(FREQUENCY_PERIODS_PER_YEAR[key])
+    if key in ("daily", "1d"):
+        return 252.0
+    if key in ("weekly", "1w"):
+        return 52.0
+    if key == "monthly":
+        return 12.0
+
+    # Intraday frequencies require explicit market_session_hours
+    if market_session_hours is None or isinstance(market_session_hours, bool) or not math.isfinite(float(market_session_hours)) or float(market_session_hours) <= 0.0:
+        raise ValueError(
+            f"FAIL_CLOSED: Intraday frequency {observation_frequency!r} requires explicit positive "
+            "market_session_hours (e.g. 6.5 for US, 6.25 for NSE)."
+        )
+    hrs = float(market_session_hours)
+    if hrs > 24.0:
+        raise ValueError(f"FAIL_CLOSED: market_session_hours={hrs} exceeds 24h.")
+    if key in ("hourly", "1h"):
+        return 252.0 * hrs
+    if key == "15min":
+        return 252.0 * hrs * 4.0
+    if key == "5min":
+        return 252.0 * hrs * 12.0
+    if key == "1min":
+        return 252.0 * hrs * 60.0
+    raise ValueError(f"FAIL_CLOSED: Unhandled frequency {observation_frequency!r}.")
 
 
 def _normalize_utc_timestamp(ts: Any, label: str = "timestamp") -> pd.Timestamp:
@@ -126,24 +171,38 @@ def _assert_pre_holdout(
 def _align_signal_returns_and_labels(
     signal_values: pd.Series,
     forward_returns: pd.Series,
-    label_end_timestamps: pd.DatetimeIndex,
+    label_end_timestamps: Union[pd.DatetimeIndex, pd.Series],
     holdout_start: pd.Timestamp,
 ) -> pd.DataFrame:
     if not isinstance(signal_values, pd.Series) or not isinstance(forward_returns, pd.Series):
         raise ValueError("FAIL_CLOSED: signal_values and forward_returns must be pandas Series.")
     if label_end_timestamps is None:
-        raise ValueError("FAIL_CLOSED: Missing label_end_timestamps (required to prevent forward-return holdout leakage).")
-    if not isinstance(label_end_timestamps, pd.DatetimeIndex) or len(label_end_timestamps) != len(signal_values):
-        raise ValueError(
-            "FAIL_CLOSED: label_end_timestamps must be a DatetimeIndex aligned 1-to-1 with signal_values."
-        )
+        raise ValueError("FAIL_CLOSED: Missing label_end_timestamps.")
 
     h_utc = _normalize_utc_timestamp(holdout_start, "holdout_start")
     sig_idx = _assert_pre_holdout(signal_values.index, h_utc, "signal_values")
     ret_idx = _assert_pre_holdout(forward_returns.index, h_utc, "forward_returns")
-    if label_end_timestamps.tz is None:
-        raise ValueError("FAIL_CLOSED: label_end_timestamps must be timezone-aware.")
-    lbl_utc = label_end_timestamps.tz_convert("UTC")
+
+    if isinstance(label_end_timestamps, pd.Series):
+        lbl_map_idx = _normalize_utc_index(label_end_timestamps.index, "label_end_timestamps.index")
+        if not lbl_map_idx.equals(sig_idx):
+            raise ValueError(
+                "FAIL_CLOSED: label_end_timestamps Series index must match signal_values index exactly "
+                "(no reordered, missing, or mismatched label mappings)."
+            )
+        lbl_raw = pd.DatetimeIndex(label_end_timestamps.tolist())
+    elif isinstance(label_end_timestamps, pd.DatetimeIndex):
+        if len(label_end_timestamps) != len(sig_idx):
+            raise ValueError(
+                "FAIL_CLOSED: label_end_timestamps length must match signal_values length."
+            )
+        lbl_raw = label_end_timestamps
+    else:
+        raise ValueError("FAIL_CLOSED: label_end_timestamps must be a DatetimeIndex or indexed Series.")
+
+    if len(lbl_raw) == 0 or lbl_raw.tz is None or lbl_raw.isna().any():
+        raise ValueError("FAIL_CLOSED: label_end_timestamps must be non-empty, non-null, and timezone-aware.")
+    lbl_utc = lbl_raw.tz_convert("UTC")
 
     if (lbl_utc < sig_idx).any():
         raise ValueError("FAIL_CLOSED: label_end_timestamp precedes signal observation timestamp.")
@@ -166,6 +225,14 @@ def _align_signal_returns_and_labels(
 
 @dataclass(frozen=True)
 class SignalRecord:
+    """
+    Immutable fields included in fingerprint (13):
+      signal_id, version, name, hypothesis, formula, params, asset_class,
+      asset_universe, timeframe, observation_frequency, horizon_bars,
+      required_data, data_vintage_hash.
+    Intentionally excluded mutable/annotation fields:
+      stage (lifecycle state), notes (free-text), metadata (non-semantic annotations).
+    """
     signal_id: str
     version: str
     name: str
@@ -178,6 +245,7 @@ class SignalRecord:
     horizon_bars: int
     required_data: Tuple[str, ...]
     data_vintage_hash: str
+    asset_universe: Tuple[str, ...] = ()
     stage: str = "discovered"
     notes: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -186,20 +254,105 @@ class SignalRecord:
 @dataclass(frozen=True)
 class ApprovalToken:
     token_id: str
+    issuer: str
     approver_id: str
-    scope: str  # Expected: "{signal_id}@{version}:{target_stage}"
-    issued_at: datetime
-    expires_at: datetime
+    requester_id: str
+    scope: str  # "{signal_id}@{version}:{target_stage}"
+    issued_at: str  # UTC ISO-8601
+    expires_at: str  # UTC ISO-8601
+    signature: str  # HMAC-SHA256 hex digest
+
+
+def _token_signing_payload(
+    token_id: str,
+    issuer: str,
+    approver_id: str,
+    requester_id: str,
+    scope: str,
+    issued_at: str,
+    expires_at: str,
+) -> bytes:
+    canonical = json.dumps(
+        {
+            "token_id": str(token_id).strip(),
+            "issuer": str(issuer).strip(),
+            "approver_id": str(approver_id).strip(),
+            "requester_id": str(requester_id).strip(),
+            "scope": str(scope).strip(),
+            "issued_at": str(issued_at).strip(),
+            "expires_at": str(expires_at).strip(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return canonical.encode("utf-8")
+
+
+class SignalApprovalIssuer:
+    """
+    Separate trusted issuance boundary that mints HMAC-SHA256 signed, single-use,
+    scoped ApprovalTokens. Must NEVER be exposed to research evaluation scripts.
+    """
+
+    def __init__(self, issuer_id: str, secret_key: bytes):
+        if not issuer_id or not str(issuer_id).strip():
+            raise ValueError("FAIL_CLOSED: issuer_id must be non-empty.")
+        if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) < 32:
+            raise ValueError("FAIL_CLOSED: secret_key must be at least 32 bytes.")
+        self.issuer_id = str(issuer_id).strip()
+        self._secret_key = bytes(secret_key)
+
+    def issue(
+        self,
+        approver_id: str,
+        requester_id: str,
+        signal_id: str,
+        version: str,
+        target_stage: str,
+        ttl_seconds: int = 900,
+        as_of: Optional[datetime] = None,
+    ) -> ApprovalToken:
+        if int(ttl_seconds) <= 0 or int(ttl_seconds) > 86400:
+            raise ValueError("FAIL_CLOSED: ttl_seconds must be in (0, 86400].")
+        now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
+        exp = now + timedelta(seconds=int(ttl_seconds))
+        tid = f"sigapr-{secrets.token_hex(12)}"
+        scope = f"{signal_id}@{version}:{target_stage}"
+        issued_iso = now.isoformat()
+        expires_iso = exp.isoformat()
+        payload = _token_signing_payload(tid, self.issuer_id, approver_id, requester_id, scope, issued_iso, expires_iso)
+        sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
+        return ApprovalToken(
+            token_id=tid,
+            issuer=self.issuer_id,
+            approver_id=str(approver_id).strip(),
+            requester_id=str(requester_id).strip(),
+            scope=scope,
+            issued_at=issued_iso,
+            expires_at=expires_iso,
+            signature=sig,
+        )
 
 
 class SignalAuthorizationPolicy:
-    """Trusted authorization boundary configured on SignalRegistry (never caller-supplied per call)."""
+    """
+    Cryptographic verification boundary configured on SignalRegistry.
+    Rejects unsigned, forged, tampered, wrong-issuer, wrong-scope, self-approved,
+    or expired tokens.
+    """
 
-    def __init__(self, approvers: Dict[str, Set[str]]):
-        """
-        approvers: mapping of approver_id -> set of permitted target stages
-                   (e.g. {"rain2002": {"validated", "paper", "approved", "retired"}}).
-        """
+    def __init__(
+        self,
+        trusted_issuer: str,
+        secret_key: bytes,
+        approvers: Dict[str, Set[str]],
+    ):
+        if not trusted_issuer or not str(trusted_issuer).strip():
+            raise ValueError("FAIL_CLOSED: trusted_issuer must be non-empty.")
+        if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) < 32:
+            raise ValueError("FAIL_CLOSED: secret_key must be at least 32 bytes.")
+        self.trusted_issuer = str(trusted_issuer).strip()
+        self._secret_key = bytes(secret_key)
         self._approvers: Dict[str, Set[str]] = {
             str(k).strip(): {str(s).strip() for s in v}
             for k, v in (approvers or {}).items()
@@ -216,24 +369,42 @@ class SignalAuthorizationPolicy:
         as_of: Optional[datetime] = None,
     ) -> None:
         if not isinstance(token, ApprovalToken):
-            raise PermissionError(f"FAIL_CLOSED: Valid ApprovalToken required for transition to {target_stage!r}.")
+            raise PermissionError(f"FAIL_CLOSED: Valid signed ApprovalToken required for {target_stage!r}.")
+        if str(token.issuer).strip() != self.trusted_issuer:
+            raise PermissionError(f"FAIL_CLOSED: Untrusted token issuer {token.issuer!r}.")
+        if not token.signature or not isinstance(token.signature, str):
+            raise PermissionError("FAIL_CLOSED: Missing cryptographic token signature.")
+
+        payload = _token_signing_payload(
+            token.token_id,
+            token.issuer,
+            token.approver_id,
+            token.requester_id,
+            token.scope,
+            token.issued_at,
+            token.expires_at,
+        )
+        expected_sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, token.signature):
+            raise PermissionError("FAIL_CLOSED: Invalid or forged token signature.")
+
         approver = str(token.approver_id or "").strip()
         requester = str(requested_by or "").strip()
         if not token.token_id.strip():
             raise PermissionError("FAIL_CLOSED: ApprovalToken.token_id cannot be empty.")
-        if not approver or approver not in self._approvers:
+        if approver not in self._approvers:
             raise PermissionError(f"FAIL_CLOSED: Unknown or untrusted approver {approver!r}.")
+        if str(token.requester_id).strip() != requester:
+            raise PermissionError("FAIL_CLOSED: Token requester_id does not match requested_by.")
         if approver == requester:
             raise PermissionError("FAIL_CLOSED: Self-approval is prohibited.")
         if target_stage not in self._approvers[approver]:
-            raise PermissionError(
-                f"FAIL_CLOSED: Approver {approver!r} lacks permission for stage {target_stage!r}."
-            )
+            raise PermissionError(f"FAIL_CLOSED: Approver {approver!r} lacks permission for {target_stage!r}.")
+
         expected_scope = f"{signal_id}@{version}:{target_stage}"
         if str(token.scope).strip() != expected_scope:
-            raise PermissionError(
-                f"FAIL_CLOSED: Invalid approval scope {token.scope!r} (expected {expected_scope!r})."
-            )
+            raise PermissionError(f"FAIL_CLOSED: Invalid approval scope {token.scope!r} (expected {expected_scope!r}).")
+
         now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
         issued = _normalize_utc_timestamp(token.issued_at, "issued_at").to_pydatetime()
         expires = _normalize_utc_timestamp(token.expires_at, "expires_at").to_pydatetime()
@@ -245,16 +416,29 @@ class SignalAuthorizationPolicy:
             raise PermissionError("FAIL_CLOSED: ApprovalToken expires_at must be after issued_at.")
 
 
+def _canonicalize_nested(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _canonicalize_nested(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_nested(v) for v in value]
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"FAIL_CLOSED: Non-finite float {value!r} in signal definition.")
+        return value
+    return value
+
+
 def compute_signal_fingerprint(record: SignalRecord) -> str:
-    """Canonical deterministic SHA-256 over every immutable, meaning-affecting field."""
+    """Canonical deterministic SHA-256 over all 13 immutable, meaning-affecting fields."""
     payload = {
         "signal_id": str(record.signal_id).strip(),
         "version": str(record.version).strip(),
         "name": str(record.name).strip(),
         "hypothesis": str(record.hypothesis).strip(),
         "formula": str(record.formula).strip(),
-        "params": record.params or {},
+        "params": _canonicalize_nested(record.params or {}),
         "asset_class": str(record.asset_class).strip(),
+        "asset_universe": sorted(str(s).strip() for s in (record.asset_universe or ())),
         "timeframe": str(record.timeframe).strip(),
         "observation_frequency": str(record.observation_frequency).strip().lower(),
         "horizon_bars": int(record.horizon_bars),
@@ -266,7 +450,7 @@ def compute_signal_fingerprint(record: SignalRecord) -> str:
 
 
 class SignalRegistry:
-    """Durable SQLite-backed versioned signal registry with trusted approval boundary."""
+    """Durable SQLite-backed versioned signal registry with transactional schema migrations."""
 
     def __init__(
         self,
@@ -276,7 +460,7 @@ class SignalRegistry:
         self.db_path = os.path.abspath(db_path)
         self._auth_policy = authorization_policy
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        self._init_db()
+        self._init_and_migrate_db()
 
     @contextmanager
     def _conn_ctx(self):
@@ -289,75 +473,122 @@ class SignalRegistry:
         finally:
             conn.close()
 
-    def _init_db(self) -> None:
+    def _init_and_migrate_db(self) -> None:
+        """Creates v2 schema on fresh DB or transactionally migrates legacy v1 DB in place."""
         with self._conn_ctx() as conn:
             conn.execute("BEGIN IMMEDIATE;")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS signals (
-                    signal_id TEXT NOT NULL,
-                    version TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    hypothesis TEXT NOT NULL,
-                    formula TEXT NOT NULL,
-                    params_json TEXT NOT NULL,
-                    asset_class TEXT NOT NULL,
-                    timeframe TEXT NOT NULL,
-                    observation_frequency TEXT NOT NULL,
-                    horizon_bars INTEGER NOT NULL,
-                    required_data_json TEXT NOT NULL,
-                    data_vintage_hash TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    stage TEXT NOT NULL,
-                    notes TEXT NOT NULL DEFAULT '',
-                    metadata_json TEXT NOT NULL DEFAULT '{}',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (signal_id, version)
-                );
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS signal_lifecycle_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    signal_id TEXT NOT NULL,
-                    version TEXT NOT NULL,
-                    from_stage TEXT,
-                    to_stage TEXT NOT NULL,
-                    actor TEXT NOT NULL,
-                    approver_id TEXT,
-                    token_id TEXT,
-                    reason TEXT NOT NULL,
-                    metrics_json TEXT,
-                    timestamp TEXT NOT NULL
-                );
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS used_approval_tokens (
-                    token_id TEXT PRIMARY KEY,
-                    approver_id TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    used_at TEXT NOT NULL
-                );
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS signal_evaluations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    signal_id TEXT NOT NULL,
-                    version TEXT NOT NULL,
-                    eval_end TEXT NOT NULL,
-                    holdout_start TEXT NOT NULL,
-                    metrics_json TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL
-                );
-                """
-            )
-            conn.execute("COMMIT;")
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS signals (
+                        signal_id TEXT NOT NULL,
+                        version TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        hypothesis TEXT NOT NULL,
+                        formula TEXT NOT NULL,
+                        params_json TEXT NOT NULL,
+                        asset_class TEXT NOT NULL,
+                        asset_universe_json TEXT NOT NULL DEFAULT '[]',
+                        timeframe TEXT NOT NULL DEFAULT 'LEGACY_UNSPECIFIED',
+                        observation_frequency TEXT NOT NULL DEFAULT 'LEGACY_UNSPECIFIED',
+                        horizon_bars INTEGER NOT NULL,
+                        required_data_json TEXT NOT NULL DEFAULT '[]',
+                        data_vintage_hash TEXT NOT NULL,
+                        fingerprint TEXT NOT NULL,
+                        stage TEXT NOT NULL,
+                        notes TEXT NOT NULL DEFAULT '',
+                        metadata_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (signal_id, version)
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS signal_lifecycle_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        signal_id TEXT NOT NULL,
+                        version TEXT NOT NULL,
+                        from_stage TEXT,
+                        to_stage TEXT NOT NULL,
+                        actor TEXT NOT NULL,
+                        approver_id TEXT,
+                        token_id TEXT,
+                        reason TEXT NOT NULL,
+                        metrics_json TEXT,
+                        timestamp TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS used_approval_tokens (
+                        token_id TEXT PRIMARY KEY,
+                        approver_id TEXT NOT NULL,
+                        scope TEXT NOT NULL,
+                        used_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS signal_evaluations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        signal_id TEXT NOT NULL,
+                        version TEXT NOT NULL,
+                        eval_end TEXT NOT NULL,
+                        holdout_start TEXT NOT NULL,
+                        metrics_json TEXT NOT NULL,
+                        recorded_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_meta (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        version INTEGER NOT NULL,
+                        migrated_at TEXT NOT NULL
+                    );
+                    """
+                )
+
+                # Idempotent column migrations for legacy v1 (fa47047) tables
+                sig_cols = {r["name"] for r in conn.execute("PRAGMA table_info(signals);").fetchall()}
+                for col_name, col_ddl in [
+                    ("asset_universe_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("timeframe", "TEXT NOT NULL DEFAULT 'LEGACY_UNSPECIFIED'"),
+                    ("observation_frequency", "TEXT NOT NULL DEFAULT 'LEGACY_UNSPECIFIED'"),
+                    ("required_data_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ]:
+                    if col_name not in sig_cols:
+                        conn.execute(f"ALTER TABLE signals ADD COLUMN {col_name} {col_ddl};")
+
+                ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(signal_lifecycle_events);").fetchall()}
+                for col_name, col_ddl in [
+                    ("approver_id", "TEXT"),
+                    ("token_id", "TEXT"),
+                ]:
+                    if col_name not in ev_cols:
+                        conn.execute(f"ALTER TABLE signal_lifecycle_events ADD COLUMN {col_name} {col_ddl};")
+
+                conn.execute(
+                    """
+                    INSERT INTO schema_meta (id, version, migrated_at) VALUES (1, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET version = excluded.version, migrated_at = excluded.migrated_at;
+                    """,
+                    (CURRENT_SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def get_schema_version(self) -> int:
+        with self._conn_ctx() as conn:
+            row = conn.execute("SELECT version FROM schema_meta WHERE id = 1").fetchone()
+            return int(row["version"]) if row else 0
 
     def register(self, record: SignalRecord, actor: str = "researcher") -> str:
         if not record.signal_id.strip() or not record.version.strip() or not record.name.strip():
@@ -366,7 +597,10 @@ class SignalRegistry:
             raise ValueError("FAIL_CLOSED: hypothesis and formula must be non-empty.")
         if int(record.horizon_bars) < 1:
             raise ValueError("FAIL_CLOSED: horizon_bars must be >= 1.")
-        resolve_annualization_factor(record.observation_frequency)
+        # Validate frequency string (for intraday, registration only checks supported name)
+        freq_key = str(record.observation_frequency or "").strip().lower()
+        if freq_key not in SUPPORTED_FREQUENCIES:
+            raise ValueError(f"FAIL_CLOSED: Unsupported or ambiguous observation_frequency={record.observation_frequency!r}.")
         if not record.timeframe.strip() or not record.asset_class.strip():
             raise ValueError("FAIL_CLOSED: timeframe and asset_class must be non-empty.")
         if not record.data_vintage_hash.strip():
@@ -374,9 +608,7 @@ class SignalRegistry:
         if record.stage not in SIGNAL_LIFECYCLE_STAGES:
             raise ValueError(f"FAIL_CLOSED: Invalid stage {record.stage!r}.")
         if record.stage in APPROVAL_REQUIRED_STAGES:
-            raise ValueError(
-                f"FAIL_CLOSED: Cannot register directly into privileged stage {record.stage!r}."
-            )
+            raise ValueError(f"FAIL_CLOSED: Cannot register directly into privileged stage {record.stage!r}.")
 
         fp = compute_signal_fingerprint(record)
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -399,10 +631,10 @@ class SignalRegistry:
                 """
                 INSERT INTO signals (
                     signal_id, version, name, hypothesis, formula, params_json,
-                    asset_class, timeframe, observation_frequency, horizon_bars,
-                    required_data_json, data_vintage_hash, fingerprint,
+                    asset_class, asset_universe_json, timeframe, observation_frequency,
+                    horizon_bars, required_data_json, data_vintage_hash, fingerprint,
                     stage, notes, metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     record.signal_id,
@@ -410,10 +642,11 @@ class SignalRegistry:
                     record.name,
                     record.hypothesis,
                     record.formula,
-                    json.dumps(record.params, sort_keys=True),
+                    json.dumps(_canonicalize_nested(record.params or {}), sort_keys=True),
                     record.asset_class,
+                    json.dumps(sorted(record.asset_universe)),
                     record.timeframe,
-                    record.observation_frequency.strip().lower(),
+                    freq_key,
                     int(record.horizon_bars),
                     json.dumps(sorted(record.required_data)),
                     record.data_vintage_hash,
@@ -446,6 +679,7 @@ class SignalRegistry:
             return None
         d = dict(row)
         d["params"] = json.loads(d.pop("params_json"))
+        d["asset_universe"] = json.loads(d.pop("asset_universe_json"))
         d["required_data"] = json.loads(d.pop("required_data_json"))
         d["metadata"] = json.loads(d.pop("metadata_json"))
         return d
@@ -453,11 +687,7 @@ class SignalRegistry:
     def get_lifecycle_history(self, signal_id: str, version: str) -> List[Dict[str, Any]]:
         with self._conn_ctx() as conn:
             rows = conn.execute(
-                """
-                SELECT * FROM signal_lifecycle_events
-                WHERE signal_id = ? AND version = ?
-                ORDER BY id ASC
-                """,
+                "SELECT * FROM signal_lifecycle_events WHERE signal_id = ? AND version = ? ORDER BY id ASC",
                 (signal_id, version),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -473,12 +703,6 @@ class SignalRegistry:
         validation_metrics: Optional[Dict[str, Any]] = None,
         as_of: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """
-        Transitions a signal lifecycle stage.
-        Privileged stages require a trusted SignalAuthorizationPolicy configured at registry
-        construction time plus a valid, scoped, single-use, non-expired ApprovalToken.
-        Caller-supplied allowlists are intentionally NOT accepted.
-        """
         if target_stage not in SIGNAL_LIFECYCLE_STAGES:
             raise ValueError(f"FAIL_CLOSED: Invalid target stage {target_stage!r}.")
         requester = str(requested_by or "").strip()
@@ -489,9 +713,7 @@ class SignalRegistry:
         token_id: Optional[str] = None
         if target_stage in APPROVAL_REQUIRED_STAGES:
             if self._auth_policy is None:
-                raise PermissionError(
-                    "FAIL_CLOSED: No trusted SignalAuthorizationPolicy configured on registry."
-                )
+                raise PermissionError("FAIL_CLOSED: No trusted SignalAuthorizationPolicy configured.")
             self._auth_policy.verify_token(
                 token=approval_token,
                 signal_id=signal_id,
@@ -516,20 +738,14 @@ class SignalRegistry:
             curr_stage = str(row["stage"])
             if target_stage not in ALLOWED_TRANSITIONS.get(curr_stage, set()):
                 conn.execute("ROLLBACK;")
-                raise ValueError(
-                    f"FAIL_CLOSED: Invalid lifecycle transition {curr_stage!r} -> {target_stage!r}."
-                )
+                raise ValueError(f"FAIL_CLOSED: Invalid lifecycle transition {curr_stage!r} -> {target_stage!r}.")
             if target_stage in ("validated", "paper", "approved"):
                 if not isinstance(validation_metrics, dict) or not validation_metrics:
                     conn.execute("ROLLBACK;")
-                    raise ValueError(
-                        f"FAIL_CLOSED: Transition to {target_stage!r} requires validation_metrics evidence."
-                    )
+                    raise ValueError(f"FAIL_CLOSED: Transition to {target_stage!r} requires validation_metrics.")
 
             if token_id is not None:
-                used = conn.execute(
-                    "SELECT 1 FROM used_approval_tokens WHERE token_id = ?", (token_id,)
-                ).fetchone()
+                used = conn.execute("SELECT 1 FROM used_approval_tokens WHERE token_id = ?", (token_id,)).fetchone()
                 if used is not None:
                     conn.execute("ROLLBACK;")
                     raise PermissionError(f"FAIL_CLOSED: ApprovalToken {token_id!r} was already used (replay rejected).")
@@ -604,17 +820,20 @@ class SignalRegistry:
 def evaluate_signal_ic(
     signal_values: pd.Series,
     forward_returns: pd.Series,
-    label_end_timestamps: pd.DatetimeIndex,
+    label_end_timestamps: Union[pd.DatetimeIndex, pd.Series],
     holdout_start: pd.Timestamp,
     observation_frequency: str,
     horizon_bars: int = 1,
     cost_bps_one_way: float = 15.0,
+    market_session_hours: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Strictly pre-holdout predictive power evaluation with explicit frequency, horizon,
-    timezone-aware label-end checks, and overlapping-horizon effective-N adjustment.
+    Strictly pre-holdout signal IC evaluation.
+    Statistical caveat: `effective_observations = n / horizon_bars` is a conservative
+    analytical approximation for overlapping forward-return horizons, not a full
+    Newey-West HAC covariance estimator.
     """
-    ann_factor = resolve_annualization_factor(observation_frequency)
+    ann_factor = resolve_annualization_factor(observation_frequency, market_session_hours=market_session_hours)
     if int(horizon_bars) < 1:
         raise ValueError("FAIL_CLOSED: horizon_bars must be >= 1.")
     df = _align_signal_returns_and_labels(signal_values, forward_returns, label_end_timestamps, holdout_start)
@@ -631,7 +850,6 @@ def evaluate_signal_ic(
 
     pearson_ic = float(np.corrcoef(sig, ret)[0, 1])
     rank_ic = float(spearmanr(sig, ret).statistic)
-    # Adjust effective sample size for overlapping forward-return horizons
     n_eff = max(3.0, n / float(horizon_bars))
     denom = math.sqrt(max(1e-12, 1.0 - pearson_ic ** 2))
     ic_tstat = float(pearson_ic * math.sqrt(max(1.0, n_eff - 2.0)) / denom)
@@ -639,10 +857,7 @@ def evaluate_signal_ic(
     pos = np.sign(sig)
     gross_rets = pos * ret
     turnover = np.abs(np.diff(pos, prepend=0.0))
-    cost_drag = turnover * (float(cost_bps_one_way) / 10000.0)
-    net_rets = gross_rets - cost_drag
-
-    # Per-period scaling accounts for horizon_bars overlap
+    net_rets = gross_rets - (turnover * (float(cost_bps_one_way) / 10000.0))
     eff_ann = ann_factor / float(horizon_bars)
     gross_ann = float(np.mean(gross_rets) * eff_ann)
     net_ann = float(np.mean(net_rets) * eff_ann)
@@ -666,6 +881,7 @@ def evaluate_signal_ic(
         "eval_start": df.index.min().isoformat(),
         "eval_end": df.index.max().isoformat(),
         "max_label_end": df["label_end"].max().isoformat(),
+        "statistical_caveat": "PRELIMINARY_EFFECTIVE_N_APPROXIMATION_NOT_GLOBAL_PROOF",
     }
 
 
@@ -685,10 +901,7 @@ def compute_signal_correlation_matrix(
     return df.corr(method="spearman")
 
 
-def find_redundant_signal_pairs(
-    corr_matrix: pd.DataFrame,
-    threshold: float = 0.70,
-) -> List[Tuple[str, str, float]]:
+def find_redundant_signal_pairs(corr_matrix: pd.DataFrame, threshold: float = 0.70) -> List[Tuple[str, str, float]]:
     if not (0.0 < float(threshold) <= 1.0):
         raise ValueError(f"FAIL_CLOSED: Invalid correlation threshold {threshold}.")
     pairs: List[Tuple[str, str, float]] = []
@@ -709,12 +922,13 @@ def compute_incremental_oos_contribution(
     blend_weight: float = 0.25,
     candidate_cost_bps: float = 0.0,
     min_observations: int = 60,
+    market_session_hours: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Compares baseline vs augmented portfolio over identical aligned pre-holdout windows,
-    reporting return, volatility, drawdown, Sharpe, correlation, and marginal improvement.
+    Preliminary aligned diagnostic comparing baseline vs augmented returns.
+    Does NOT prove independent OOS alpha and never auto-promotes signals.
     """
-    ann_factor = resolve_annualization_factor(observation_frequency)
+    ann_factor = resolve_annualization_factor(observation_frequency, market_session_hours=market_session_hours)
     if not (0.0 < float(blend_weight) < 1.0):
         raise ValueError(f"FAIL_CLOSED: blend_weight must be in (0, 1), got {blend_weight}.")
     if not math.isfinite(float(candidate_cost_bps)) or float(candidate_cost_bps) < 0.0:
@@ -722,17 +936,18 @@ def compute_incremental_oos_contribution(
 
     b_idx = _assert_pre_holdout(base_returns.index, holdout_start, "base_returns")
     c_idx = _assert_pre_holdout(candidate_returns.index, holdout_start, "candidate_returns")
-    b_s = pd.Series(base_returns.to_numpy(dtype=float), index=b_idx, name="base")
-    c_s = pd.Series(candidate_returns.to_numpy(dtype=float), index=c_idx, name="cand")
-    df = pd.concat([b_s, c_s], axis=1).dropna()
+    df = pd.concat(
+        [
+            pd.Series(base_returns.to_numpy(dtype=float), index=b_idx, name="base"),
+            pd.Series(candidate_returns.to_numpy(dtype=float), index=c_idx, name="cand"),
+        ],
+        axis=1,
+    ).dropna()
     if len(df) < int(min_observations):
-        raise ValueError(
-            f"FAIL_CLOSED: Insufficient aligned observations ({len(df)} < {min_observations})."
-        )
+        raise ValueError(f"FAIL_CLOSED: Insufficient aligned observations ({len(df)} < {min_observations}).")
 
     cand_net = df["cand"] - (float(candidate_cost_bps) / 10000.0)
-    w = float(blend_weight)
-    blended = (1.0 - w) * df["base"] + w * cand_net
+    blended = (1.0 - float(blend_weight)) * df["base"] + float(blend_weight) * cand_net
 
     def _stats(s: pd.Series) -> Tuple[float, float, float, float]:
         ann_ret = float(s.mean() * ann_factor)
@@ -740,8 +955,7 @@ def compute_incremental_oos_contribution(
         sr = (ann_ret / ann_vol) if ann_vol > 1e-9 else 0.0
         eq = (1.0 + s).cumprod()
         peak = eq.cummax()
-        mdd = float(((eq - peak) / peak).min())
-        return ann_ret, ann_vol, sr, mdd
+        return ann_ret, ann_vol, sr, float(((eq - peak) / peak).min())
 
     b_ret, b_vol, b_sr, b_dd = _stats(df["base"])
     a_ret, a_vol, a_sr, a_dd = _stats(blended)
@@ -761,13 +975,14 @@ def compute_incremental_oos_contribution(
         "marginal_sharpe": round(a_sr - b_sr, 4),
         "marginal_max_dd": round(a_dd - b_dd, 6),
         "corr_with_base": round(float(df["base"].corr(cand_net)), 6),
+        "statistical_caveat": "PRELIMINARY_DIAGNOSTIC_NOT_INDEPENDENT_OOS_PROOF",
     }
 
 
 def evaluate_regime_conditioned_ic(
     signal_values: pd.Series,
     forward_returns: pd.Series,
-    label_end_timestamps: pd.DatetimeIndex,
+    label_end_timestamps: Union[pd.DatetimeIndex, pd.Series],
     regimes: pd.Series,
     holdout_start: pd.Timestamp,
 ) -> Dict[str, Dict[str, Any]]:
@@ -792,7 +1007,7 @@ def evaluate_regime_conditioned_ic(
 def detect_signal_decay(
     signal_values: pd.Series,
     forward_returns: pd.Series,
-    label_end_timestamps: pd.DatetimeIndex,
+    label_end_timestamps: Union[pd.DatetimeIndex, pd.Series],
     holdout_start: pd.Timestamp,
     horizon_bars: int = 1,
     rolling_window: int = 60,
@@ -802,9 +1017,9 @@ def detect_signal_decay(
     multiple_testing_trials: int = 1,
 ) -> Dict[str, Any]:
     """
-    Statistically aware signal decay detector using Fisher-z SE adjusted for overlapping
-    horizons and Bonferroni multiple-testing correction. Distinguishes INSUFFICIENT_EVIDENCE
-    and noisy WATCH states from statistically significant DEGRADED decay.
+    Fisher-z signal decay diagnostic adjusted for overlapping horizons and caller-provided
+    Bonferroni trial count. Caller-supplied trial counts do NOT guarantee global
+    multiple-testing control; this diagnostic never auto-retires signals.
     """
     if int(horizon_bars) < 1:
         raise ValueError("FAIL_CLOSED: horizon_bars must be >= 1.")
@@ -825,6 +1040,7 @@ def detect_signal_decay(
             "recent_ic": None,
             "z_score": None,
             "p_value": None,
+            "statistical_caveat": "CALLER_SUPPLIED_TRIALS_NOT_GLOBAL_CONTROL",
         }
 
     recent = df.iloc[-win:]
@@ -866,4 +1082,5 @@ def detect_signal_decay(
         "p_value": round(p_one_sided, 6),
         "adjusted_alpha": round(adj_alpha, 6),
         "multiple_testing_trials": trials,
+        "statistical_caveat": "CALLER_SUPPLIED_TRIALS_NOT_GLOBAL_CONTROL",
     }
