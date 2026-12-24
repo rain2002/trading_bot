@@ -4,42 +4,42 @@
   "gate": "GATE_B_PAPER",
   "incubation_start_date": "2026-11-15T05:46:42.358561+00:00",
   "incubation_target_weeks": 13,
-  "days_incubated": 38,
+  "days_incubated": 39,
   "initial_capital": 80000.0,
-  "cash": 19839.438935245245,
+  "cash": 19406.76513524814,
   "positions": {
     "GOLDBEES.NS": {
-      "shares": 190,
+      "shares": 189,
       "entry_price": 101.32600001927425,
-      "last_price": 101.66000366210938,
+      "last_price": 102.80999755859375,
       "entry_date": "2026-11-15"
     },
     "NIFTYBEES.NS": {
-      "shares": 39,
-      "entry_price": 290.35230806790867,
-      "last_price": 290.3800048828125,
+      "shares": 40,
+      "entry_price": 290.30675036621096,
+      "last_price": 288.53,
       "entry_date": "2026-11-15"
     },
     "MID150BEES.NS": {
-      "shares": 49,
-      "entry_price": 232.39836737185107,
-      "last_price": 232.6199951171875,
+      "shares": 50,
+      "entry_price": 232.38180002441405,
+      "last_price": 231.57,
       "entry_date": "2026-11-15"
     },
     "LTGILTBEES.NS": {
       "shares": 519,
       "entry_price": 29.878015221550136,
-      "last_price": 29.8700008392334,
+      "last_price": 29.889999389648438,
       "entry_date": "2026-11-15"
     }
   },
-  "nav": 77380.57,
+  "nav": 77470.46,
   "hwm": 80000.0,
-  "current_drawdown_pct": -3.27,
+  "current_drawdown_pct": -3.16,
   "max_drawdown_pct": -3.39,
-  "last_run_timestamp": "2026-12-23T17:26:14.901981+00:00",
-  "last_rebalance_date": "2026-12-23T17:26:10.982172+00:00",
-  "last_bar_date": "2026-12-23",
+  "last_run_timestamp": "2026-12-24T17:20:40.205530+00:00",
+  "last_rebalance_date": "2026-12-24T17:20:36.494374+00:00",
+  "last_bar_date": "2026-12-24",
   "status": "HEALTHY_ACTIVE",
   "applied_order_fills": {
     "ETF-RECON-20261115-GOLDBEES.NS-BUY-178-0": 178.0,
@@ -55,7 +55,10 @@
     "ETF-20261222-LTGILTBEES.NS-SELL-2010": 2010.0,
     "ETF-20261222-GOLDBEES.NS-BUY-189": 189.0,
     "ETF-20261222-NIFTYBEES.NS-BUY-38": 38.0,
-    "ETF-20261222-MID150BEES.NS-BUY-48": 48.0
+    "ETF-20261222-MID150BEES.NS-BUY-48": 48.0,
+    "ETF-20261224-GOLDBEES.NS-SELL-1": 1.0,
+    "ETF-20261224-NIFTYBEES.NS-BUY-1": 1.0,
+    "ETF-20261224-MID150BEES.NS-BUY-1": 1.0
   },
   "applied_fill_ids": [
     "ETF-RECON-20261115-GOLDBEES.NS-BUY-178-0#fill-1",
@@ -71,7 +74,10 @@
     "ETF-20261222-LTGILTBEES.NS-SELL-2010#fill-1",
     "ETF-20261222-GOLDBEES.NS-BUY-189#fill-1",
     "ETF-20261222-NIFTYBEES.NS-BUY-38#fill-1",
-    "ETF-20261222-MID150BEES.NS-BUY-48#fill-1"
+    "ETF-20261222-MID150BEES.NS-BUY-48#fill-1",
+    "ETF-20261224-GOLDBEES.NS-SELL-1#fill-1",
+    "ETF-20261224-NIFTYBEES.NS-BUY-1#fill-1",
+    "ETF-20261224-MID150BEES.NS-BUY-1#fill-1"
   ],
   "applied_cash_event_ids": []
 }
