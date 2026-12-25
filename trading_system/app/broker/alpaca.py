@@ -166,15 +166,66 @@ class AlpacaBrokerAdapter(BrokerAdapter):
             self._trigger_emergency_alert("Cancel All Orders Network Error", str(e))
             raise OrderExecutionError(f"Fail-Closed: Cancel all orders failed due to network error: {e}") from e
 
+    def get_order_by_client_order_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch an order directly from Alpaca by its deterministic client_order_id."""
+        if not self.api_key or self.api_key == "mock":
+            return None
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = requests.get(
+                    f"{self.base_url}/v2/orders:by_client_order_id",
+                    params={"client_order_id": str(client_order_id)},
+                    headers=self.headers,
+                    timeout=8,
+                )
+                if resp.status_code == 404:
+                    return None
+                resp.raise_for_status()
+                o = resp.json()
+                return self._normalize_order(o)
+            except Exception as e:
+                last_err = e
+                logger.warning(f"Attempt {attempt+1}/3 failed in get_order_by_client_order_id({client_order_id}): {e}")
+                time.sleep(0.5 * (attempt + 1))
+        raise BrokerConnectionError(
+            f"Fail-Closed: Unable to fetch order by client_order_id={client_order_id}: {last_err}"
+        ) from last_err
+
+    @staticmethod
+    def _normalize_order(o: Dict[str, Any]) -> Dict[str, Any]:
+        qty = float(o.get("qty") or 0.0)
+        filled_qty = float(o.get("filled_qty") or 0.0)
+        filled_avg = o.get("filled_avg_price")
+        lp = float(o.get("limit_price")) if o.get("limit_price") else None
+        sub = o.get("submitted_at") or o.get("created_at") or ""
+        return {
+            "id": o.get("id"),
+            "client_order_id": o.get("client_order_id", ""),
+            "symbol": str(o.get("symbol", "")).replace(".", "-"),
+            "raw_symbol": o.get("symbol", ""),
+            "side": str(o.get("side", "")).upper(),
+            "qty": int(qty) if qty.is_integer() else qty,
+            "filled_qty": int(filled_qty) if filled_qty.is_integer() else filled_qty,
+            "filled_avg_price": float(filled_avg) if filled_avg not in (None, "") else 0.0,
+            "notional": float(o.get("notional")) if o.get("notional") else None,
+            "type": str(o.get("type", "")).upper(),
+            "limit_price": lp,
+            "status": str(o.get("status", "")).upper(),
+            "submitted_at": sub,
+            "time_in_force": str(o.get("time_in_force", "")).upper(),
+        }
+
     def cancel_pending_buy_orders(self) -> int:
         """
         Cancels un-filled BUY orders while strictly preserving resting protective STOP orders.
-        Guarantees that broker-side stop-losses are NEVER wiped or left unprotected.
+        Fails closed (raises OrderExecutionError) on any cancellation failure.
         """
         if not self.api_key or self.api_key == "mock":
             return 0
         open_orders = self.get_open_orders()
         cancelled_count = 0
+        errors: List[str] = []
         for o in open_orders:
             if str(o.get("side", "")).lower() == "buy":
                 order_id = o.get("id")
@@ -182,8 +233,17 @@ class AlpacaBrokerAdapter(BrokerAdapter):
                     resp = requests.delete(f"{self.base_url}/v2/orders/{order_id}", headers=self.headers, timeout=5)
                     if resp.status_code in (200, 204):
                         cancelled_count += 1
+                    elif resp.status_code == 404:
+                        # Order already terminal; caller must reconcile status.
+                        continue
+                    else:
+                        errors.append(f"{order_id}: HTTP {resp.status_code} {resp.text}")
                 except Exception as e:
-                    logger.warning(f"Failed to cancel pending buy order {order_id}: {e}")
+                    errors.append(f"{order_id}: {e}")
+        if errors:
+            err_msg = "; ".join(errors)
+            self._trigger_emergency_alert("Cancel Pending Buy Orders Failed", err_msg)
+            raise OrderExecutionError(f"Fail-Closed: Failed to cancel pending buy order(s): {err_msg}")
         return cancelled_count
 
     def get_order_status(self, order_id: str) -> str:
@@ -345,28 +405,7 @@ class AlpacaBrokerAdapter(BrokerAdapter):
                 )
                 response.raise_for_status()
                 raw_orders = response.json()
-                results = []
-                for o in raw_orders:
-                    qty = float(o.get("qty") or 0.0)
-                    filled_qty = float(o.get("filled_qty") or 0.0)
-                    lp = float(o.get("limit_price")) if o.get("limit_price") else None
-                    sub = o.get("submitted_at") or o.get("created_at") or ""
-                    results.append({
-                        "id": o.get("id"),
-                        "client_order_id": o.get("client_order_id", ""),
-                        "symbol": str(o.get("symbol", "")).replace('.', '-'),
-                        "raw_symbol": o.get("symbol", ""),
-                        "side": str(o.get("side", "")).upper(),
-                        "qty": int(qty) if qty.is_integer() else qty,
-                        "filled_qty": int(filled_qty) if filled_qty.is_integer() else filled_qty,
-                        "notional": float(o.get("notional")) if o.get("notional") else None,
-                        "type": str(o.get("type", "")).upper(),
-                        "limit_price": lp,
-                        "status": str(o.get("status", "")).upper(),
-                        "submitted_at": sub,
-                        "time_in_force": str(o.get("time_in_force", "")).upper(),
-                    })
-                return results
+                return [self._normalize_order(o) for o in raw_orders]
             except Exception as e:
                 last_err = e
                 logger.warning(f"Attempt {attempt+1}/3 failed in get_open_orders: {e}")

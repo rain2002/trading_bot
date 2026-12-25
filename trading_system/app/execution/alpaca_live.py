@@ -11,20 +11,37 @@ class AlpacaExecutionAdapter(ExecutionAdapter):
     """
     Routes production orders to the Alpaca live or paper API.
     """
-    def __init__(self, api_key: str, api_secret: str, base_url: str = "https://paper-api.alpaca.markets"):
+    def __init__(
+        self,
+        api_key: str,
+        api_secret: str,
+        base_url: str = "https://paper-api.alpaca.markets",
+        paper_only: bool = False,
+    ):
         self.api_key = api_key
         self.api_secret = api_secret
-        self.base_url = base_url
+        self.base_url = str(base_url).rstrip("/")
+        self.paper_only = bool(paper_only)
+        if self.paper_only and self.base_url != "https://paper-api.alpaca.markets":
+            raise RuntimeError(
+                f"Fail-Closed: PAPER_ONLY mode rejects non-paper endpoint {self.base_url!r}."
+            )
         self.headers = {
             "APCA-API-KEY-ID": self.api_key,
             "APCA-API-SECRET-KEY": self.api_secret
         }
         
     def submit_order(self, order: Any) -> Any:
+        if self.paper_only and self.base_url != "https://paper-api.alpaca.markets":
+            raise RuntimeError(
+                f"Fail-Closed: PAPER_ONLY mode rejects non-paper endpoint {self.base_url!r}."
+            )
         # Mandatory Two-Factor Live Safety Fuse: checked before ANY execution
         is_live_endpoint = "paper-api.alpaca.markets" not in self.base_url
         is_live_env = os.environ.get("ALPACA_LIVE", "0").lower() in ("1", "true", "yes")
         if is_live_endpoint or is_live_env:
+            if self.paper_only:
+                raise RuntimeError("Fail-Closed: ALPACA_LIVE=1 is prohibited in PAPER_ONLY mode.")
             from trading_system.app.broker.live_safety_fuse import verify_live_safety_fuse
             verify_live_safety_fuse("Alpaca Live Trading Engine")
 
@@ -80,9 +97,13 @@ class AlpacaExecutionAdapter(ExecutionAdapter):
             return {"status": "NETWORK_ERROR", "error": str(e)}
         
         if response.status_code not in (200, 201):
-            logger.error(f"Alpaca Order Failed ({response.status_code}): {response.text}")
-            print(f" -> Alpaca Order Error ({response.status_code}): {response.text}")
-            return {"status": "REJECTED", "error": response.text}
+            body_text = response.text or ""
+            if response.status_code == 422 and "client_order_id" in body_text.lower():
+                logger.warning(f"Duplicate client_order_id reported by Alpaca: {body_text}")
+                return {"status": "DUPLICATE_CLIENT_ORDER_ID", "error": body_text}
+            logger.error(f"Alpaca Order Failed ({response.status_code}): {body_text}")
+            print(f" -> Alpaca Order Error ({response.status_code}): {body_text}")
+            return {"status": "REJECTED", "error": body_text}
             
         data = response.json()
         

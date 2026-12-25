@@ -295,16 +295,132 @@ def _download_panels(tickers: List[str], period: str = "400d") -> Tuple[pd.DataF
     return closes, vols
 
 
+TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
+OPEN_ORDER_STATUSES = {"NEW", "ACCEPTED", "PENDING_NEW", "PARTIALLY_FILLED", "SUBMITTED", "ACCEPTED_FOR_BIDDING", "PENDING_CANCEL", "PENDING_REPLACE"}
+
+
+def _build_client_order_id(rebalance_id: str, symbol: str, side: str, attempt: int) -> str:
+    """Deterministic idempotency key tied to rebalance intent (never HHMMSS)."""
+    clean_sym = symbol.replace(".", "-")
+    cid = f"qc6-{rebalance_id}-{clean_sym}-{side.lower()}-a{int(attempt)}"
+    return cid[:48]
+
+
+def _next_attempt_number(state: Dict[str, Any], rebalance_id: str, symbol: str, side: str) -> int:
+    side_up = side.upper()
+    sym_up = symbol.replace(".", "-").upper()
+    max_att = 0
+    for rec in state.get("order_intents", {}).values():
+        if (
+            rec.get("rebalance_id") == rebalance_id
+            and str(rec.get("symbol", "")).replace(".", "-").upper() == sym_up
+            and str(rec.get("side", "")).upper() == side_up
+        ):
+            max_att = max(max_att, int(rec.get("attempt", 1)))
+    return max_att + 1
+
+
+def reconcile_order_intents(broker: Any, state: Dict[str, Any]) -> Tuple[set, List[str]]:
+    """
+    Reconcile all locally tracked non-terminal order intents against Alpaca open & recent orders.
+    Returns (unresolved_sym_side_set, unresolved_client_order_ids).
+    Raises RuntimeError if broker order state cannot be fetched (fail closed).
+    """
+    open_orders = broker.get_open_orders()
+    recent_orders = broker.get_recent_orders(limit=500)
+
+    by_cid: Dict[str, Dict[str, Any]] = {}
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for o in list(recent_orders) + list(open_orders):
+        oid = str(o.get("id") or "")
+        cid = str(o.get("client_order_id") or "")
+        norm_status = str(o.get("status") or "UNKNOWN").upper()
+        norm_rec = {
+            "id": oid,
+            "client_order_id": cid,
+            "symbol": str(o.get("symbol") or "").replace(".", "-").upper(),
+            "side": str(o.get("side") or "").upper(),
+            "qty": float(o.get("qty") or 0.0),
+            "filled_qty": float(o.get("filled_qty") or 0.0),
+            "filled_avg_price": float(o.get("filled_avg_price") or 0.0),
+            "status": norm_status,
+            "submitted_at": str(o.get("submitted_at") or o.get("created_at") or ""),
+        }
+        if oid:
+            by_id[oid] = norm_rec
+        if cid:
+            by_cid[cid] = norm_rec
+
+    unresolved_pairs: set = set()
+    unresolved_cids: List[str] = []
+
+    # Track ALL broker-side open orders (even if missing from local state after a crash!)
+    for o in open_orders:
+        sym = str(o.get("symbol") or "").replace(".", "-").upper()
+        side = str(o.get("side") or "").upper()
+        if sym and side:
+            unresolved_pairs.add((sym, side))
+            cid = str(o.get("client_order_id") or o.get("id") or "")
+            if cid and cid not in unresolved_cids:
+                unresolved_cids.append(cid)
+
+    intents = state.setdefault("order_intents", {})
+    for cid, rec in list(intents.items()):
+        cur_status = str(rec.get("status") or "UNKNOWN").upper()
+        if cur_status in TERMINAL_ORDER_STATUSES:
+            continue
+
+        matched = by_cid.get(cid) or (by_id.get(str(rec.get("order_id") or "")) if rec.get("order_id") else None)
+        if matched is None and hasattr(broker, "get_order_by_client_order_id"):
+            matched = broker.get_order_by_client_order_id(cid)
+            if matched is not None:
+                matched = {
+                    **matched,
+                    "symbol": str(matched.get("symbol") or "").replace(".", "-").upper(),
+                    "side": str(matched.get("side") or "").upper(),
+                    "status": str(matched.get("status") or "UNKNOWN").upper(),
+                }
+
+        if matched is not None:
+            rec["order_id"] = str(matched.get("id") or rec.get("order_id") or "")
+            rec["status"] = matched["status"]
+            rec["filled_qty"] = float(matched.get("filled_qty") or 0.0)
+            rec["avg_fill_price"] = float(matched.get("filled_avg_price") or rec.get("avg_fill_price") or 0.0)
+            if matched.get("submitted_at"):
+                rec["submitted_at"] = str(matched["submitted_at"])
+            if rec["status"] not in TERMINAL_ORDER_STATUSES:
+                unresolved_pairs.add((str(rec["symbol"]).replace(".", "-").upper(), str(rec["side"]).upper()))
+                if cid not in unresolved_cids:
+                    unresolved_cids.append(cid)
+        else:
+            if cur_status == "INTENDED":
+                # Written before POST; never reached Alpaca -> safe to retry with same client_order_id
+                rec["last_error"] = "NOT_FOUND_AT_BROKER_AFTER_INTENT"
+            else:
+                # Was previously submitted/accepted/partial, now missing -> fail closed as UNKNOWN
+                rec["status"] = "UNKNOWN"
+                unresolved_pairs.add((str(rec["symbol"]).replace(".", "-").upper(), str(rec["side"]).upper()))
+                if cid not in unresolved_cids:
+                    unresolved_cids.append(cid)
+
+    return unresolved_pairs, unresolved_cids
+
+
 def _load_state() -> Dict[str, Any]:
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            st = json.load(f)
+            st.setdefault("active_rebalance_id", None)
+            st.setdefault("order_intents", {})
+            return st
     return {
         "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
         "last_rebal_ym": None,
         "last_session_date": None,
         "risk_off": False,
         "rebal_pending": False,
+        "active_rebalance_id": None,
+        "order_intents": {},
         "mom_ranked": [],
         "lowvol_ranked": [],
         "fundamentals_ym": None,
@@ -333,15 +449,33 @@ def _append_csv(path: str, fieldnames: List[str], row: Dict[str, Any]) -> None:
         writer.writerow(row)
 
 
-def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[str, Any]:
+def run_cycle(
+    dry_run: bool = False,
+    skip_fundamentals: bool = False,
+    *,
+    broker: Optional[Any] = None,
+    executor: Optional[Any] = None,
+    closes_override: Optional[pd.DataFrame] = None,
+    vols_override: Optional[pd.DataFrame] = None,
+    universe_override: Optional[List[str]] = None,
+    now_utc_override: Optional[datetime] = None,
+) -> Dict[str, Any]:
     load_dotenv()
     api_key = os.getenv("PAPER_API_KEY") or os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_KEY") or ""
     api_secret = os.getenv("PAPER_API_SECRET") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_SECRET") or ""
 
-    broker = AlpacaBrokerAdapter(api_key=api_key, api_secret=api_secret, base_url=PAPER_BASE_URL)
-    executor = AlpacaExecutionAdapter(api_key=api_key, api_secret=api_secret, base_url=PAPER_BASE_URL)
+    if broker is None:
+        broker = AlpacaBrokerAdapter(api_key=api_key, api_secret=api_secret, base_url=PAPER_BASE_URL)
+    if executor is None:
+        executor = AlpacaExecutionAdapter(api_key=api_key, api_secret=api_secret, base_url=PAPER_BASE_URL, paper_only=True)
 
-    connected = broker.is_connected() if (api_key and api_key != "mock") else False
+    # Mandatory PAPER_ONLY endpoint enforcement
+    if str(getattr(broker, "base_url", "")).rstrip("/") != PAPER_BASE_URL:
+        raise RuntimeError(f"Fail-Closed: PAPER_ONLY broker endpoint required (got {getattr(broker, 'base_url', None)!r}).")
+    if str(getattr(executor, "base_url", "")).rstrip("/") != PAPER_BASE_URL:
+        raise RuntimeError(f"Fail-Closed: PAPER_ONLY executor endpoint required (got {getattr(executor, 'base_url', None)!r}).")
+
+    connected = broker.is_connected() if (broker is not None and (api_key and api_key != "mock" or hasattr(broker, "_is_mock_test"))) else False
     if not dry_run and not connected:
         raise RuntimeError("Fail-Closed: Alpaca Paper authentication failed (401/unreachable). Update PAPER_API_KEY/PAPER_API_SECRET.")
 
@@ -356,12 +490,23 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
         positions = {}
 
     state = _load_state()
-    now_utc = datetime.now(timezone.utc)
+    now_utc = now_utc_override or datetime.now(timezone.utc)
     cur_ym = f"{now_utc.year:04d}-{now_utc.month:02d}"
     session_date = now_utc.strftime("%Y-%m-%d")
 
-    tickers = load_active_us_universe()
-    closes, vols = _download_panels(tickers)
+    # Step 0: Reconcile all open & locally pending orders from broker BEFORE planning new orders.
+    unresolved_pairs: set = set()
+    unresolved_cids: List[str] = []
+    if connected:
+        unresolved_pairs, unresolved_cids = reconcile_order_intents(broker, state)
+        if not dry_run:
+            _save_state(state)
+
+    tickers = universe_override if universe_override is not None else load_active_us_universe()
+    if closes_override is not None and vols_override is not None:
+        closes, vols = closes_override, vols_override
+    else:
+        closes, vols = _download_panels(tickers)
     if closes.empty or "SPY" not in closes.columns:
         raise RuntimeError("Fail-Closed: Failed to download US equity panels from yfinance.")
 
@@ -374,6 +519,7 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
     if new_risk_off != state.get("risk_off", False):
         state["risk_off"] = new_risk_off
         state["rebal_pending"] = True
+        state["active_rebalance_id"] = f"{cur_ym}-{'LV' if new_risk_off else 'MOM'}-flip-{session_date}"
 
     if state.get("last_rebal_ym") != cur_ym or not state.get("mom_ranked"):
         # Pre-rank price momentum/low-vol without fundamentals first to bound Yahoo .info queries
@@ -397,8 +543,11 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
             state["lowvol_ranked"] = lowvol_ranked
         state["last_rebal_ym"] = cur_ym
         state["rebal_pending"] = True
+        state["active_rebalance_id"] = f"{cur_ym}-{'LV' if state.get('risk_off') else 'MOM'}"
 
     mode = "LOWVOL" if state.get("risk_off") else "MOM"
+    rebal_id = state.get("active_rebalance_id") or f"{cur_ym}-{mode}"
+    state["active_rebalance_id"] = rebal_id
     ranked = state["lowvol_ranked"] if (state.get("risk_off") and state.get("lowvol_ranked")) else state["mom_ranked"]
     held = [s for s, q in positions.items() if q > 0 and s != "SPY"]
     selected = select_with_buffer(ranked, held)
@@ -408,21 +557,88 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
     prices = {sym: float(closes[sym].dropna().iloc[-1]) for sym in set(selected + held) if sym in closes.columns and not closes[sym].dropna().empty}
     sells, buys = compute_rebalance_orders(selected, positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
 
+    # Never submit a duplicate order for any (symbol, side) that already has an unresolved order!
+    planned_sells = [o for o in sells if (o["symbol"].replace(".", "-").upper(), "SELL") not in unresolved_pairs]
+    planned_buys = [o for o in buys if (o["symbol"].replace(".", "-").upper(), "BUY") not in unresolved_pairs]
+    # Also do not start buys while ANY sell order remains unresolved
+    has_unresolved_sell = any(side == "SELL" for _, side in unresolved_pairs)
+    if has_unresolved_sell:
+        planned_buys = []
+
     executed_orders = []
     failed_orders = []
-    if not dry_run and (sells or buys):
-        broker.cancel_pending_buy_orders()
-        run_tag = now_utc.strftime("%H%M%S")
-        for order in sells + buys:
-            order_with_id = {
-                **order,
-                "client_order_id": f"qc6-{session_date}-{run_tag}-{order['symbol']}-{order['side']}-{order['quantity']}"[:48],
-            }
+    if not dry_run and (planned_sells or planned_buys):
+        intents = state.setdefault("order_intents", {})
+        orders_to_send: List[Dict[str, Any]] = []
+        for order in planned_sells + planned_buys:
+            sym_norm = order["symbol"].replace(".", "-").upper()
+            side_up = order["side"].upper()
+            # Reuse unsubmitted INTENDED client_order_id for crash recovery; otherwise increment attempt after terminal
+            reuse_cid = None
+            for existing_cid, existing_rec in intents.items():
+                if (
+                    existing_rec.get("rebalance_id") == rebal_id
+                    and str(existing_rec.get("symbol", "")).replace(".", "-").upper() == sym_norm
+                    and str(existing_rec.get("side", "")).upper() == side_up
+                    and str(existing_rec.get("status", "")).upper() == "INTENDED"
+                ):
+                    reuse_cid = existing_cid
+                    break
+            if reuse_cid is not None:
+                cid = reuse_cid
+                attempt = int(intents[cid].get("attempt", 1))
+            else:
+                attempt = _next_attempt_number(state, rebal_id, order["symbol"], order["side"])
+                cid = _build_client_order_id(rebal_id, order["symbol"], order["side"], attempt)
+                intents[cid] = {
+                    "rebalance_id": rebal_id,
+                    "client_order_id": cid,
+                    "order_id": "",
+                    "symbol": sym_norm,
+                    "side": side_up,
+                    "intended_qty": int(order["quantity"]),
+                    "filled_qty": 0.0,
+                    "avg_fill_price": 0.0,
+                    "attempt": attempt,
+                    "submitted_at": now_utc.isoformat(),
+                    "status": "INTENDED",
+                    "last_error": None,
+                }
+            orders_to_send.append({**order, "client_order_id": cid})
+
+        # Write-ahead persist INTENDED order records BEFORE hitting Alpaca POST /v2/orders
+        _save_state(state)
+
+        for order_with_id in orders_to_send:
+            cid = order_with_id["client_order_id"]
             res = executor.submit_order(order_with_id)
+            status = str(res.get("status") or "UNKNOWN").upper()
+            if status == "DUPLICATE_CLIENT_ORDER_ID" and hasattr(broker, "get_order_by_client_order_id"):
+                existing = broker.get_order_by_client_order_id(cid)
+                if existing is not None:
+                    status = str(existing.get("status") or "UNKNOWN").upper()
+                    res = {
+                        "status": status,
+                        "order_id": existing.get("id", ""),
+                        "filled_quantity": existing.get("filled_qty", 0.0),
+                        "fill_price": existing.get("filled_avg_price", 0.0),
+                    }
             rec = {**order_with_id, **res}
             executed_orders.append(rec)
-            if res.get("status") != "SUBMITTED":
+
+            # Update durable intent record — NEVER infer FILLED from HTTP 200/201 submission!
+            intent = intents[cid]
+            intent["order_id"] = str(res.get("order_id") or intent.get("order_id") or "")
+            intent["status"] = status
+            if res.get("error"):
+                intent["last_error"] = str(res["error"])
+            if status not in TERMINAL_ORDER_STATUSES:
+                unresolved_pairs.add((intent["symbol"], intent["side"]))
+                if cid not in unresolved_cids:
+                    unresolved_cids.append(cid)
+            if status not in ("SUBMITTED", "NEW", "ACCEPTED", "PENDING_NEW", "PARTIALLY_FILLED", "FILLED"):
                 failed_orders.append(rec)
+
             _append_csv(
                 TRADES_CSV,
                 ["timestamp", "session_date", "mode", "symbol", "side", "quantity", "price_hint", "status", "order_id"],
@@ -430,18 +646,23 @@ def run_cycle(dry_run: bool = False, skip_fundamentals: bool = False) -> Dict[st
                     "timestamp": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
                     "session_date": session_date,
                     "mode": mode,
-                    "symbol": order["symbol"],
-                    "side": order["side"],
-                    "quantity": order["quantity"],
-                    "price_hint": round(order["price_hint"], 4),
-                    "status": res.get("status", "UNKNOWN"),
+                    "symbol": order_with_id["symbol"],
+                    "side": order_with_id["side"],
+                    "quantity": order_with_id["quantity"],
+                    "price_hint": round(order_with_id["price_hint"], 4),
+                    "status": status,
                     "order_id": res.get("order_id", ""),
                 },
             )
-        if not sells and not failed_orders:
+            # Persist immediately after each order so crash mid-loop never loses order IDs
+            _save_state(state)
+
+    # Clear rebal_pending ONLY when zero unresolved orders remain AND broker positions satisfy target
+    if not dry_run:
+        if unresolved_cids or sells or buys or failed_orders:
+            state["rebal_pending"] = True
+        else:
             state["rebal_pending"] = False
-    elif not dry_run and not sells and not buys:
-        state["rebal_pending"] = False
 
     hwm = max(float(state.get("hwm", 0.0)), equity)
     dd_pct = ((equity / hwm) - 1.0) * 100.0 if hwm > 0 else 0.0
