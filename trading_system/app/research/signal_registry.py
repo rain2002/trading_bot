@@ -249,6 +249,14 @@ class SignalRecord:
 ALLOWED_APPROVAL_ALGORITHMS: Set[str] = {"RS256", "ES256"}
 
 
+def compute_evidence_hash(evidence: Dict[str, Any]) -> str:
+    """Canonical deterministic SHA-256 digest of validation evidence / metrics."""
+    if not isinstance(evidence, dict) or not evidence:
+        raise ValueError("FAIL_CLOSED: Validation evidence must be a non-empty dict.")
+    canonical = json.dumps(_canonicalize_nested(evidence), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class ApprovalToken:
     token_id: str
@@ -261,6 +269,9 @@ class ApprovalToken:
     signature: str  # Base64url asymmetric signature (RS256/ES256) or test-only HMAC-SHA256 hex
     algorithm: str = "HMAC-SHA256"
     key_id: Optional[str] = None
+    signal_fingerprint: Optional[str] = None
+    experiment_id: Optional[str] = None
+    evidence_hash: Optional[str] = None
 
 
 def _token_signing_payload(
@@ -273,6 +284,9 @@ def _token_signing_payload(
     expires_at: str,
     algorithm: str = "HMAC-SHA256",
     key_id: Optional[str] = None,
+    signal_fingerprint: Optional[str] = None,
+    experiment_id: Optional[str] = None,
+    evidence_hash: Optional[str] = None,
 ) -> bytes:
     canonical = json.dumps(
         {
@@ -285,6 +299,9 @@ def _token_signing_payload(
             "expires_at": str(expires_at).strip(),
             "algorithm": str(algorithm).strip().upper(),
             "key_id": str(key_id).strip() if key_id is not None else "",
+            "signal_fingerprint": str(signal_fingerprint).strip() if signal_fingerprint is not None else "",
+            "experiment_id": str(experiment_id).strip() if experiment_id is not None else "",
+            "evidence_hash": str(evidence_hash).strip() if evidence_hash is not None else "",
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -806,6 +823,9 @@ class SignalApprovalIssuer:
         target_stage: str,
         ttl_seconds: int = 900,
         as_of: Optional[datetime] = None,
+        signal_fingerprint: Optional[str] = None,
+        experiment_id: Optional[str] = None,
+        evidence_hash: Optional[str] = None,
     ) -> ApprovalToken:
         if self._identity_verifier is None:
             raise PermissionError("FAIL_CLOSED: No trusted OIDCJWTVerifier configured on SignalApprovalIssuer.")
@@ -818,6 +838,9 @@ class SignalApprovalIssuer:
         scope = f"{signal_id}@{version}:{target_stage}"
         issued_iso = now.isoformat()
         expires_iso = exp.isoformat()
+        sig_fp = str(signal_fingerprint).strip() if signal_fingerprint is not None else None
+        exp_id = str(experiment_id).strip() if experiment_id is not None else None
+        ev_hash = str(evidence_hash).strip() if evidence_hash is not None else None
         if self._signing_provider is not None:
             alg = str(getattr(self._signing_provider, "algorithm", "") or "").strip().upper()
             kid = str(getattr(self._signing_provider, "key_id", "") or "").strip()
@@ -830,6 +853,7 @@ class SignalApprovalIssuer:
             payload = _token_signing_payload(
                 tid, self.issuer_id, verified_approver, requester_id, scope, issued_iso, expires_iso,
                 algorithm=alg, key_id=kid,
+                signal_fingerprint=sig_fp, experiment_id=exp_id, evidence_hash=ev_hash,
             )
             try:
                 sig = self._signing_provider.sign(payload)
@@ -837,8 +861,10 @@ class SignalApprovalIssuer:
                 raise
             except Exception as exc:
                 raise PermissionError(f"FAIL_CLOSED: Signing provider unavailable: {exc}") from exc
-            if not isinstance(sig, str) or not sig.strip():
+            if not isinstance(sig, str) or not sig:
                 raise PermissionError("FAIL_CLOSED: Signing provider returned empty signature.")
+            if sig != sig.strip() or any(ch.isspace() for ch in sig):
+                raise PermissionError("FAIL_CLOSED: Signing provider returned non-canonical signature with whitespace.")
             return ApprovalToken(
                 token_id=tid,
                 issuer=self.issuer_id,
@@ -847,14 +873,18 @@ class SignalApprovalIssuer:
                 scope=scope,
                 issued_at=issued_iso,
                 expires_at=expires_iso,
-                signature=sig.strip(),
+                signature=sig,
                 algorithm=alg,
                 key_id=kid,
+                signal_fingerprint=sig_fp,
+                experiment_id=exp_id,
+                evidence_hash=ev_hash,
             )
         assert self._secret_key is not None
         payload = _token_signing_payload(
             tid, self.issuer_id, verified_approver, requester_id, scope, issued_iso, expires_iso,
             algorithm="HMAC-SHA256", key_id=None,
+            signal_fingerprint=sig_fp, experiment_id=exp_id, evidence_hash=ev_hash,
         )
         sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
         return ApprovalToken(
@@ -868,6 +898,9 @@ class SignalApprovalIssuer:
             signature=sig,
             algorithm="HMAC-SHA256",
             key_id=None,
+            signal_fingerprint=sig_fp,
+            experiment_id=exp_id,
+            evidence_hash=ev_hash,
         )
 
 
@@ -920,6 +953,10 @@ class SignalAuthorizationPolicy:
         target_stage: str,
         requested_by: str,
         as_of: Optional[datetime] = None,
+        expected_signal_fingerprint: Optional[str] = None,
+        expected_experiment_id: Optional[str] = None,
+        expected_evidence_hash: Optional[str] = None,
+        require_evidence_binding: bool = False,
     ) -> None:
         if not isinstance(token, ApprovalToken):
             raise PermissionError(f"FAIL_CLOSED: Valid signed ApprovalToken required for {target_stage!r}.")
@@ -938,6 +975,9 @@ class SignalAuthorizationPolicy:
             token.expires_at,
             algorithm=token.algorithm,
             key_id=token.key_id,
+            signal_fingerprint=token.signal_fingerprint,
+            experiment_id=token.experiment_id,
+            evidence_hash=token.evidence_hash,
         )
         if self._signature_verifier is not None:
             # Never fall back to local HMAC when external asymmetric verification is configured.
@@ -974,6 +1014,38 @@ class SignalAuthorizationPolicy:
         expected_scope = f"{signal_id}@{version}:{target_stage}"
         if str(token.scope).strip() != expected_scope:
             raise PermissionError(f"FAIL_CLOSED: Invalid approval scope {token.scope!r} (expected {expected_scope!r}).")
+
+        if require_evidence_binding:
+            if not token.signal_fingerprint or not expected_signal_fingerprint:
+                raise PermissionError("FAIL_CLOSED: ApprovalToken missing required signal_fingerprint binding.")
+            if not token.experiment_id or not expected_experiment_id:
+                raise PermissionError("FAIL_CLOSED: ApprovalToken missing required experiment_id binding.")
+            if not token.evidence_hash or not expected_evidence_hash:
+                raise PermissionError("FAIL_CLOSED: ApprovalToken missing required evidence_hash binding.")
+
+        if token.signal_fingerprint is not None and expected_signal_fingerprint is not None:
+            if str(token.signal_fingerprint).strip() != str(expected_signal_fingerprint).strip():
+                raise PermissionError(
+                    "FAIL_CLOSED: ApprovalToken signal_fingerprint does not match persisted signal fingerprint."
+                )
+        elif token.signal_fingerprint is not None and expected_signal_fingerprint is None:
+            raise PermissionError("FAIL_CLOSED: ApprovalToken binds signal_fingerprint, but none was provided.")
+
+        if token.experiment_id is not None and expected_experiment_id is not None:
+            if str(token.experiment_id).strip() != str(expected_experiment_id).strip():
+                raise PermissionError(
+                    "FAIL_CLOSED: ApprovalToken experiment_id does not match requested experiment_id."
+                )
+        elif token.experiment_id is not None and expected_experiment_id is None:
+            raise PermissionError("FAIL_CLOSED: ApprovalToken binds experiment_id, but none was provided.")
+
+        if token.evidence_hash is not None and expected_evidence_hash is not None:
+            if str(token.evidence_hash).strip() != str(expected_evidence_hash).strip():
+                raise PermissionError(
+                    "FAIL_CLOSED: ApprovalToken evidence_hash does not match canonical validation evidence digest."
+                )
+        elif token.evidence_hash is not None and expected_evidence_hash is None:
+            raise PermissionError("FAIL_CLOSED: ApprovalToken binds evidence_hash, but no validation evidence was provided.")
 
         now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
         issued = _normalize_utc_timestamp(token.issued_at, "issued_at").to_pydatetime()
@@ -1283,6 +1355,8 @@ class SignalRegistry:
         reason: str = "",
         validation_metrics: Optional[Dict[str, Any]] = None,
         as_of: Optional[datetime] = None,
+        experiment_id: Optional[str] = None,
+        require_evidence_binding: bool = False,
     ) -> Dict[str, Any]:
         if target_stage not in SIGNAL_LIFECYCLE_STAGES:
             raise ValueError(f"FAIL_CLOSED: Invalid target stage {target_stage!r}.")
@@ -1295,6 +1369,19 @@ class SignalRegistry:
                     "FAIL_CLOSED: Trusted SignalAuthorizationPolicy and IdentityVerifier required."
                 )
             requester = self._identity_verifier.verify(requester_identity, as_of=as_of)
+            persisted_fp: Optional[str] = None
+            with self._conn_ctx() as conn:
+                fp_row = conn.execute(
+                    "SELECT fingerprint FROM signals WHERE signal_id = ? AND version = ?",
+                    (signal_id, version),
+                ).fetchone()
+                if fp_row is not None:
+                    persisted_fp = str(fp_row["fingerprint"])
+            ev_hash: Optional[str] = (
+                compute_evidence_hash(validation_metrics)
+                if isinstance(validation_metrics, dict) and validation_metrics
+                else None
+            )
             self._auth_policy.verify_token(
                 token=approval_token,
                 signal_id=signal_id,
@@ -1302,6 +1389,10 @@ class SignalRegistry:
                 target_stage=target_stage,
                 requested_by=requester,
                 as_of=as_of,
+                expected_signal_fingerprint=persisted_fp,
+                expected_experiment_id=experiment_id,
+                expected_evidence_hash=ev_hash,
+                require_evidence_binding=require_evidence_binding,
             )
             approver_id = approval_token.approver_id  # type: ignore[union-attr]
             token_id = approval_token.token_id  # type: ignore[union-attr]

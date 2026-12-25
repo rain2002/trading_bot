@@ -642,22 +642,59 @@ def evaluate_net_robustness(
 # Task 12: Paper-Test Candidate Promotion Pipeline
 # ---------------------------------------------------------------------------
 
+def build_promotion_evidence(
+    exp: Dict[str, Any],
+    robustness: RobustnessReport,
+    benchmark_name: str,
+) -> Dict[str, Any]:
+    """Canonical validation evidence dict bound into approval tokens for PAPER_SHADOW promotion."""
+    return {
+        "experiment_id": str(exp["experiment_id"]),
+        "experiment_fingerprint": str(exp["fingerprint"]),
+        "data_vintage_hash": str(exp["data_vintage_hash"]),
+        "benchmark_name": str(benchmark_name),
+        "net_cagr": round(float(robustness.net_cagr), 6),
+        "net_sharpe": round(float(robustness.net_sharpe), 6),
+        "max_drawdown": round(float(robustness.max_drawdown), 6),
+        "deflated_sharpe": round(float(robustness.deflated_sharpe), 6),
+        "stressed_cagr": round(float(robustness.stressed_cagr), 6),
+        "mc_5th_pct_dd": round(float(robustness.mc_5th_pct_dd), 6),
+    }
+
+
 def promote_candidate_to_paper_shadow(
     registry: ExperimentRegistry,
     experiment_id: str,
     robustness: RobustnessReport,
     benchmark_name: str,
-    approved_by: Optional[str],
+    approved_by: Optional[str] = None,
     authorized_approvers: Optional[set] = None,
+    *,
+    signal_registry: Optional[Any] = None,
+    signal_id: Optional[str] = None,
+    version: Optional[str] = None,
+    requester_identity: Optional[str] = None,
+    approval_token: Optional[Any] = None,
+    as_of: Optional[datetime] = None,
 ) -> Tuple[bool, str]:
     """
     Promotes a validated research candidate to PAPER_SHADOW only when:
     1. Robustness gate passed.
     2. Candidate beats the benchmark Sharpe & drawdown.
-    3. Explicit authorized human approval (`approved_by`) is recorded.
+    3. Experiment exists with status == 'PASSED_WFA' and finite stored metrics.
+    4. SignalRegistry transition to 'paper' succeeds using a cryptographically
+       verified, single-use, MFA-backed ApprovalToken bound to the exact
+       signal fingerprint, experiment_id, and canonical validation evidence hash.
+
+    Bare-string `approved_by` / `authorized_approvers` arguments are NOT accepted
+    as authentication and always fail closed.
     """
-    if not authorized_approvers or not approved_by or approved_by not in authorized_approvers:
-        return False, "FAIL_CLOSED: Missing or unauthorized human approval (or empty allowlist) for paper promotion."
+    if signal_registry is None or not signal_id or not version or not requester_identity or approval_token is None:
+        return (
+            False,
+            "FAIL_CLOSED: SignalRegistry, signal_id, version, requester_identity JWT, and signed "
+            "approval_token bound to fingerprint/experiment_id/evidence_hash are required for paper promotion.",
+        )
     if not robustness.passed:
         return False, f"REJECTED_ROBUSTNESS: {'; '.join(robustness.reasons)}"
 
@@ -677,14 +714,32 @@ def promote_candidate_to_paper_shadow(
         if val is None or not math.isfinite(float(val)):
             return False, f"FAIL_CLOSED: Experiment {experiment_id} has invalid stored metric {k}={val}."
 
+    evidence = build_promotion_evidence(exp, robustness, benchmark_name)
+    try:
+        signal_registry.transition_stage(
+            signal_id=signal_id,
+            version=version,
+            target_stage="paper",
+            requester_identity=requester_identity,
+            approval_token=approval_token,
+            validation_metrics=evidence,
+            experiment_id=experiment_id,
+            require_evidence_binding=True,
+            reason=f"PROMOTE_TO_PAPER_SHADOW:{experiment_id}",
+            as_of=as_of,
+        )
+    except Exception as exc:
+        return False, f"FAIL_CLOSED: SignalRegistry promotion denied: {exc}"
+
+    approver = str(approval_token.approver_id).strip()
     conn = registry._connect()
     try:
         conn.execute("BEGIN IMMEDIATE;")
         conn.execute(
             "UPDATE experiments SET status = 'PAPER_SHADOW', approved_by = ? WHERE experiment_id = ?",
-            (approved_by, experiment_id),
+            (approver, experiment_id),
         )
         conn.execute("COMMIT;")
     finally:
         conn.close()
-    return True, f"PROMOTED_TO_PAPER_SHADOW ({bm_msg}, approved_by={approved_by})"
+    return True, f"PROMOTED_TO_PAPER_SHADOW ({bm_msg}, approved_by={approver}, signal={signal_id}@{version})"

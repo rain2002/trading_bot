@@ -1,13 +1,20 @@
 """End-to-end connected decision-chain integration test (Sets 1 -> 2 -> 3 -> 4)."""
 
-from datetime import datetime, timezone
+import base64
+import json
+from datetime import datetime, timedelta, timezone
+
+import jwt
 import numpy as np
 import pandas as pd
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from jwt.algorithms import ECAlgorithm
 
 from trading_system.app.bots.etf_gold_bot import ETFGoldsPaperRunner
 from trading_system.app.monitoring.readiness import (
-    audit_execution_quality,
     evaluate_live_readiness_gate,
 )
 from trading_system.app.portfolio.market_intelligence import (
@@ -21,13 +28,77 @@ from trading_system.app.research.research_lab import (
     ExperimentRecord,
     ExperimentRegistry,
     PurgedWalkForwardValidator,
+    build_promotion_evidence,
     evaluate_net_robustness,
     promote_candidate_to_paper_shadow,
 )
+from trading_system.app.research.signal_registry import (
+    ApprovalSigningProvider,
+    AsymmetricApprovalSignatureVerifier,
+    CachingJWKSProvider,
+    OIDCJWTVerifier,
+    SignalApprovalIssuer,
+    SignalAuthorizationPolicy,
+    SignalRecord,
+    SignalRegistry,
+    compute_evidence_hash,
+)
+
+
+def _setup_signal_auth(tmp_path):
+    idp_priv = ec.generate_private_key(ec.SECP256R1())
+    idp_jwk = json.loads(ECAlgorithm.to_jwk(idp_priv.public_key()))
+    idp_jwk.update({"kid": "idp-ec-1", "use": "sig", "alg": "ES256"})
+
+    kms_priv = ec.generate_private_key(ec.SECP256R1())
+    kms_jwk = json.loads(ECAlgorithm.to_jwk(kms_priv.public_key()))
+    kms_jwk.update({"kid": "kms-ec-1", "use": "sig", "alg": "ES256"})
+
+    class _JOSEES256Signer(ApprovalSigningProvider):
+        algorithm = "ES256"
+        key_id = "kms-ec-1"
+
+        def sign(self, payload: bytes) -> str:
+            r, s = decode_dss_signature(kms_priv.sign(payload, ec.ECDSA(hashes.SHA256())))
+            return base64.urlsafe_b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).rstrip(b"=").decode("ascii")
+
+    idp_verifier = OIDCJWTVerifier(
+        trusted_issuer="https://idp.example.test",
+        expected_audience="signal-registry",
+        jwks_provider=CachingJWKSProvider(lambda: {"keys": [idp_jwk]}, ttl_seconds=300.0),
+        allowed_algorithms=("ES256",),
+    )
+    policy = SignalAuthorizationPolicy(
+        trusted_issuer="rain-approval-svc",
+        approvers={"rain2002": {"validated", "paper", "approved", "retired"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(
+            CachingJWKSProvider(lambda: {"keys": [kms_jwk]}, ttl_seconds=300.0)
+        ),
+    )
+    issuer = SignalApprovalIssuer("rain-approval-svc", identity_verifier=idp_verifier, signing_provider=_JOSEES256Signer())
+    sig_reg = SignalRegistry(str(tmp_path / "signals.db"), authorization_policy=policy, identity_verifier=idp_verifier)
+
+    def _mint_jwt(sub: str, now: datetime) -> str:
+        return jwt.encode(
+            {
+                "iss": "https://idp.example.test",
+                "aud": "signal-registry",
+                "sub": sub,
+                "iat": int(now.timestamp()),
+                "nbf": int(now.timestamp()),
+                "exp": int((now + timedelta(seconds=900)).timestamp()),
+                "amr": ["pwd", "mfa"],
+            },
+            idp_priv,
+            algorithm="ES256",
+            headers={"kid": "idp-ec-1"},
+        )
+
+    return sig_reg, issuer, _mint_jwt
 
 
 def test_connected_decision_chain_from_research_to_paper_execution(tmp_path):
-    # 1. Set 2: Research -> Purged WFA -> Robustness -> Human-approved PAPER_SHADOW
+    # 1. Set 2: Research -> Purged WFA -> Robustness -> SignalRegistry + Asymmetric Approval -> PAPER_SHADOW
     dates = pd.bdate_range("2021-01-01", "2024-12-31")
     rng = np.random.default_rng(77)
     strat_rets = pd.Series(0.0007 + rng.normal(0, 0.006, size=len(dates)), index=dates)
@@ -59,8 +130,96 @@ def test_connected_decision_chain_from_research_to_paper_execution(tmp_path):
             status="PASSED_WFA",
         )
     )
-    ok_prom, _ = promote_candidate_to_paper_shadow(reg, "CHAIN-EXP-1", rep, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+
+    # Bare-string bypass MUST fail closed
+    ok_bypass, bypass_msg = promote_candidate_to_paper_shadow(reg, "CHAIN-EXP-1", rep, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    assert ok_bypass is False and "FAIL_CLOSED" in bypass_msg
+
+    # Register & validate signal in SignalRegistry
+    sig_reg, issuer, mint_jwt = _setup_signal_auth(tmp_path)
+    t0 = datetime.now(timezone.utc)
+    sig_fp = sig_reg.register(
+        SignalRecord(
+            signal_id="SIG-CHAIN-1",
+            version="1.0.0",
+            name="Chain Macro Signal",
+            hypothesis="Connected chain validation",
+            formula="macro_allocation(k=1.0)",
+            params={"k": 1.0},
+            asset_class="EQUITY_ETF",
+            asset_universe=("GOLDBEES.NS", "NIFTYBEES.NS"),
+            timeframe="EOD",
+            observation_frequency="daily",
+            horizon_bars=1,
+            required_data=("close",),
+            data_vintage_hash="v1",
+        )
+    )
+    sig_reg.transition_stage("SIG-CHAIN-1", "1.0.0", "registered", requested_by="researcher", as_of=t0)
+    sig_reg.transition_stage("SIG-CHAIN-1", "1.0.0", "research", requested_by="researcher", as_of=t0)
+
+    approver_jwt = mint_jwt("rain2002", t0)
+    researcher_jwt = mint_jwt("researcher", t0)
+    exp_row = reg.get("CHAIN-EXP-1")
+    evidence = build_promotion_evidence(exp_row, rep, "ETF_AND_GOLD")
+    ev_hash = compute_evidence_hash(evidence)
+
+    # Move signal to 'validated' with evidence-bound token
+    val_tok = issuer.issue(
+        approver_jwt, "researcher", "SIG-CHAIN-1", "1.0.0", "validated",
+        as_of=t0, signal_fingerprint=sig_fp, experiment_id="CHAIN-EXP-1", evidence_hash=ev_hash,
+    )
+    sig_reg.transition_stage(
+        "SIG-CHAIN-1", "1.0.0", "validated",
+        requester_identity=researcher_jwt, approval_token=val_tok,
+        validation_metrics=evidence, experiment_id="CHAIN-EXP-1", require_evidence_binding=True, as_of=t0,
+    )
+
+    # Mismatched fingerprint, experiment_id, and evidence_hash must fail closed
+    bad_fp_tok = issuer.issue(
+        approver_jwt, "researcher", "SIG-CHAIN-1", "1.0.0", "paper",
+        as_of=t0, signal_fingerprint="wrong-fp", experiment_id="CHAIN-EXP-1", evidence_hash=ev_hash,
+    )
+    ok_bad_fp, _ = promote_candidate_to_paper_shadow(
+        reg, "CHAIN-EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-CHAIN-1", version="1.0.0",
+        requester_identity=researcher_jwt, approval_token=bad_fp_tok, as_of=t0,
+    )
+    assert ok_bad_fp is False
+
+    bad_ev_tok = issuer.issue(
+        approver_jwt, "researcher", "SIG-CHAIN-1", "1.0.0", "paper",
+        as_of=t0, signal_fingerprint=sig_fp, experiment_id="CHAIN-EXP-1", evidence_hash="wrong-ev-hash",
+    )
+    ok_bad_ev, _ = promote_candidate_to_paper_shadow(
+        reg, "CHAIN-EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-CHAIN-1", version="1.0.0",
+        requester_identity=researcher_jwt, approval_token=bad_ev_tok, as_of=t0,
+    )
+    assert ok_bad_ev is False
+
+    # Valid evidence-bound asymmetric approval promotes to PAPER_SHADOW
+    paper_tok = issuer.issue(
+        approver_jwt, "researcher", "SIG-CHAIN-1", "1.0.0", "paper",
+        as_of=t0, signal_fingerprint=sig_fp, experiment_id="CHAIN-EXP-1", evidence_hash=ev_hash,
+    )
+    ok_prom, _ = promote_candidate_to_paper_shadow(
+        reg, "CHAIN-EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-CHAIN-1", version="1.0.0",
+        requester_identity=researcher_jwt, approval_token=paper_tok, as_of=t0,
+    )
     assert ok_prom is True
+    assert sig_reg.get("SIG-CHAIN-1", "1.0.0")["stage"] == "paper"
+    assert reg.get("CHAIN-EXP-1")["status"] == "PAPER_SHADOW"
+    assert reg.get("CHAIN-EXP-1")["approved_by"] == "rain2002"
+
+    # Replaying the exact same approval token fails closed
+    ok_replay, _ = promote_candidate_to_paper_shadow(
+        reg, "CHAIN-EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-CHAIN-1", version="1.0.0",
+        requester_identity=researcher_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_replay is False
 
     # 2. Set 3: Market Intelligence -> Regime -> Allocator -> CRO & Liquidity Overlay
     px = pd.Series(100.0 * np.cumprod(1.0 + strat_rets.iloc[-80:].to_numpy()))

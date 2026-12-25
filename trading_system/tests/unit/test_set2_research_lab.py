@@ -132,24 +132,115 @@ def test_task11_and_task12_robustness_and_human_approved_promotion(tmp_path):
         )
     )
 
-    # Missing or unauthorized approver fails closed
+    # Bare-string / missing SignalRegistry auth MUST fail closed
     ok_no_auth, msg = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", None, {"rain2002"})
     assert ok_no_auth is False and "FAIL_CLOSED" in msg
+    ok_str_bypass, bypass_msg = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    assert ok_str_bypass is False and "FAIL_CLOSED" in bypass_msg
 
-    # Failed robustness fails closed even with valid approver
-    ok_bad_rep, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_bad, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    # Wire real SignalRegistry + asymmetric JOSE ES256 auth bound to fingerprint, experiment_id, and evidence_hash
+    import base64
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    import jwt
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from jwt.algorithms import ECAlgorithm
+
+    from trading_system.app.research.research_lab import build_promotion_evidence
+    from trading_system.app.research.signal_registry import (
+        ApprovalSigningProvider,
+        AsymmetricApprovalSignatureVerifier,
+        CachingJWKSProvider,
+        OIDCJWTVerifier,
+        SignalApprovalIssuer,
+        SignalAuthorizationPolicy,
+        SignalRecord,
+        SignalRegistry,
+        compute_evidence_hash,
+    )
+
+    idp_priv = ec.generate_private_key(ec.SECP256R1())
+    idp_jwk = json.loads(ECAlgorithm.to_jwk(idp_priv.public_key()))
+    idp_jwk.update({"kid": "idp-1", "use": "sig", "alg": "ES256"})
+    kms_priv = ec.generate_private_key(ec.SECP256R1())
+    kms_jwk = json.loads(ECAlgorithm.to_jwk(kms_priv.public_key()))
+    kms_jwk.update({"kid": "kms-1", "use": "sig", "alg": "ES256"})
+
+    class _Signer(ApprovalSigningProvider):
+        algorithm = "ES256"
+        key_id = "kms-1"
+
+        def sign(self, payload: bytes) -> str:
+            r, s = decode_dss_signature(kms_priv.sign(payload, ec.ECDSA(hashes.SHA256())))
+            return base64.urlsafe_b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).rstrip(b"=").decode("ascii")
+
+    t0 = datetime.now(timezone.utc)
+    idp_v = OIDCJWTVerifier("https://idp.example.test", "signal-registry", CachingJWKSProvider(lambda: {"keys": [idp_jwk]}), ("ES256",))
+    pol = SignalAuthorizationPolicy(
+        "rain-approval-svc", {"rain2002": {"validated", "paper"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(lambda: {"keys": [kms_jwk]})),
+    )
+    issuer = SignalApprovalIssuer("rain-approval-svc", identity_verifier=idp_v, signing_provider=_Signer())
+    sreg = SignalRegistry(str(tmp_path / "sig_set2.db"), authorization_policy=pol, identity_verifier=idp_v)
+    fp = sreg.register(
+        SignalRecord(
+            signal_id="SIG-SET2-1", version="1.0.0", name="Set2 Sig", hypothesis="Promotes cleanly",
+            formula="close/close.shift(60)-1", params={"lookback": 60}, asset_class="EQUITY_ETF",
+            timeframe="EOD", observation_frequency="daily", horizon_bars=1,
+            required_data=("close",), data_vintage_hash="v1",
+        )
+    )
+    sreg.transition_stage("SIG-SET2-1", "1.0.0", "registered", requested_by="researcher", as_of=t0)
+    sreg.transition_stage("SIG-SET2-1", "1.0.0", "research", requested_by="researcher", as_of=t0)
+
+    def _jwt(sub: str) -> str:
+        return jwt.encode(
+            {"iss": "https://idp.example.test", "aud": "signal-registry", "sub": sub,
+             "iat": int(t0.timestamp()), "nbf": int(t0.timestamp()), "exp": int((t0 + timedelta(seconds=900)).timestamp()),
+             "amr": ["pwd", "mfa"]},
+            idp_priv, algorithm="ES256", headers={"kid": "idp-1"},
+        )
+
+    app_jwt, res_jwt = _jwt("rain2002"), _jwt("researcher")
+    ev_good = build_promotion_evidence(reg.get("EXP-PROMOTE-1"), rep_good, "ETF_AND_GOLD")
+    ev_hash = compute_evidence_hash(ev_good)
+    val_tok = issuer.issue(app_jwt, "researcher", "SIG-SET2-1", "1.0.0", "validated", as_of=t0,
+                           signal_fingerprint=fp, experiment_id="EXP-PROMOTE-1", evidence_hash=ev_hash)
+    sreg.transition_stage("SIG-SET2-1", "1.0.0", "validated", requester_identity=res_jwt, approval_token=val_tok,
+                          validation_metrics=ev_good, experiment_id="EXP-PROMOTE-1", require_evidence_binding=True, as_of=t0)
+
+    # Failed robustness fails closed even with a valid signed approval token
+    paper_tok = issuer.issue(app_jwt, "researcher", "SIG-SET2-1", "1.0.0", "paper", as_of=t0,
+                             signal_fingerprint=fp, experiment_id="EXP-PROMOTE-1", evidence_hash=ev_hash)
+    ok_bad_rep, _ = promote_candidate_to_paper_shadow(
+        reg, "EXP-PROMOTE-1", rep_bad, "ETF_AND_GOLD",
+        signal_registry=sreg, signal_id="SIG-SET2-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
     assert ok_bad_rep is False
 
-    # Valid approver + passing robustness + beats benchmark -> promoted to PAPER_SHADOW
-    ok_good, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    # Valid evidence-bound signed approval + passing robustness + beats benchmark -> promoted to PAPER_SHADOW
+    ok_good, _ = promote_candidate_to_paper_shadow(
+        reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD",
+        signal_registry=sreg, signal_id="SIG-SET2-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
     assert ok_good is True
     assert reg.get("EXP-PROMOTE-1")["status"] == "PAPER_SHADOW"
     assert reg.get("EXP-PROMOTE-1")["approved_by"] == "rain2002"
+    assert sreg.get("SIG-SET2-1", "1.0.0")["stage"] == "paper"
 
-    # Empty/None authorized_approvers must fail closed; non-PASSED_WFA status must fail closed
+    # Non-PASSED_WFA status / replay must fail closed
     ok_empty, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", None)
     assert ok_empty is False
-    ok_already, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", {"rain2002"})
+    ok_already, _ = promote_candidate_to_paper_shadow(
+        reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD",
+        signal_registry=sreg, signal_id="SIG-SET2-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
     assert ok_already is False  # Already PAPER_SHADOW, not PASSED_WFA
 
 
