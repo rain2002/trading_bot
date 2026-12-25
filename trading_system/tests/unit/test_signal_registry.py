@@ -14,7 +14,10 @@ from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from trading_system.app.research.signal_registry import (
     CURRENT_SCHEMA_VERSION,
+    ApprovalSignatureVerifier,
     ApprovalSigningProvider,
+    ApprovalToken,
+    AsymmetricApprovalSignatureVerifier,
     CachingJWKSProvider,
     ExternalApprovalServiceClient,
     OIDCJWTVerifier,
@@ -432,59 +435,201 @@ def test_caching_jwks_provider_rotation_outage_and_jwk_metadata_hardening():
             v_bad.verify(_signed(rsa_priv2, "rsa-k2"), as_of=t0 + timedelta(seconds=100))
 
 
-def test_external_approval_service_and_signing_provider_fail_closed():
-    rsa_priv, rsa_jwk = _gen_rsa_pair("rsa-k1")
-    verifier = OIDCJWTVerifier("https://idp.example.test", "signal-registry", lambda: {"keys": [rsa_jwk]})
-    approver_jwt = _sign_test_jwt(rsa_priv, "rsa-k1", sub="rain2002")
+def test_external_approval_service_and_signing_provider_fail_closed(tmp_path):
+    import base64
+    from dataclasses import replace
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, padding
+
+    idp_priv, idp_jwk = _gen_rsa_pair("idp-k1")
+    idp_verifier = OIDCJWTVerifier("https://idp.example.test", "signal-registry", lambda: {"keys": [idp_jwk]})
+    approver_jwt = _sign_test_jwt(idp_priv, "idp-k1", sub="rain2002")
+    researcher_jwt = _sign_test_jwt(idp_priv, "idp-k1", sub="researcher")
+
+    # Separate asymmetric KMS keypairs for approval token signing (RS256 & ES256)
+    appr_rsa_priv, appr_rsa_jwk = _gen_rsa_pair("kms-rsa-1")
+    _, wrong_rsa_jwk = _gen_rsa_pair("kms-rsa-1")  # same kid, different public key
+    appr_ec_priv, appr_ec_jwk = _gen_ec_pair("kms-ec-1")
+
+    class _AsymKMSSigner(ApprovalSigningProvider):
+        def __init__(self, priv, alg: str, kid: str, fail: bool = False):
+            self._priv = priv
+            self.algorithm = alg
+            self.key_id = kid
+            self._fail = fail
+
+        def sign(self, payload: bytes) -> str:
+            if self._fail:
+                raise ConnectionError("KMS unreachable")
+            if self.algorithm == "RS256":
+                sig = self._priv.sign(payload, padding.PKCS1v15(), hashes.SHA256())
+            elif self.algorithm == "ES256":
+                sig = self._priv.sign(payload, ec.ECDSA(hashes.SHA256()))
+            else:
+                raise ValueError(f"Unsupported test alg {self.algorithm}")
+            return base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
 
     # 1. Default unconfigured external service client fails closed
     client = ExternalApprovalServiceClient()
     with pytest.raises(PermissionError, match="unavailable or not configured"):
-        client.request_approval(approver_jwt, "researcher", "SIG-1", "1.0.0", "validated")
+        client.request_approval(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated")
 
-    # 2. Outage / invalid response from external transport fails closed
-    def _down(**_kwargs):
-        raise ConnectionError("KMS timeout")
-
-    with pytest.raises(PermissionError, match="External approval service error"):
-        ExternalApprovalServiceClient("https://kms.internal/approve", transport=_down).request_approval(
-            approver_jwt, "researcher", "SIG-1", "1.0.0", "validated"
+    # 2. Missing verifier / mixing HMAC + external verifier rejected
+    with pytest.raises(ValueError, match="Provide an external signature_verifier"):
+        SignalAuthorizationPolicy("rain-approval-svc", approvers={"rain2002": {"validated"}})
+    with pytest.raises(ValueError, match="Do not pass both"):
+        SignalAuthorizationPolicy(
+            "rain-approval-svc",
+            approvers={"rain2002": {"validated"}},
+            secret_key=secrets.token_bytes(32),
+            signature_verifier=ApprovalSignatureVerifier(),
         )
-
-    with pytest.raises(PermissionError, match="invalid token payload"):
-        ExternalApprovalServiceClient("https://kms.internal/approve", transport=lambda **_k: {"ok": True}).request_approval(
-            approver_jwt, "researcher", "SIG-1", "1.0.0", "validated"
-        )
-
-    # 3. Default unconfigured ApprovalSigningProvider fails closed inside SignalApprovalIssuer
-    issuer_unconf = SignalApprovalIssuer("rain-approval-svc", identity_verifier=verifier, signing_provider=ApprovalSigningProvider())
-    with pytest.raises(PermissionError, match="External ApprovalSigningProvider is not configured"):
-        issuer_unconf.issue(approver_jwt, "researcher", "SIG-1", "1.0.0", "validated")
-
-    # 4. Passing both secret_key and external signing_provider rejected
     with pytest.raises(ValueError, match="Do not pass both"):
         SignalApprovalIssuer(
             "rain-approval-svc",
             secret_key=secrets.token_bytes(32),
-            identity_verifier=verifier,
+            identity_verifier=idp_verifier,
             signing_provider=ApprovalSigningProvider(),
         )
 
-    # 5. Delegated external signing provider works without issuer holding raw secret key
-    import hashlib
-    import hmac
+    # 3. Default unconfigured ApprovalSigningProvider fails closed inside SignalApprovalIssuer
+    issuer_unconf = SignalApprovalIssuer("rain-approval-svc", identity_verifier=idp_verifier, signing_provider=ApprovalSigningProvider())
+    with pytest.raises(PermissionError, match="unsupported"):
+        issuer_unconf.issue(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated")
 
-    kms_key = secrets.token_bytes(32)
+    # 4. External signing outage fails closed
+    issuer_down = SignalApprovalIssuer(
+        "rain-approval-svc",
+        identity_verifier=idp_verifier,
+        signing_provider=_AsymKMSSigner(appr_rsa_priv, "RS256", "kms-rsa-1", fail=True),
+    )
+    with pytest.raises(PermissionError, match="Signing provider unavailable"):
+        issuer_down.issue(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated")
 
-    class _FakeKMS(ApprovalSigningProvider):
-        def sign(self, payload: bytes) -> str:
-            return hmac.new(kms_key, payload, hashlib.sha256).hexdigest()
+    # 5. Complete RS256 and ES256 asymmetric signer -> verifier -> SignalRegistry round trips
+    jwks_state = {"keys": [appr_rsa_jwk, appr_ec_jwk], "fail": False}
 
-    issuer_kms = SignalApprovalIssuer("rain-approval-svc", identity_verifier=verifier, signing_provider=_FakeKMS())
-    tok = issuer_kms.issue(approver_jwt, "researcher", "SIG-1", "1.0.0", "validated")
+    def _fetch_appr_jwks():
+        if jwks_state["fail"]:
+            raise RuntimeError("JWKS endpoint 503")
+        return {"keys": list(jwks_state["keys"])}
+
+    asym_verifier = AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(_fetch_appr_jwks, ttl_seconds=300.0))
     policy = SignalAuthorizationPolicy(
         trusted_issuer="rain-approval-svc",
-        secret_key=kms_key,
-        approvers={"rain2002": {"validated"}},
+        approvers={"rain2002": {"validated", "paper", "approved", "retired"}},
+        signature_verifier=asym_verifier,
     )
-    policy.verify_token(tok, "SIG-1", "1.0.0", "validated", requested_by="researcher")
+    issuer_rsa = SignalApprovalIssuer(
+        "rain-approval-svc",
+        identity_verifier=idp_verifier,
+        signing_provider=_AsymKMSSigner(appr_rsa_priv, "RS256", "kms-rsa-1"),
+    )
+    issuer_ec = SignalApprovalIssuer(
+        "rain-approval-svc",
+        identity_verifier=idp_verifier,
+        signing_provider=_AsymKMSSigner(appr_ec_priv, "ES256", "kms-ec-1"),
+    )
+
+    t0 = datetime.now(timezone.utc)
+    rsa_tok = issuer_rsa.issue(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated", as_of=t0)
+    ec_tok = issuer_ec.issue(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "paper", as_of=t0)
+
+    # Direct verification passes for both RS256 and ES256
+    policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+    policy.verify_token(ec_tok, "SIG-MOM-20", "1.0.0", "paper", requested_by="researcher", as_of=t0)
+
+    # 6. Tampered payload, wrong public key, unknown kid, unsupported alg, malformed sig
+    with pytest.raises(PermissionError, match="Invalid approval signature"):
+        policy.verify_token(replace(rsa_tok, scope="SIG-MOM-20@1.0.0:approved"), "SIG-MOM-20", "1.0.0", "approved", requested_by="researcher", as_of=t0)
+    with pytest.raises(PermissionError, match="Unknown or ambiguous approval key id"):
+        policy.verify_token(replace(rsa_tok, key_id="kms-missing"), "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+    with pytest.raises(PermissionError, match="Unsupported or disallowed approval signature alg"):
+        policy.verify_token(replace(rsa_tok, algorithm="HMAC-SHA256"), "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+    with pytest.raises(PermissionError, match="Unsupported or disallowed approval signature alg"):
+        policy.verify_token(replace(rsa_tok, algorithm="none"), "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+    with pytest.raises(PermissionError, match="Malformed base64url"):
+        policy.verify_token(replace(rsa_tok, signature="!!!not-base64!!!"), "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+
+    wrong_key_policy = SignalAuthorizationPolicy(
+        trusted_issuer="rain-approval-svc",
+        approvers={"rain2002": {"validated"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(lambda: {"keys": [wrong_rsa_jwk]}),
+    )
+    with pytest.raises(PermissionError, match="Invalid approval signature"):
+        wrong_key_policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+
+    # 7. Unconfigured base ApprovalSignatureVerifier fails closed
+    unconf_policy = SignalAuthorizationPolicy(
+        trusted_issuer="rain-approval-svc",
+        approvers={"rain2002": {"validated"}},
+        signature_verifier=ApprovalSignatureVerifier(),
+    )
+    with pytest.raises(PermissionError, match="External ApprovalSignatureVerifier is not configured"):
+        unconf_policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+
+    # 8. External JWKS verification outage fails closed
+    jwks_state["fail"] = True
+    outage_policy = SignalAuthorizationPolicy(
+        trusted_issuer="rain-approval-svc",
+        approvers={"rain2002": {"validated"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(_fetch_appr_jwks, ttl_seconds=300.0)),
+    )
+    with pytest.raises(PermissionError, match="JWKS provider outage"):
+        outage_policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+    jwks_state["fail"] = False
+
+    # 9. Wrong issuer, requester, scope, self-approval, expired
+    with pytest.raises(PermissionError, match="Untrusted token issuer"):
+        policy.verify_token(replace(rsa_tok, issuer="evil-issuer"), "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+    with pytest.raises(PermissionError, match="requester_id does not match"):
+        policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="other-user", as_of=t0)
+    with pytest.raises(PermissionError, match="Invalid approval scope"):
+        policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "paper", requested_by="researcher", as_of=t0)
+    self_tok = issuer_rsa.issue(approver_jwt, "rain2002", "SIG-MOM-20", "1.0.0", "validated", as_of=t0)
+    with pytest.raises(PermissionError, match="Self-approval"):
+        policy.verify_token(self_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="rain2002", as_of=t0)
+    with pytest.raises(PermissionError, match="expired"):
+        policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0 + timedelta(seconds=1000))
+
+    # 10. ExternalApprovalServiceClient refuses unverified/forged tokens & requires policy
+    with pytest.raises(PermissionError, match="requires authorization_policy"):
+        ExternalApprovalServiceClient("https://kms.internal/approve", transport=lambda **_k: rsa_tok).request_approval(
+            approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated", as_of=t0
+        )
+    forged_tok = replace(rsa_tok, signature=base64.urlsafe_b64encode(b"forged").decode("ascii"))
+    with pytest.raises(PermissionError, match="Invalid approval signature"):
+        ExternalApprovalServiceClient(
+            "https://kms.internal/approve", transport=lambda **_k: forged_tok, authorization_policy=policy
+        ).request_approval(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated", as_of=t0)
+    verified_tok = ExternalApprovalServiceClient(
+        "https://kms.internal/approve", transport=lambda **_k: rsa_tok, authorization_policy=policy
+    ).request_approval(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated", as_of=t0)
+    assert verified_tok == rsa_tok
+
+    # 11. Isolated HMAC test policy rejects asymmetric tokens (cannot silently fall back)
+    hmac_only_policy = SignalAuthorizationPolicy(
+        trusted_issuer="rain-approval-svc",
+        approvers={"rain2002": {"validated"}},
+        secret_key=secrets.token_bytes(32),
+    )
+    with pytest.raises(PermissionError, match="Isolated test HMAC verifier rejects algorithm"):
+        hmac_only_policy.verify_token(rsa_tok, "SIG-MOM-20", "1.0.0", "validated", requested_by="researcher", as_of=t0)
+
+    # 12. Full SignalRegistry privileged transition + replay rejection using asymmetric tokens
+    reg = SignalRegistry(str(tmp_path / "asym_signals.db"), authorization_policy=policy, identity_verifier=idp_verifier)
+    reg.register(_rec())
+    reg.transition_stage("SIG-MOM-20", "1.0.0", "registered", requested_by="researcher")
+    reg.transition_stage("SIG-MOM-20", "1.0.0", "research", requested_by="researcher")
+    out = reg.transition_stage(
+        "SIG-MOM-20", "1.0.0", "validated",
+        requester_identity=researcher_jwt, approval_token=verified_tok, validation_metrics={"rank_ic": 0.05}, as_of=t0,
+    )
+    assert out["stage"] == "validated"
+    reg.transition_stage("SIG-MOM-20", "1.0.0", "research", requested_by="researcher")
+    with pytest.raises(PermissionError, match="already used"):
+        reg.transition_stage(
+            "SIG-MOM-20", "1.0.0", "validated",
+            requester_identity=researcher_jwt, approval_token=verified_tok, validation_metrics={"rank_ic": 0.05}, as_of=t0,
+        )

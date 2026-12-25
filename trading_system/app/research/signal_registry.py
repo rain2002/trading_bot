@@ -246,6 +246,9 @@ class SignalRecord:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+ALLOWED_APPROVAL_ALGORITHMS: Set[str] = {"RS256", "ES256"}
+
+
 @dataclass(frozen=True)
 class ApprovalToken:
     token_id: str
@@ -255,7 +258,9 @@ class ApprovalToken:
     scope: str  # "{signal_id}@{version}:{target_stage}"
     issued_at: str  # UTC ISO-8601
     expires_at: str  # UTC ISO-8601
-    signature: str  # HMAC-SHA256 hex digest
+    signature: str  # Base64url asymmetric signature (RS256/ES256) or test-only HMAC-SHA256 hex
+    algorithm: str = "HMAC-SHA256"
+    key_id: Optional[str] = None
 
 
 def _token_signing_payload(
@@ -266,6 +271,8 @@ def _token_signing_payload(
     scope: str,
     issued_at: str,
     expires_at: str,
+    algorithm: str = "HMAC-SHA256",
+    key_id: Optional[str] = None,
 ) -> bytes:
     canonical = json.dumps(
         {
@@ -276,6 +283,8 @@ def _token_signing_payload(
             "scope": str(scope).strip(),
             "issued_at": str(issued_at).strip(),
             "expires_at": str(expires_at).strip(),
+            "algorithm": str(algorithm).strip().upper(),
+            "key_id": str(key_id).strip() if key_id is not None else "",
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -527,22 +536,168 @@ class ApprovalSigningProvider:
     whenever the service is unavailable or unconfigured.
     """
 
+    algorithm: Optional[str] = None
+    key_id: Optional[str] = None
+
     def sign(self, payload: bytes) -> str:
         raise PermissionError(
             "FAIL_CLOSED: External ApprovalSigningProvider is not configured (KMS/HSM endpoint required)."
         )
 
 
+class ApprovalSignatureVerifier:
+    """
+    Matching verification interface for externally signed approval tokens.
+    Implementations verify asymmetric signatures using trusted public keys and
+    fail closed whenever the verifier is unconfigured, unavailable, or detects
+    an invalid signature, algorithm, key ID, or payload.
+    """
+
+    def verify(
+        self,
+        payload: bytes,
+        signature: str,
+        algorithm: str,
+        key_id: Optional[str],
+        as_of: Optional[datetime] = None,
+    ) -> None:
+        raise PermissionError(
+            "FAIL_CLOSED: External ApprovalSignatureVerifier is not configured (trusted public keys required)."
+        )
+
+
+class AsymmetricApprovalSignatureVerifier(ApprovalSignatureVerifier):
+    """
+    Public-key verifier for RS256/ES256-signed ApprovalTokens backed by a trusted
+    JWKS provider (callable or CachingJWKSProvider).
+    - Rejects unsupported/symmetric algorithms (e.g. 'none', 'HS256', 'HMAC-SHA256').
+    - Rejects missing, unknown, or ambiguous key IDs.
+    - Validates JWK metadata (`use`, `key_ops`, `alg`, `kty`, `crv`).
+    - Verifies base64url-encoded signatures over the canonical approval payload.
+    - Fails closed on JWKS provider outages or malformed signatures.
+    """
+
+    def __init__(
+        self,
+        jwks_provider: Any,
+        allowed_algorithms: Tuple[str, ...] = ("RS256", "ES256"),
+    ):
+        if not callable(jwks_provider) and not isinstance(jwks_provider, CachingJWKSProvider):
+            raise ValueError("FAIL_CLOSED: jwks_provider must be callable or CachingJWKSProvider.")
+        algs = {str(a).strip().upper() for a in allowed_algorithms}
+        if not algs or not algs.issubset(ALLOWED_APPROVAL_ALGORITHMS):
+            raise ValueError(
+                f"FAIL_CLOSED: Only asymmetric algorithms {sorted(ALLOWED_APPROVAL_ALGORITHMS)} permitted (got {sorted(algs)})."
+            )
+        self._jwks_provider = jwks_provider
+        self.allowed_algorithms = tuple(sorted(algs))
+
+    def _fetch_jwk(self, kid: str, as_of: Optional[datetime]) -> Dict[str, Any]:
+        def _load(force: bool) -> Dict[str, Any]:
+            if isinstance(self._jwks_provider, CachingJWKSProvider):
+                return self._jwks_provider.get_jwks(force_refresh=force, as_of=as_of)
+            try:
+                return self._jwks_provider()
+            except Exception as exc:
+                raise PermissionError(f"FAIL_CLOSED: Approval JWKS provider unavailable: {exc}") from exc
+
+        jwks = _load(force=False)
+        if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+            raise PermissionError("FAIL_CLOSED: Invalid approval JWKS payload.")
+        matches = [k for k in jwks["keys"] if isinstance(k, dict) and str(k.get("kid") or "").strip() == kid]
+        if not matches and isinstance(self._jwks_provider, CachingJWKSProvider):
+            jwks = _load(force=True)
+            matches = [k for k in jwks["keys"] if isinstance(k, dict) and str(k.get("kid") or "").strip() == kid]
+        if len(matches) != 1:
+            raise PermissionError(f"FAIL_CLOSED: Unknown or ambiguous approval key id {kid!r}.")
+        return matches[0]
+
+    def verify(
+        self,
+        payload: bytes,
+        signature: str,
+        algorithm: str,
+        key_id: Optional[str],
+        as_of: Optional[datetime] = None,
+    ) -> None:
+        import base64
+
+        alg = str(algorithm or "").strip().upper()
+        if alg not in self.allowed_algorithms:
+            raise PermissionError(
+                f"FAIL_CLOSED: Unsupported or disallowed approval signature alg={alg!r}."
+            )
+        kid = str(key_id or "").strip()
+        if not kid:
+            raise PermissionError("FAIL_CLOSED: ApprovalToken missing required 'key_id'.")
+        if not isinstance(signature, str) or not signature.strip():
+            raise PermissionError("FAIL_CLOSED: ApprovalToken signature is missing or malformed.")
+
+        try:
+            padded = signature.strip() + ("=" * ((4 - len(signature.strip()) % 4) % 4))
+            sig_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: Malformed base64url approval signature: {exc}") from exc
+        if not sig_bytes:
+            raise PermissionError("FAIL_CLOSED: Empty decoded approval signature.")
+
+        jwk = self._fetch_jwk(kid, as_of=as_of)
+        jwk_use = jwk.get("use")
+        if jwk_use is not None and str(jwk_use).strip().lower() != "sig":
+            raise PermissionError(f"FAIL_CLOSED: Invalid approval JWK use={jwk_use!r} (expected 'sig').")
+        jwk_ops = jwk.get("key_ops")
+        if jwk_ops is not None and (not isinstance(jwk_ops, list) or "verify" not in [str(o).lower() for o in jwk_ops]):
+            raise PermissionError(f"FAIL_CLOSED: Invalid approval JWK key_ops={jwk_ops!r} (must include 'verify').")
+        jwk_alg = jwk.get("alg")
+        if jwk_alg is not None and str(jwk_alg).strip().upper() != alg:
+            raise PermissionError(f"FAIL_CLOSED: Approval JWK alg={jwk_alg!r} does not match token alg={alg!r}.")
+
+        try:
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import ec, padding
+            from jwt.algorithms import ECAlgorithm, RSAAlgorithm
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: cryptography/PyJWT unavailable: {exc}") from exc
+
+        kty = str(jwk.get("kty") or "").strip().upper()
+        try:
+            if alg == "RS256":
+                if kty != "RSA":
+                    raise PermissionError(f"FAIL_CLOSED: Approval alg/kty mismatch (alg=RS256, kty={kty!r}).")
+                pub_key = RSAAlgorithm.from_jwk(json.dumps(jwk))
+                pub_key.verify(sig_bytes, payload, padding.PKCS1v15(), hashes.SHA256())
+            elif alg == "ES256":
+                if kty != "EC" or str(jwk.get("crv") or "") != "P-256":
+                    raise PermissionError(
+                        f"FAIL_CLOSED: Approval alg/kty mismatch (alg=ES256, kty={kty!r}, crv={jwk.get('crv')!r})."
+                    )
+                pub_key = ECAlgorithm.from_jwk(json.dumps(jwk))
+                pub_key.verify(sig_bytes, payload, ec.ECDSA(hashes.SHA256()))
+            else:
+                raise PermissionError(f"FAIL_CLOSED: Disallowed approval algorithm {alg!r}.")
+        except PermissionError:
+            raise
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: Invalid approval signature: {exc}") from exc
+
+
 class ExternalApprovalServiceClient:
     """
     Fail-closed client contract for an out-of-process approval service.
-    Does NOT simulate an independent service in-process; callers must inject a
-    real transport/KMS-backed implementation at deployment time.
+    Does NOT simulate an independent service in-process and NEVER trusts a
+    returned ApprovalToken merely for having the right Python type: signature
+    and claims are verified via `authorization_policy` before returning.
     """
 
-    def __init__(self, endpoint_url: Optional[str] = None, transport: Any = None):
+    def __init__(
+        self,
+        endpoint_url: Optional[str] = None,
+        transport: Any = None,
+        authorization_policy: Optional[SignalAuthorizationPolicy] = None,
+    ):
         self.endpoint_url = str(endpoint_url).strip() if endpoint_url else None
         self._transport = transport
+        self._authorization_policy = authorization_policy
 
     def request_approval(
         self,
@@ -557,6 +712,10 @@ class ExternalApprovalServiceClient:
         if not self.endpoint_url or self._transport is None:
             raise PermissionError(
                 "FAIL_CLOSED: External approval service unavailable or not configured."
+            )
+        if self._authorization_policy is None:
+            raise PermissionError(
+                "FAIL_CLOSED: ExternalApprovalServiceClient requires authorization_policy to verify returned tokens."
             )
         try:
             token = self._transport(
@@ -573,6 +732,14 @@ class ExternalApprovalServiceClient:
             raise PermissionError(f"FAIL_CLOSED: External approval service error: {exc}") from exc
         if not isinstance(token, ApprovalToken):
             raise PermissionError("FAIL_CLOSED: External approval service returned invalid token payload.")
+        self._authorization_policy.verify_token(
+            token=token,
+            signal_id=signal_id,
+            version=version,
+            target_stage=target_stage,
+            requested_by=requester_id,
+            as_of=as_of,
+        )
         return token
 
 
@@ -628,8 +795,19 @@ class SignalApprovalIssuer:
         scope = f"{signal_id}@{version}:{target_stage}"
         issued_iso = now.isoformat()
         expires_iso = exp.isoformat()
-        payload = _token_signing_payload(tid, self.issuer_id, verified_approver, requester_id, scope, issued_iso, expires_iso)
         if self._signing_provider is not None:
+            alg = str(getattr(self._signing_provider, "algorithm", "") or "").strip().upper()
+            kid = str(getattr(self._signing_provider, "key_id", "") or "").strip()
+            if alg not in ALLOWED_APPROVAL_ALGORITHMS:
+                raise PermissionError(
+                    f"FAIL_CLOSED: External signing_provider algorithm {alg!r} is unsupported (expected {sorted(ALLOWED_APPROVAL_ALGORITHMS)})."
+                )
+            if not kid:
+                raise PermissionError("FAIL_CLOSED: External signing_provider missing required 'key_id'.")
+            payload = _token_signing_payload(
+                tid, self.issuer_id, verified_approver, requester_id, scope, issued_iso, expires_iso,
+                algorithm=alg, key_id=kid,
+            )
             try:
                 sig = self._signing_provider.sign(payload)
             except PermissionError:
@@ -638,9 +816,24 @@ class SignalApprovalIssuer:
                 raise PermissionError(f"FAIL_CLOSED: Signing provider unavailable: {exc}") from exc
             if not isinstance(sig, str) or not sig.strip():
                 raise PermissionError("FAIL_CLOSED: Signing provider returned empty signature.")
-        else:
-            assert self._secret_key is not None
-            sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
+            return ApprovalToken(
+                token_id=tid,
+                issuer=self.issuer_id,
+                approver_id=verified_approver,
+                requester_id=str(requester_id).strip(),
+                scope=scope,
+                issued_at=issued_iso,
+                expires_at=expires_iso,
+                signature=sig.strip(),
+                algorithm=alg,
+                key_id=kid,
+            )
+        assert self._secret_key is not None
+        payload = _token_signing_payload(
+            tid, self.issuer_id, verified_approver, requester_id, scope, issued_iso, expires_iso,
+            algorithm="HMAC-SHA256", key_id=None,
+        )
+        sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
         return ApprovalToken(
             token_id=tid,
             issuer=self.issuer_id,
@@ -650,12 +843,18 @@ class SignalApprovalIssuer:
             issued_at=issued_iso,
             expires_at=expires_iso,
             signature=sig,
+            algorithm="HMAC-SHA256",
+            key_id=None,
         )
 
 
 class SignalAuthorizationPolicy:
     """
     Cryptographic verification boundary configured on SignalRegistry.
+    - Preferred: supply `signature_verifier` (asymmetric public-key verifier).
+      When configured, local HMAC fallback is strictly prohibited.
+    - Test-only: supply `secret_key` (>= 32 bytes) without `signature_verifier`
+      for isolated HMAC-SHA256 unit tests only.
     Rejects unsigned, forged, tampered, wrong-issuer, wrong-scope, self-approved,
     or expired tokens.
     """
@@ -663,15 +862,27 @@ class SignalAuthorizationPolicy:
     def __init__(
         self,
         trusted_issuer: str,
-        secret_key: bytes,
         approvers: Dict[str, Set[str]],
+        secret_key: Optional[bytes] = None,
+        signature_verifier: Optional[ApprovalSignatureVerifier] = None,
     ):
         if not trusted_issuer or not str(trusted_issuer).strip():
             raise ValueError("FAIL_CLOSED: trusted_issuer must be non-empty.")
-        if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) < 32:
-            raise ValueError("FAIL_CLOSED: secret_key must be at least 32 bytes.")
+        if signature_verifier is not None:
+            if secret_key is not None:
+                raise ValueError("FAIL_CLOSED: Do not pass both secret_key and external signature_verifier.")
+            if not isinstance(signature_verifier, ApprovalSignatureVerifier):
+                raise ValueError("FAIL_CLOSED: signature_verifier must implement ApprovalSignatureVerifier.")
+            self._signature_verifier: Optional[ApprovalSignatureVerifier] = signature_verifier
+            self._secret_key: Optional[bytes] = None
+        else:
+            if secret_key is None or not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) < 32:
+                raise ValueError(
+                    "FAIL_CLOSED: Provide an external signature_verifier (preferred) or a test-only secret_key >= 32 bytes."
+                )
+            self._signature_verifier = None
+            self._secret_key = bytes(secret_key)
         self.trusted_issuer = str(trusted_issuer).strip()
-        self._secret_key = bytes(secret_key)
         self._approvers: Dict[str, Set[str]] = {
             str(k).strip(): {str(s).strip() for s in v}
             for k, v in (approvers or {}).items()
@@ -702,10 +913,27 @@ class SignalAuthorizationPolicy:
             token.scope,
             token.issued_at,
             token.expires_at,
+            algorithm=token.algorithm,
+            key_id=token.key_id,
         )
-        expected_sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected_sig, token.signature):
-            raise PermissionError("FAIL_CLOSED: Invalid or forged token signature.")
+        if self._signature_verifier is not None:
+            # Never fall back to local HMAC when external asymmetric verification is configured.
+            self._signature_verifier.verify(
+                payload=payload,
+                signature=token.signature,
+                algorithm=token.algorithm,
+                key_id=token.key_id,
+                as_of=as_of,
+            )
+        else:
+            if str(token.algorithm or "").strip().upper() != "HMAC-SHA256":
+                raise PermissionError(
+                    f"FAIL_CLOSED: Isolated test HMAC verifier rejects algorithm {token.algorithm!r}."
+                )
+            assert self._secret_key is not None
+            expected_sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected_sig, token.signature):
+                raise PermissionError("FAIL_CLOSED: Invalid or forged token signature.")
 
         approver = str(token.approver_id or "").strip()
         requester = str(requested_by or "").strip()
