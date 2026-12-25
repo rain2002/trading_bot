@@ -322,6 +322,27 @@ def _next_attempt_number(state: Dict[str, Any], rebalance_id: str, symbol: str, 
     return max_att + 1
 
 
+def _fetch_orders_complete(broker: Any, limit: int = 500) -> List[Dict[str, Any]]:
+    """
+    Retrieve broker order history with explicit completeness proof.
+    Uses paginated get_all_orders_complete() when available; otherwise falls back
+    to get_recent_orders(limit=limit) and fails closed if a full page is returned
+    without proof of exhaustion.
+    """
+    if hasattr(broker, "get_all_orders_complete"):
+        orders = broker.get_all_orders_complete(page_size=limit)
+        if not isinstance(orders, list):
+            raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-list payload.")
+        return list(orders)
+    orders = list(broker.get_recent_orders(limit=limit))
+    if len(orders) >= limit:
+        raise RuntimeError(
+            f"Fail-Closed: Broker order history returned a full page ({len(orders)} >= {limit}) "
+            f"without pagination completeness proof."
+        )
+    return orders
+
+
 def reconcile_order_intents(broker: Any, state: Dict[str, Any]) -> Tuple[set, List[str]]:
     """
     Reconcile all locally tracked non-terminal order intents against Alpaca open & recent orders.
@@ -329,7 +350,7 @@ def reconcile_order_intents(broker: Any, state: Dict[str, Any]) -> Tuple[set, Li
     Raises RuntimeError if broker order state cannot be fetched (fail closed).
     """
     open_orders = broker.get_open_orders()
-    recent_orders = broker.get_recent_orders(limit=500)
+    recent_orders = _fetch_orders_complete(broker, limit=500)
 
     by_cid: Dict[str, Dict[str, Any]] = {}
     by_id: Dict[str, Dict[str, Any]] = {}
@@ -647,7 +668,7 @@ def bootstrap_legacy_state(
 
     broker_pos = _normalize_positions(positions, label="broker")
     open_orders = list(broker.get_open_orders())
-    recent_orders = list(broker.get_recent_orders(limit=500))
+    recent_orders = _fetch_orders_complete(broker, limit=500)
     legacy_trades = _read_legacy_trades_csv(trades_csv_path)
 
     # Preserve original snapshot once on first bootstrap attempt for audit trail

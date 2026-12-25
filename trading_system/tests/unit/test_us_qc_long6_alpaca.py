@@ -1986,6 +1986,235 @@ def test_restart_with_unresolved_order_submits_zero_new_orders(tmp_path, monkeyp
     assert mod._load_state()["rebal_pending"] is True
 
 
+def test_alpaca_get_all_orders_complete_paginates_over_500_orders(monkeypatch):
+    """Proves AlpacaBrokerAdapter paginates past 500 records and deduplicates overlap."""
+    from datetime import datetime, timedelta, timezone
+    from trading_system.app.broker.alpaca import AlpacaBrokerAdapter
+
+    adapter = AlpacaBrokerAdapter(api_key="PKTEST", api_secret="SECTEST")
+    base_dt = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    # 500 newest canceled orders on page 1, plus 1 older filled order on page 2
+    page1 = [
+        {
+            "id": f"ord-{i:04d}",
+            "client_order_id": f"cid-{i:04d}",
+            "symbol": "SPY",
+            "side": "buy",
+            "qty": "1",
+            "filled_qty": "0",
+            "filled_avg_price": None,
+            "status": "canceled",
+            "submitted_at": (base_dt - timedelta(seconds=i)).isoformat(),
+        }
+        for i in range(500)
+    ]
+    older_order = {
+        "id": "ord-0500-older",
+        "client_order_id": "cid-older",
+        "symbol": "STK00",
+        "side": "buy",
+        "qty": "10",
+        "filled_qty": "10",
+        "filled_avg_price": "100.0",
+        "status": "filled",
+        "submitted_at": (base_dt - timedelta(seconds=600)).isoformat(),
+    }
+    # Include overlapping duplicate of last item on page 1 to verify deduplication
+    page2 = [dict(page1[-1]), older_order]
+    seen_params = []
+
+    class _FakeResp:
+        def __init__(self, payload, status_code=200):
+            self._payload = payload
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, params=None, headers=None, timeout=8):
+        seen_params.append(dict(params or {}))
+        if not params or "until" not in params:
+            return _FakeResp(page1)
+        return _FakeResp(page2)
+
+    monkeypatch.setattr("trading_system.app.broker.alpaca.requests.get", _fake_get)
+    all_orders = adapter.get_all_orders_complete(page_size=500, max_pages=5)
+
+    assert len(seen_params) == 2
+    assert seen_params[0]["direction"] == "desc"
+    assert "until" in seen_params[1]
+    assert len(all_orders) == 501
+    ids = {o["id"] for o in all_orders}
+    assert "ord-0500-older" in ids
+
+
+def test_alpaca_get_all_orders_complete_fails_closed_on_incomplete_or_error(monkeypatch):
+    import pytest
+    from datetime import datetime, timedelta, timezone
+    from trading_system.app.broker.alpaca import AlpacaBrokerAdapter
+    from trading_system.app.common.interfaces import BrokerConnectionError
+
+    adapter = AlpacaBrokerAdapter(api_key="PKTEST", api_secret="SECTEST")
+    monkeypatch.setattr("trading_system.app.broker.alpaca.time.sleep", lambda *_: None)
+    base_dt = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    class _FakeResp:
+        def __init__(self, payload, status_code=200):
+            self._payload = payload
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._payload
+
+    # 1. max_pages exhausted while page is still full -> fail closed
+    def _always_full(url, params=None, headers=None, timeout=8):
+        offset = 0 if "until" not in (params or {}) else 10
+        return _FakeResp([
+            {"id": f"p-{offset + i}", "symbol": "SPY", "side": "buy", "qty": "1", "filled_qty": "0",
+             "status": "canceled", "submitted_at": (base_dt - timedelta(seconds=offset + i)).isoformat()}
+            for i in range(2)
+        ])
+
+    monkeypatch.setattr("trading_system.app.broker.alpaca.requests.get", _always_full)
+    with pytest.raises(BrokerConnectionError, match="exhausted max_pages"):
+        adapter.get_all_orders_complete(page_size=2, max_pages=1)
+
+    # 2. Missing cursor timestamp on full page -> fail closed
+    monkeypatch.setattr(
+        "trading_system.app.broker.alpaca.requests.get",
+        lambda *a, **kw: _FakeResp([
+            {"id": "no-ts-1", "symbol": "SPY", "side": "buy", "qty": "1", "filled_qty": "0", "status": "canceled"},
+            {"id": "no-ts-2", "symbol": "SPY", "side": "buy", "qty": "1", "filled_qty": "0", "status": "canceled"},
+        ]),
+    )
+    with pytest.raises(BrokerConnectionError, match="missing timestamp cursor"):
+        adapter.get_all_orders_complete(page_size=2, max_pages=3)
+
+    # 3. Error on page 2 -> fail closed (must NOT silently return partial page 1)
+    call_count = {"n": 0}
+
+    def _fail_page_2(url, params=None, headers=None, timeout=8):
+        call_count["n"] += 1
+        if "until" not in (params or {}):
+            return _FakeResp([
+                {"id": f"ok-{i}", "symbol": "SPY", "side": "buy", "qty": "1", "filled_qty": "0",
+                 "status": "canceled", "submitted_at": (base_dt - timedelta(seconds=i)).isoformat()}
+                for i in range(2)
+            ])
+        return _FakeResp([], status_code=500)
+
+    monkeypatch.setattr("trading_system.app.broker.alpaca.requests.get", _fail_page_2)
+    with pytest.raises(BrokerConnectionError, match="HTTP 500"):
+        adapter.get_all_orders_complete(page_size=2, max_pages=3)
+
+
+def test_legacy_migration_finds_older_order_past_500_via_pagination(tmp_path, monkeypatch):
+    """End-to-end legacy migration succeeds when required historical order is beyond the first 500 orders."""
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    older_oid = "99999999-9999-9999-9999-999999999999"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        trade_rows=[{
+            "timestamp": "2026-11-01 16:00:00",
+            "session_date": "2026-11-01",
+            "mode": "MOM",
+            "symbol": "STK00",
+            "side": "buy",
+            "quantity": "10",
+            "price_hint": "100.0",
+            "status": "SUBMITTED",
+            "order_id": older_oid,
+        }],
+    )
+
+    class _PaginatingBroker(_MockBroker):
+        def get_all_orders_complete(self, page_size=500, max_pages=20):
+            # Simulate 505 canceled orders + older required order returned across multiple pages
+            orders = [
+                {"id": f"noise-{i}", "client_order_id": f"noise-{i}", "symbol": "SPY", "side": "BUY",
+                 "qty": 1, "filled_qty": 0, "filled_avg_price": 0.0, "status": "CANCELED",
+                 "submitted_at": "2026-12-20T00:00:00Z"}
+                for i in range(505)
+            ]
+            orders.append({
+                "id": older_oid,
+                "client_order_id": "legacy-older-506",
+                "symbol": "STK00",
+                "side": "BUY",
+                "qty": 10,
+                "filled_qty": 10,
+                "filled_avg_price": 100.0,
+                "status": "FILLED",
+                "submitted_at": "2026-11-01T16:00:00Z",
+            })
+            return orders
+
+    broker = _PaginatingBroker(positions={"STK00": 10.0})
+    executor = _MockExecutor(broker)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers,
+        now_utc_override=datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+    )
+    st = mod._load_state()
+    assert st["schema_version"] == 2
+    assert st["migration_status"] == "MIGRATED"
+    assert st["rebalance_baseline_positions"]["STK00"] == 10.0
+    assert st["order_intents"]["legacy-older-506"]["order_id"] == older_oid
+
+
+def test_legacy_migration_fails_closed_on_unpaginated_full_500_page(tmp_path, monkeypatch):
+    """A broker returning a full 500-order page without pagination proof MUST block migration."""
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    oid = "77777777-7777-7777-7777-777777777777"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        trade_rows=[{
+            "timestamp": "2026-12-08 01:57:00",
+            "session_date": "2026-12-08",
+            "mode": "MOM",
+            "symbol": "STK00",
+            "side": "buy",
+            "quantity": "10",
+            "price_hint": "100.0",
+            "status": "SUBMITTED",
+            "order_id": oid,
+        }],
+    )
+    full_page = [
+        {"id": f"unpag-{i}", "client_order_id": f"unpag-{i}", "symbol": "SPY", "side": "BUY",
+         "qty": 1, "filled_qty": 0, "filled_avg_price": 0.0, "status": "CANCELED",
+         "submitted_at": "2026-12-20T00:00:00Z"}
+        for i in range(500)
+    ]
+    broker = _MockBroker(positions={"STK00": 10.0}, recent_orders=full_page)
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="without pagination completeness proof"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert executor.submitted == []
+    assert mod._load_state()["rebalance_baseline_positions"] is None
+
+
 def test_broker_status_query_failure_submits_zero_orders(tmp_path, monkeypatch):
     from datetime import datetime, timezone
     import pytest

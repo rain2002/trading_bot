@@ -149,6 +149,106 @@ class AlpacaBrokerAdapter(BrokerAdapter):
         self._trigger_emergency_alert("Fetch Recent Orders Failed", str(last_err))
         raise BrokerConnectionError(f"Fail-Closed: Unable to fetch recent orders from Alpaca: {last_err}") from last_err
 
+    def get_all_orders_complete(self, page_size: int = 500, max_pages: int = 20) -> List[Dict[str, Any]]:
+        """
+        Fetch complete broker order history via descending `until` cursor pagination.
+        Fails closed (raises BrokerConnectionError) if:
+        - any page request fails or returns a non-list payload,
+        - an order lacks an `id`,
+        - a full page lacks a usable pagination timestamp cursor,
+        - pagination stalls (cursor does not advance or yields zero new unique orders), or
+        - `max_pages` is exhausted before receiving a short page (`len(page) < page_size`).
+        """
+        if not self.api_key or self.api_key == "mock":
+            return []
+        if page_size < 1 or page_size > 500:
+            raise ValueError(f"Invalid page_size={page_size} (must be between 1 and 500).")
+        if max_pages < 1:
+            raise ValueError(f"Invalid max_pages={max_pages} (must be >= 1).")
+
+        deduped: Dict[str, Dict[str, Any]] = {}
+        until_cursor: Optional[str] = None
+        prev_cursor: Optional[str] = None
+
+        for _page_idx in range(max_pages):
+            params: Dict[str, Any] = {
+                "status": "all",
+                "limit": page_size,
+                "direction": "desc",
+            }
+            if until_cursor:
+                params["until"] = until_cursor
+
+            last_err = None
+            page = None
+            for attempt in range(3):
+                try:
+                    response = requests.get(
+                        f"{self.base_url}/v2/orders",
+                        params=params,
+                        headers=self.headers,
+                        timeout=8,
+                    )
+                    response.raise_for_status()
+                    page = response.json()
+                    break
+                except Exception as e:
+                    last_err = e
+                    logger.warning(f"Attempt {attempt+1}/3 failed in get_all_orders_complete: {e}")
+                    time.sleep(0.5 * (attempt + 1))
+
+            if page is None:
+                self._trigger_emergency_alert("Fetch Complete Order History Failed", str(last_err))
+                raise BrokerConnectionError(
+                    f"Fail-Closed: Unable to fetch complete order history from Alpaca: {last_err}"
+                ) from last_err
+
+            if not isinstance(page, list):
+                raise BrokerConnectionError(
+                    f"Fail-Closed: Unexpected orders payload type ({type(page).__name__}); expected list."
+                )
+
+            new_unique = 0
+            page_timestamps: List[str] = []
+            for raw_order in page:
+                if not isinstance(raw_order, dict):
+                    raise BrokerConnectionError("Fail-Closed: Malformed order entry in Alpaca orders page.")
+                oid = str(raw_order.get("id") or "")
+                if not oid:
+                    raise BrokerConnectionError("Fail-Closed: Alpaca order entry missing id.")
+                ts = str(raw_order.get("submitted_at") or raw_order.get("created_at") or "")
+                if ts:
+                    page_timestamps.append(ts)
+                if oid not in deduped:
+                    deduped[oid] = self._normalize_order(raw_order)
+                    new_unique += 1
+
+            # Short page proves the entire broker history window has been exhausted.
+            if len(page) < page_size:
+                return list(deduped.values())
+
+            if new_unique == 0:
+                raise BrokerConnectionError(
+                    "Fail-Closed: Alpaca order history pagination stalled (zero new unique orders on full page)."
+                )
+            if not page_timestamps:
+                raise BrokerConnectionError(
+                    "Fail-Closed: Alpaca order history pagination missing timestamp cursor on full page."
+                )
+
+            next_cursor = min(page_timestamps)
+            if prev_cursor is not None and next_cursor == prev_cursor:
+                raise BrokerConnectionError(
+                    f"Fail-Closed: Alpaca order history pagination cursor did not advance ({next_cursor!r})."
+                )
+            prev_cursor = next_cursor
+            until_cursor = next_cursor
+
+        raise BrokerConnectionError(
+            f"Fail-Closed: Broker order history completeness cannot be proven "
+            f"(exhausted max_pages={max_pages} with page_size={page_size})."
+        )
+
     def cancel_all_orders(self) -> bool:
         """Cancel all open/pending orders on Alpaca to prevent wash trades and duplicate fills."""
         if not self.api_key or self.api_key == "mock":
