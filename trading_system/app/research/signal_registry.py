@@ -301,13 +301,54 @@ class VerifiedJWTClaims:
     expires_at: datetime
 
 
+class CachingJWKSProvider:
+    """
+    Concrete JWKS provider with bounded TTL caching, rotation-triggered refresh,
+    and strict fail-closed behavior on stale cache or provider outage.
+    """
+
+    def __init__(self, fetcher: Any, ttl_seconds: float = 300.0):
+        if not callable(fetcher):
+            raise ValueError("FAIL_CLOSED: JWKS fetcher must be callable.")
+        if isinstance(ttl_seconds, bool) or not math.isfinite(float(ttl_seconds)) or not (0.0 < float(ttl_seconds) <= 3600.0):
+            raise ValueError(f"FAIL_CLOSED: ttl_seconds must be in (0, 3600], got {ttl_seconds!r}.")
+        self._fetcher = fetcher
+        self._ttl_seconds = float(ttl_seconds)
+        self._cached_jwks: Optional[Dict[str, Any]] = None
+        self._fetched_at: Optional[datetime] = None
+
+    def get_jwks(self, force_refresh: bool = False, as_of: Optional[datetime] = None) -> Dict[str, Any]:
+        now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
+        cache_valid = (
+            not force_refresh
+            and self._cached_jwks is not None
+            and self._fetched_at is not None
+            and 0.0 <= (now - self._fetched_at).total_seconds() < self._ttl_seconds
+        )
+        if cache_valid:
+            return self._cached_jwks  # type: ignore[return-value]
+        try:
+            fresh = self._fetcher()
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: JWKS provider outage: {exc}") from exc
+        if not isinstance(fresh, dict) or not isinstance(fresh.get("keys"), list):
+            raise PermissionError("FAIL_CLOSED: JWKS provider returned invalid payload.")
+        self._cached_jwks = fresh
+        self._fetched_at = now
+        return fresh
+
+    def __call__(self) -> Dict[str, Any]:
+        return self.get_jwks(force_refresh=False)
+
+
 class OIDCJWTVerifier:
     """
     Genuine asymmetric OIDC/JWT verification boundary using JWKS public keys (RS256 / ES256).
     - Accepts ONLY compact externally issued JWT strings (never caller-constructed objects).
-    - Rejects `none`, HMAC/symmetric algorithms, alg/kty mismatches, unknown/missing `kid`,
-      missing/expired/not-yet-valid claims, missing `sub`, and missing MFA `amr`/`acr`.
-    - Zero symmetric HMAC fallback.
+    - Rejects `none`, HMAC/symmetric algorithms, token-type confusion, JWK metadata mismatches
+      (`use`, `key_ops`, `alg`, `kty`, `crv`), unknown/missing/ambiguous `kid`, invalid clock skew,
+      expired/not-yet-valid/future-issued claims, missing `sub`, and insufficient MFA assurance.
+    - Deterministic `as_of` time validation when supplied.
     """
 
     def __init__(
@@ -318,26 +359,51 @@ class OIDCJWTVerifier:
         allowed_algorithms: Tuple[str, ...] = ("RS256", "ES256"),
         required_amr: Optional[Set[str]] = None,
         required_acr: Optional[Set[str]] = None,
+        allowed_token_types: Tuple[str, ...] = ("JWT", "AT+JWT"),
         leeway_seconds: int = 30,
     ):
         if not trusted_issuer or not str(trusted_issuer).strip():
             raise ValueError("FAIL_CLOSED: trusted_issuer must be non-empty.")
         if not expected_audience or not str(expected_audience).strip():
             raise ValueError("FAIL_CLOSED: expected_audience must be non-empty.")
-        if not callable(jwks_provider):
-            raise ValueError("FAIL_CLOSED: jwks_provider must be callable.")
+        if not callable(jwks_provider) and not isinstance(jwks_provider, CachingJWKSProvider):
+            raise ValueError("FAIL_CLOSED: jwks_provider must be callable or CachingJWKSProvider.")
         algs = {str(a).strip().upper() for a in allowed_algorithms}
         if not algs or not algs.issubset(ALLOWED_JWT_ALGORITHMS):
             raise ValueError(
                 f"FAIL_CLOSED: Only asymmetric algorithms {sorted(ALLOWED_JWT_ALGORITHMS)} permitted (got {sorted(algs)})."
             )
+        if isinstance(leeway_seconds, bool) or not isinstance(leeway_seconds, int) or not (0 <= leeway_seconds <= 120):
+            raise ValueError(f"FAIL_CLOSED: leeway_seconds must be an int in [0, 120], got {leeway_seconds!r}.")
         self.trusted_issuer = str(trusted_issuer).strip()
         self.expected_audience = str(expected_audience).strip()
         self._jwks_provider = jwks_provider
         self.allowed_algorithms = tuple(sorted(algs))
         self.required_amr = {str(m).strip().lower() for m in (required_amr or DEFAULT_MFA_AMR)}
         self.required_acr = {str(a).strip() for a in required_acr} if required_acr else None
-        self.leeway_seconds = int(leeway_seconds)
+        self.allowed_token_types = {str(t).strip().upper() for t in allowed_token_types}
+        self.leeway_seconds = leeway_seconds
+
+    def _fetch_jwk_for_kid(self, kid: str, as_of: Optional[datetime]) -> Dict[str, Any]:
+        def _load(force: bool) -> Dict[str, Any]:
+            if isinstance(self._jwks_provider, CachingJWKSProvider):
+                return self._jwks_provider.get_jwks(force_refresh=force, as_of=as_of)
+            try:
+                return self._jwks_provider()
+            except Exception as exc:
+                raise PermissionError(f"FAIL_CLOSED: JWKS provider unavailable: {exc}") from exc
+
+        jwks = _load(force=False)
+        if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+            raise PermissionError("FAIL_CLOSED: Invalid JWKS payload.")
+        matches = [k for k in jwks["keys"] if isinstance(k, dict) and str(k.get("kid") or "").strip() == kid]
+        if not matches and isinstance(self._jwks_provider, CachingJWKSProvider):
+            # Safe key-rotation retry once on unknown kid
+            jwks = _load(force=True)
+            matches = [k for k in jwks["keys"] if isinstance(k, dict) and str(k.get("kid") or "").strip() == kid]
+        if len(matches) != 1:
+            raise PermissionError(f"FAIL_CLOSED: Unknown or ambiguous JWKS key id {kid!r}.")
+        return matches[0]
 
     def verify_jwt(self, compact_jwt: str, as_of: Optional[datetime] = None) -> VerifiedJWTClaims:
         if not isinstance(compact_jwt, str) or compact_jwt.count(".") != 2:
@@ -354,6 +420,10 @@ class OIDCJWTVerifier:
         except Exception as exc:
             raise PermissionError(f"FAIL_CLOSED: Invalid JWT header: {exc}") from exc
 
+        typ = header.get("typ")
+        if typ is not None and str(typ).strip().upper() not in self.allowed_token_types:
+            raise PermissionError(f"FAIL_CLOSED: Disallowed JWT token type typ={typ!r}.")
+
         alg = str(header.get("alg") or "").strip().upper()
         if alg not in self.allowed_algorithms:
             raise PermissionError(f"FAIL_CLOSED: Unsupported or disallowed JWT alg={alg!r}.")
@@ -362,19 +432,18 @@ class OIDCJWTVerifier:
         if not kid:
             raise PermissionError("FAIL_CLOSED: JWT header missing required 'kid'.")
 
-        try:
-            jwks = self._jwks_provider()
-        except Exception as exc:
-            raise PermissionError(f"FAIL_CLOSED: JWKS provider unavailable: {exc}") from exc
-        if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
-            raise PermissionError("FAIL_CLOSED: Invalid JWKS payload.")
+        jwk = self._fetch_jwk_for_kid(kid, as_of=as_of)
+        jwk_use = jwk.get("use")
+        if jwk_use is not None and str(jwk_use).strip().lower() != "sig":
+            raise PermissionError(f"FAIL_CLOSED: Invalid JWK use={jwk_use!r} (expected 'sig').")
+        jwk_ops = jwk.get("key_ops")
+        if jwk_ops is not None and (not isinstance(jwk_ops, list) or "verify" not in [str(o).lower() for o in jwk_ops]):
+            raise PermissionError(f"FAIL_CLOSED: Invalid JWK key_ops={jwk_ops!r} (must include 'verify').")
+        jwk_alg = jwk.get("alg")
+        if jwk_alg is not None and str(jwk_alg).strip().upper() != alg:
+            raise PermissionError(f"FAIL_CLOSED: JWK alg={jwk_alg!r} does not match JWT header alg={alg!r}.")
 
-        matching_keys = [k for k in jwks["keys"] if isinstance(k, dict) and str(k.get("kid") or "").strip() == kid]
-        if len(matching_keys) != 1:
-            raise PermissionError(f"FAIL_CLOSED: Unknown or ambiguous JWKS key id {kid!r}.")
-        jwk = matching_keys[0]
         kty = str(jwk.get("kty") or "").strip().upper()
-
         if alg == "RS256":
             if kty != "RSA":
                 raise PermissionError(f"FAIL_CLOSED: JWT alg/kty mismatch (alg=RS256, kty={kty!r}).")
@@ -386,6 +455,7 @@ class OIDCJWTVerifier:
         else:
             raise PermissionError(f"FAIL_CLOSED: Disallowed JWT algorithm {alg!r}.")
 
+        deterministic = as_of is not None
         try:
             claims = jwt.decode(
                 compact_jwt,
@@ -397,9 +467,9 @@ class OIDCJWTVerifier:
                 options={
                     "require": ["iss", "aud", "sub", "exp", "iat", "nbf"],
                     "verify_signature": True,
-                    "verify_exp": True,
-                    "verify_iat": True,
-                    "verify_nbf": True,
+                    "verify_exp": not deterministic,
+                    "verify_iat": not deterministic,
+                    "verify_nbf": not deterministic,
                     "verify_iss": True,
                     "verify_aud": True,
                 },
@@ -411,19 +481,23 @@ class OIDCJWTVerifier:
         if not sub:
             raise PermissionError("FAIL_CLOSED: JWT missing required non-empty 'sub' claim.")
 
-        if as_of is not None:
+        if deterministic:
             now_ts = _normalize_utc_timestamp(as_of, "as_of").timestamp()
-            if float(claims["exp"]) <= now_ts - self.leeway_seconds:
-                raise PermissionError("FAIL_CLOSED: JWT expired relative to as_of.")
+            if float(claims["iat"]) > now_ts + self.leeway_seconds:
+                raise PermissionError("FAIL_CLOSED: JWT issued in the future relative to as_of.")
             if float(claims["nbf"]) > now_ts + self.leeway_seconds:
                 raise PermissionError("FAIL_CLOSED: JWT not yet valid relative to as_of.")
+            if float(claims["exp"]) <= now_ts - self.leeway_seconds:
+                raise PermissionError("FAIL_CLOSED: JWT expired relative to as_of.")
 
         raw_amr = claims.get("amr")
         if not isinstance(raw_amr, list) or not raw_amr:
             raise PermissionError("FAIL_CLOSED: JWT missing required MFA 'amr' claim.")
         amr_norm = tuple(str(x).strip().lower() for x in raw_amr if str(x).strip())
-        if not any(m in self.required_amr for m in amr_norm):
-            raise PermissionError(f"FAIL_CLOSED: JWT 'amr'={list(amr_norm)} lacks acceptable MFA strength.")
+        # Provider-specific MFA assurance: require a strong MFA claim (never single-factor 'pwd'/'sms')
+        has_strong_mfa = any(m in self.required_amr for m in amr_norm)
+        if not has_strong_mfa or amr_norm in (("pwd",), ("sms",)):
+            raise PermissionError(f"FAIL_CLOSED: JWT 'amr'={list(amr_norm)} lacks acceptable MFA assurance.")
 
         acr = str(claims["acr"]).strip() if claims.get("acr") is not None else None
         if self.required_acr is not None and (acr is None or acr not in self.required_acr):
@@ -445,25 +519,92 @@ class OIDCJWTVerifier:
         return self.verify_jwt(compact_jwt, as_of=as_of).subject
 
 
+class ApprovalSigningProvider:
+    """
+    Narrowly scoped interface for an external KMS / HSM / remote signing boundary.
+    The research process MUST NOT possess the privileged approval-signing key;
+    implementations call an out-of-process KMS or approval service and fail closed
+    whenever the service is unavailable or unconfigured.
+    """
+
+    def sign(self, payload: bytes) -> str:
+        raise PermissionError(
+            "FAIL_CLOSED: External ApprovalSigningProvider is not configured (KMS/HSM endpoint required)."
+        )
+
+
+class ExternalApprovalServiceClient:
+    """
+    Fail-closed client contract for an out-of-process approval service.
+    Does NOT simulate an independent service in-process; callers must inject a
+    real transport/KMS-backed implementation at deployment time.
+    """
+
+    def __init__(self, endpoint_url: Optional[str] = None, transport: Any = None):
+        self.endpoint_url = str(endpoint_url).strip() if endpoint_url else None
+        self._transport = transport
+
+    def request_approval(
+        self,
+        approver_jwt: str,
+        requester_id: str,
+        signal_id: str,
+        version: str,
+        target_stage: str,
+        ttl_seconds: int = 900,
+        as_of: Optional[datetime] = None,
+    ) -> ApprovalToken:
+        if not self.endpoint_url or self._transport is None:
+            raise PermissionError(
+                "FAIL_CLOSED: External approval service unavailable or not configured."
+            )
+        try:
+            token = self._transport(
+                endpoint_url=self.endpoint_url,
+                approver_jwt=approver_jwt,
+                requester_id=requester_id,
+                signal_id=signal_id,
+                version=version,
+                target_stage=target_stage,
+                ttl_seconds=ttl_seconds,
+                as_of=as_of,
+            )
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: External approval service error: {exc}") from exc
+        if not isinstance(token, ApprovalToken):
+            raise PermissionError("FAIL_CLOSED: External approval service returned invalid token payload.")
+        return token
+
+
 class SignalApprovalIssuer:
     """
-    Separate trusted issuance boundary that mints HMAC-SHA256 signed, single-use,
-    scoped ApprovalTokens. Requires a verified AuthenticatedIdentity from the IdP
-    (never accepts a bare approver_id string).
+    Approval issuance boundary that mints signed, single-use, scoped ApprovalTokens.
+    Requires a verified OIDC/JWT identity and either an external ApprovalSigningProvider
+    (preferred KMS boundary so this process never holds the signing key) or an explicit
+    in-memory key reserved strictly for isolated unit tests.
     """
 
     def __init__(
         self,
         issuer_id: str,
-        secret_key: bytes,
+        secret_key: Optional[bytes] = None,
         identity_verifier: Optional[OIDCJWTVerifier] = None,
+        signing_provider: Optional[ApprovalSigningProvider] = None,
     ):
         if not issuer_id or not str(issuer_id).strip():
             raise ValueError("FAIL_CLOSED: issuer_id must be non-empty.")
-        if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) < 32:
-            raise ValueError("FAIL_CLOSED: secret_key must be at least 32 bytes.")
+        if signing_provider is None:
+            if secret_key is None or not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) < 32:
+                raise ValueError(
+                    "FAIL_CLOSED: Provide an external signing_provider (preferred) or a test-only secret_key >= 32 bytes."
+                )
+            self._secret_key: Optional[bytes] = bytes(secret_key)
+        else:
+            if secret_key is not None:
+                raise ValueError("FAIL_CLOSED: Do not pass both secret_key and external signing_provider.")
+            self._secret_key = None
         self.issuer_id = str(issuer_id).strip()
-        self._secret_key = bytes(secret_key)
+        self._signing_provider = signing_provider
         self._identity_verifier = identity_verifier
 
     def issue(
@@ -488,7 +629,18 @@ class SignalApprovalIssuer:
         issued_iso = now.isoformat()
         expires_iso = exp.isoformat()
         payload = _token_signing_payload(tid, self.issuer_id, verified_approver, requester_id, scope, issued_iso, expires_iso)
-        sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
+        if self._signing_provider is not None:
+            try:
+                sig = self._signing_provider.sign(payload)
+            except PermissionError:
+                raise
+            except Exception as exc:
+                raise PermissionError(f"FAIL_CLOSED: Signing provider unavailable: {exc}") from exc
+            if not isinstance(sig, str) or not sig.strip():
+                raise PermissionError("FAIL_CLOSED: Signing provider returned empty signature.")
+        else:
+            assert self._secret_key is not None
+            sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
         return ApprovalToken(
             token_id=tid,
             issuer=self.issuer_id,

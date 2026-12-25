@@ -14,6 +14,9 @@ from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from trading_system.app.research.signal_registry import (
     CURRENT_SCHEMA_VERSION,
+    ApprovalSigningProvider,
+    CachingJWKSProvider,
+    ExternalApprovalServiceClient,
     OIDCJWTVerifier,
     SignalApprovalIssuer,
     SignalAuthorizationPolicy,
@@ -138,8 +141,13 @@ def test_oidc_jwt_asymmetric_verification_rotation_and_adversarial_matrix(tmp_pa
     )
     with pytest.raises(PermissionError, match="Unsupported or disallowed JWT alg"):
         verifier.verify_jwt(hs_tok)
-    with pytest.raises(PermissionError, match="alg/kty mismatch"):
+    with pytest.raises(PermissionError, match="JWK alg='RS256' does not match JWT header alg='ES256'"):
         verifier.verify_jwt(_sign_test_jwt(ec_priv, "rsa-k1", alg="ES256"))
+    # Also verify alg/kty mismatch when JWK omits alg metadata
+    rsa_no_alg = {k: v for k, v in rsa_jwk1.items() if k != "alg"}
+    v_no_alg = OIDCJWTVerifier("https://idp.example.test", "signal-registry", lambda: {"keys": [rsa_no_alg]})
+    with pytest.raises(PermissionError, match="alg/kty mismatch"):
+        v_no_alg.verify_jwt(_sign_test_jwt(ec_priv, "rsa-k1", alg="ES256"))
 
     # 6. Invalid issuer, audience, expired, not-yet-valid, missing sub, missing MFA, malformed, forged object
     with pytest.raises(PermissionError, match="JWT verification failed"):
@@ -328,3 +336,155 @@ def test_positional_label_rejection_and_fingerprint_sanity():
     assert resolve_annualization_factor("monthly") == 12.0
     with pytest.raises(ValueError, match="Unsupported or ambiguous"):
         resolve_annualization_factor("1m")
+
+
+def test_caching_jwks_provider_rotation_outage_and_jwk_metadata_hardening():
+    rsa_priv1, rsa_jwk1 = _gen_rsa_pair("rsa-k1")
+    rsa_priv2, rsa_jwk2 = _gen_rsa_pair("rsa-k2")
+    t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    state = {"keys": [rsa_jwk1], "calls": 0, "fail": False}
+
+    def _fetcher():
+        state["calls"] += 1
+        if state["fail"]:
+            raise RuntimeError("upstream 503")
+        return {"keys": list(state["keys"])}
+
+    # Invalid TTL rejected
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        CachingJWKSProvider(_fetcher, ttl_seconds=0)
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        CachingJWKSProvider(_fetcher, ttl_seconds=9999)
+
+    provider = CachingJWKSProvider(_fetcher, ttl_seconds=300.0)
+    verifier = OIDCJWTVerifier(
+        trusted_issuer="https://idp.example.test",
+        expected_audience="signal-registry",
+        jwks_provider=provider,
+        allowed_algorithms=("RS256",),
+        leeway_seconds=30,
+    )
+
+    def _signed(priv, kid, typ="JWT", iat_s=0, nbf_s=0, exp_s=600, amr=None):
+        claims = {
+            "iss": "https://idp.example.test",
+            "aud": "signal-registry",
+            "sub": "rain2002",
+            "iat": int((t0 + timedelta(seconds=iat_s)).timestamp()),
+            "nbf": int((t0 + timedelta(seconds=nbf_s)).timestamp()),
+            "exp": int((t0 + timedelta(seconds=exp_s)).timestamp()),
+            "amr": ["pwd", "mfa"] if amr is None else amr,
+        }
+        headers = {"kid": kid}
+        if typ is not None:
+            headers["typ"] = typ
+        return jwt.encode(claims, priv, algorithm="RS256", headers=headers)
+
+    # 1. TTL caching: two verifications within TTL cause only 1 fetch
+    assert verifier.verify(_signed(rsa_priv1, "rsa-k1"), as_of=t0) == "rain2002"
+    assert verifier.verify(_signed(rsa_priv1, "rsa-k1", typ="AT+JWT"), as_of=t0 + timedelta(seconds=60)) == "rain2002"
+    assert state["calls"] == 1
+
+    # 2. Rotation-triggered refresh on unknown kid
+    state["keys"] = [rsa_jwk2]
+    assert verifier.verify(_signed(rsa_priv2, "rsa-k2"), as_of=t0 + timedelta(seconds=65)) == "rain2002"
+    assert state["calls"] == 2
+
+    # 3. Provider outage after TTL expires fails closed
+    state["fail"] = True
+    with pytest.raises(PermissionError, match="JWKS provider outage"):
+        verifier.verify(_signed(rsa_priv2, "rsa-k2"), as_of=t0 + timedelta(seconds=400))
+
+    # 4. Token-type confusion rejected
+    state["fail"] = False
+    for bad_typ in ("refresh", "id+jwt"):
+        with pytest.raises(PermissionError, match="Disallowed JWT token type"):
+            verifier.verify(_signed(rsa_priv2, "rsa-k2", typ=bad_typ), as_of=t0 + timedelta(seconds=410))
+
+    # 5. Deterministic as_of time checks (expired, not-yet-valid, future-issued)
+    with pytest.raises(PermissionError, match="expired"):
+        verifier.verify(_signed(rsa_priv2, "rsa-k2", exp_s=100), as_of=t0 + timedelta(seconds=410))
+    with pytest.raises(PermissionError, match="not yet valid"):
+        verifier.verify(_signed(rsa_priv2, "rsa-k2", nbf_s=600, exp_s=900), as_of=t0 + timedelta(seconds=410))
+    with pytest.raises(PermissionError, match="future"):
+        verifier.verify(_signed(rsa_priv2, "rsa-k2", iat_s=600, exp_s=900), as_of=t0 + timedelta(seconds=410))
+
+    # 6. Single-factor AMR rejected
+    for weak_amr in (["pwd"], ["sms"]):
+        with pytest.raises(PermissionError, match="MFA"):
+            verifier.verify(_signed(rsa_priv2, "rsa-k2", amr=weak_amr), as_of=t0 + timedelta(seconds=100))
+
+    # 7. Invalid leeway_seconds rejected
+    for bad_leeway in (-1, 999, True):
+        with pytest.raises(ValueError, match="leeway_seconds"):
+            OIDCJWTVerifier("https://idp.example.test", "signal-registry", provider, leeway_seconds=bad_leeway)
+
+    # 8. JWK metadata mismatches (use, key_ops, alg) rejected
+    for label, patch in [
+        ("use", {"use": "enc"}),
+        ("key_ops", {"key_ops": ["sign"]}),
+        ("alg", {"alg": "ES256"}),
+    ]:
+        bad_jwk = dict(rsa_jwk2)
+        bad_jwk.update(patch)
+        v_bad = OIDCJWTVerifier("https://idp.example.test", "signal-registry", lambda j=bad_jwk: {"keys": [j]})
+        with pytest.raises(PermissionError, match=f"JWK {label}"):
+            v_bad.verify(_signed(rsa_priv2, "rsa-k2"), as_of=t0 + timedelta(seconds=100))
+
+
+def test_external_approval_service_and_signing_provider_fail_closed():
+    rsa_priv, rsa_jwk = _gen_rsa_pair("rsa-k1")
+    verifier = OIDCJWTVerifier("https://idp.example.test", "signal-registry", lambda: {"keys": [rsa_jwk]})
+    approver_jwt = _sign_test_jwt(rsa_priv, "rsa-k1", sub="rain2002")
+
+    # 1. Default unconfigured external service client fails closed
+    client = ExternalApprovalServiceClient()
+    with pytest.raises(PermissionError, match="unavailable or not configured"):
+        client.request_approval(approver_jwt, "researcher", "SIG-1", "1.0.0", "validated")
+
+    # 2. Outage / invalid response from external transport fails closed
+    def _down(**_kwargs):
+        raise ConnectionError("KMS timeout")
+
+    with pytest.raises(PermissionError, match="External approval service error"):
+        ExternalApprovalServiceClient("https://kms.internal/approve", transport=_down).request_approval(
+            approver_jwt, "researcher", "SIG-1", "1.0.0", "validated"
+        )
+
+    with pytest.raises(PermissionError, match="invalid token payload"):
+        ExternalApprovalServiceClient("https://kms.internal/approve", transport=lambda **_k: {"ok": True}).request_approval(
+            approver_jwt, "researcher", "SIG-1", "1.0.0", "validated"
+        )
+
+    # 3. Default unconfigured ApprovalSigningProvider fails closed inside SignalApprovalIssuer
+    issuer_unconf = SignalApprovalIssuer("rain-approval-svc", identity_verifier=verifier, signing_provider=ApprovalSigningProvider())
+    with pytest.raises(PermissionError, match="External ApprovalSigningProvider is not configured"):
+        issuer_unconf.issue(approver_jwt, "researcher", "SIG-1", "1.0.0", "validated")
+
+    # 4. Passing both secret_key and external signing_provider rejected
+    with pytest.raises(ValueError, match="Do not pass both"):
+        SignalApprovalIssuer(
+            "rain-approval-svc",
+            secret_key=secrets.token_bytes(32),
+            identity_verifier=verifier,
+            signing_provider=ApprovalSigningProvider(),
+        )
+
+    # 5. Delegated external signing provider works without issuer holding raw secret key
+    import hashlib
+    import hmac
+
+    kms_key = secrets.token_bytes(32)
+
+    class _FakeKMS(ApprovalSigningProvider):
+        def sign(self, payload: bytes) -> str:
+            return hmac.new(kms_key, payload, hashlib.sha256).hexdigest()
+
+    issuer_kms = SignalApprovalIssuer("rain-approval-svc", identity_verifier=verifier, signing_provider=_FakeKMS())
+    tok = issuer_kms.issue(approver_jwt, "researcher", "SIG-1", "1.0.0", "validated")
+    policy = SignalAuthorizationPolicy(
+        trusted_issuer="rain-approval-svc",
+        secret_key=kms_key,
+        approvers={"rain2002": {"validated"}},
+    )
+    policy.verify_token(tok, "SIG-1", "1.0.0", "validated", requested_by="researcher")
