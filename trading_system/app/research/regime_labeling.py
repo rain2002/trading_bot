@@ -267,6 +267,8 @@ def build_forward_regime_labels(
         )
 
     df = pd.DataFrame(rows)
+    df.attrs["effective_vol_cutoffs"] = (float(v_low), float(v_high))
+    df.attrs["vol_mode"] = cfg.vol_mode
     return df, dropped
 
 
@@ -294,22 +296,46 @@ def build_regime_label_manifest(
         raise ValueError(
             f"FAIL_CLOSED: Unsupported price_adjustment_method={price_adjustment_method!r}."
         )
-    if config.vol_mode == "train_quantile":
-        if effective_vol_cutoffs is None:
-            raise ValueError(
-                "FAIL_CLOSED: effective_vol_cutoffs must be provided when config.vol_mode == 'train_quantile'."
-            )
-    if effective_vol_cutoffs is not None:
-        if len(effective_vol_cutoffs) != 2:
-            raise ValueError(f"FAIL_CLOSED: effective_vol_cutoffs must be a 2-tuple, got {effective_vol_cutoffs!r}.")
-        eff_low, eff_high = float(effective_vol_cutoffs[0]), float(effective_vol_cutoffs[1])
-        if not (math.isfinite(eff_low) and math.isfinite(eff_high) and 0.0 < eff_low < eff_high):
-            raise ValueError(
-                f"FAIL_CLOSED: Invalid effective_vol_cutoffs={effective_vol_cutoffs!r} (require 0 < low < high)."
-            )
-        cutoffs_payload: Optional[List[str]] = [format(eff_low, ".17g"), format(eff_high, ".17g")]
+    auth_raw = labels_df.attrs.get("effective_vol_cutoffs") if hasattr(labels_df, "attrs") else None
+    auth_mode = labels_df.attrs.get("vol_mode") if hasattr(labels_df, "attrs") else None
+    if auth_mode is not None and str(auth_mode) != str(config.vol_mode):
+        raise ValueError(
+            f"FAIL_CLOSED: Manifest config.vol_mode={config.vol_mode!r} disagrees with "
+            f"labels_df vol_mode={auth_mode!r}."
+        )
+
+    def _validate_cutoff_pair(pair: Any, label: str) -> Tuple[float, float]:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError(f"FAIL_CLOSED: {label} must be a 2-tuple, got {pair!r}.")
+        lo, hi = float(pair[0]), float(pair[1])
+        if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo < hi):
+            raise ValueError(f"FAIL_CLOSED: Invalid {label}={pair!r} (require 0 < low < high).")
+        return lo, hi
+
+    if auth_raw is not None:
+        auth_low, auth_high = _validate_cutoff_pair(auth_raw, "labels_df effective_vol_cutoffs")
+        if effective_vol_cutoffs is not None:
+            eff_low, eff_high = _validate_cutoff_pair(effective_vol_cutoffs, "effective_vol_cutoffs")
+            if eff_low != auth_low or eff_high != auth_high:
+                raise ValueError(
+                    "FAIL_CLOSED: Supplied effective_vol_cutoffs "
+                    f"({eff_low!r}, {eff_high!r}) disagrees with authoritative cutoffs used to "
+                    f"generate labels_df ({auth_low!r}, {auth_high!r})."
+                )
+        final_low, final_high = auth_low, auth_high
     else:
-        cutoffs_payload = [format(float(config.vol_low), ".17g"), format(float(config.vol_high), ".17g")]
+        if config.vol_mode == "train_quantile":
+            if effective_vol_cutoffs is None:
+                raise ValueError(
+                    "FAIL_CLOSED: effective_vol_cutoffs must be provided when config.vol_mode == 'train_quantile' "
+                    "and labels_df lacks authoritative cutoffs metadata."
+                )
+        if effective_vol_cutoffs is not None:
+            final_low, final_high = _validate_cutoff_pair(effective_vol_cutoffs, "effective_vol_cutoffs")
+        else:
+            final_low, final_high = float(config.vol_low), float(config.vol_high)
+
+    cutoffs_payload: List[str] = [format(final_low, ".17g"), format(final_high, ".17g")]
 
     px = _validate_price_series(prices, "prices")
     ret_ts = _normalize_utc_timestamp(retrieval_timestamp_utc, "retrieval_timestamp_utc")

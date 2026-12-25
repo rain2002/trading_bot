@@ -265,13 +265,15 @@ def test_d1_to_d6_adversarial_regressions():
     rng = np.random.default_rng(23)
     px = _make_utc_prices(100.0 * np.cumprod(1.0 + rng.normal(0.0002, 0.015, size=180)))
 
-    # D1: Effective vol cutoffs required for train_quantile and hashed into manifest
+    # D1: Effective vol cutoffs required for train_quantile when metadata absent and hashed into manifest
     cfg_q = RegimeLabelConfig(horizon_days=20, vol_mode="train_quantile")
     df_q1, dr_q1 = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.10, 0.20))
     df_q2, dr_q2 = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.15, 0.30))
+    df_q1_no_meta = df_q1.copy()
+    df_q1_no_meta.attrs.clear()
     with pytest.raises(ValueError, match="effective_vol_cutoffs must be provided"):
         build_regime_label_manifest(
-            px, df_q1, dr_q1, symbol="SPY", market="US", exchange_calendar="XNYS",
+            px, df_q1_no_meta, dr_q1, symbol="SPY", market="US", exchange_calendar="XNYS",
             provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
             price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
         )
@@ -501,22 +503,61 @@ def test_source_review_findings_1_to_5():
     with pytest.raises(ValueError, match="horizon_days"):
         compute_all_phase_non_overlapping_diagnostics(np.full(10, 0.2), np.full(10, 0.4), horizon_days=1)
 
-    # Finding 4: Manifest stores full-precision effective_vol_cutoffs (no 10-decimal rounding)
-    df_q, dr_q = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.123456789012, 0.234567890123))
+    # Finding 4: Manifest derives authoritative cutoffs from labels_df & rejects disagreement
+    df_qa, dr_qa = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.123456789012, 0.234567890123))
+    df_qb, dr_qb = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.123456789013, 0.234567890123))
     m_a = build_regime_label_manifest(
-        px, df_q, dr_q, symbol="SPY", market="US", exchange_calendar="XNYS",
+        px, df_qa, dr_qa, symbol="SPY", market="US", exchange_calendar="XNYS",
         provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
         price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
         effective_vol_cutoffs=(0.123456789012, 0.234567890123),
     )
     m_b = build_regime_label_manifest(
-        px, df_q, dr_q, symbol="SPY", market="US", exchange_calendar="XNYS",
+        px, df_qb, dr_qb, symbol="SPY", market="US", exchange_calendar="XNYS",
         provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
         price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
         effective_vol_cutoffs=(0.123456789013, 0.234567890123),
     )
     assert m_a["effective_vol_cutoffs"] != m_b["effective_vol_cutoffs"]
     assert m_a["manifest_sha256"] != m_b["manifest_sha256"]
+    # Deriving cutoffs automatically from labels_df.attrs produces identical manifest
+    m_a_auto = build_regime_label_manifest(
+        px, df_qa, dr_qa, symbol="SPY", market="US", exchange_calendar="XNYS",
+        provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+        price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
+    )
+    assert m_a_auto["manifest_sha256"] == m_a["manifest_sha256"]
+    # Mismatched effective_vol_cutoffs rejected (fail closed)
+    with pytest.raises(ValueError, match="disagrees with authoritative cutoffs"):
+        build_regime_label_manifest(
+            px, df_qa, dr_qa, symbol="SPY", market="US", exchange_calendar="XNYS",
+            provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+            price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
+            effective_vol_cutoffs=(0.10, 0.20),
+        )
+    # Fixed mode: mismatched override also rejected; matching/omitted accepted
+    cfg_f = RegimeLabelConfig(horizon_days=20, vol_mode="fixed")
+    df_f, dr_f = build_forward_regime_labels(px, holdout, cfg_f)
+    m_f = build_regime_label_manifest(
+        px, df_f, dr_f, symbol="SPY", market="US", exchange_calendar="XNYS",
+        provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+        price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_f,
+    )
+    assert m_f["effective_vol_cutoffs"] == [format(0.14, ".17g"), format(0.22, ".17g")]
+    with pytest.raises(ValueError, match="disagrees with authoritative cutoffs"):
+        build_regime_label_manifest(
+            px, df_f, dr_f, symbol="SPY", market="US", exchange_calendar="XNYS",
+            provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+            price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_f,
+            effective_vol_cutoffs=(0.10, 0.25),
+        )
+    # Mismatched vol_mode between labels_df and config rejected
+    with pytest.raises(ValueError, match="vol_mode.*disagrees"):
+        build_regime_label_manifest(
+            px, df_qa, dr_qa, symbol="SPY", market="US", exchange_calendar="XNYS",
+            provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+            price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_f,
+        )
 
     # Finding 5: Baseline alpha, class, and min_state_count validation
     with pytest.raises(ValueError, match="alpha must be finite and > 0"):
