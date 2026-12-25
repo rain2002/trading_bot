@@ -298,7 +298,13 @@ def build_regime_label_manifest(
         )
     auth_raw = labels_df.attrs.get("effective_vol_cutoffs") if hasattr(labels_df, "attrs") else None
     auth_mode = labels_df.attrs.get("vol_mode") if hasattr(labels_df, "attrs") else None
-    if auth_mode is not None and str(auth_mode) != str(config.vol_mode):
+    if auth_raw is None or auth_mode is None:
+        raise ValueError(
+            "FAIL_CLOSED: labels_df missing authoritative generation metadata "
+            "('effective_vol_cutoffs' and 'vol_mode' attrs are required; caller-supplied "
+            "cutoffs are never accepted as a substitute)."
+        )
+    if str(auth_mode) != str(config.vol_mode):
         raise ValueError(
             f"FAIL_CLOSED: Manifest config.vol_mode={config.vol_mode!r} disagrees with "
             f"labels_df vol_mode={auth_mode!r}."
@@ -312,29 +318,16 @@ def build_regime_label_manifest(
             raise ValueError(f"FAIL_CLOSED: Invalid {label}={pair!r} (require 0 < low < high).")
         return lo, hi
 
-    if auth_raw is not None:
-        auth_low, auth_high = _validate_cutoff_pair(auth_raw, "labels_df effective_vol_cutoffs")
-        if effective_vol_cutoffs is not None:
-            eff_low, eff_high = _validate_cutoff_pair(effective_vol_cutoffs, "effective_vol_cutoffs")
-            if eff_low != auth_low or eff_high != auth_high:
-                raise ValueError(
-                    "FAIL_CLOSED: Supplied effective_vol_cutoffs "
-                    f"({eff_low!r}, {eff_high!r}) disagrees with authoritative cutoffs used to "
-                    f"generate labels_df ({auth_low!r}, {auth_high!r})."
-                )
-        final_low, final_high = auth_low, auth_high
-    else:
-        if config.vol_mode == "train_quantile":
-            if effective_vol_cutoffs is None:
-                raise ValueError(
-                    "FAIL_CLOSED: effective_vol_cutoffs must be provided when config.vol_mode == 'train_quantile' "
-                    "and labels_df lacks authoritative cutoffs metadata."
-                )
-        if effective_vol_cutoffs is not None:
-            final_low, final_high = _validate_cutoff_pair(effective_vol_cutoffs, "effective_vol_cutoffs")
-        else:
-            final_low, final_high = float(config.vol_low), float(config.vol_high)
-
+    auth_low, auth_high = _validate_cutoff_pair(auth_raw, "labels_df effective_vol_cutoffs")
+    if effective_vol_cutoffs is not None:
+        eff_low, eff_high = _validate_cutoff_pair(effective_vol_cutoffs, "effective_vol_cutoffs")
+        if eff_low != auth_low or eff_high != auth_high:
+            raise ValueError(
+                "FAIL_CLOSED: Supplied effective_vol_cutoffs "
+                f"({eff_low!r}, {eff_high!r}) disagrees with authoritative cutoffs used to "
+                f"generate labels_df ({auth_low!r}, {auth_high!r})."
+            )
+    final_low, final_high = auth_low, auth_high
     cutoffs_payload: List[str] = [format(final_low, ".17g"), format(final_high, ".17g")]
 
     px = _validate_price_series(prices, "prices")

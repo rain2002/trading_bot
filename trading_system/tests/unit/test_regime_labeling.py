@@ -265,17 +265,33 @@ def test_d1_to_d6_adversarial_regressions():
     rng = np.random.default_rng(23)
     px = _make_utc_prices(100.0 * np.cumprod(1.0 + rng.normal(0.0002, 0.015, size=180)))
 
-    # D1: Effective vol cutoffs required for train_quantile when metadata absent and hashed into manifest
+    # D1: Missing authoritative labels_df.attrs metadata MUST fail closed even if cutoffs are supplied
     cfg_q = RegimeLabelConfig(horizon_days=20, vol_mode="train_quantile")
     df_q1, dr_q1 = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.10, 0.20))
     df_q2, dr_q2 = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.15, 0.30))
     df_q1_no_meta = df_q1.copy()
     df_q1_no_meta.attrs.clear()
-    with pytest.raises(ValueError, match="effective_vol_cutoffs must be provided"):
+    with pytest.raises(ValueError, match="missing authoritative generation metadata"):
         build_regime_label_manifest(
             px, df_q1_no_meta, dr_q1, symbol="SPY", market="US", exchange_calendar="XNYS",
             provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
             price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
+        )
+    # Stripped metadata + incorrect cutoffs rejected
+    with pytest.raises(ValueError, match="missing authoritative generation metadata"):
+        build_regime_label_manifest(
+            px, df_q1_no_meta, dr_q1, symbol="SPY", market="US", exchange_calendar="XNYS",
+            provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+            price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
+            effective_vol_cutoffs=(0.15, 0.30),
+        )
+    # Stripped metadata + correct-looking cutoffs ALSO rejected
+    with pytest.raises(ValueError, match="missing authoritative generation metadata"):
+        build_regime_label_manifest(
+            px, df_q1_no_meta, dr_q1, symbol="SPY", market="US", exchange_calendar="XNYS",
+            provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+            price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
+            effective_vol_cutoffs=(0.10, 0.20),
         )
     mq1 = build_regime_label_manifest(
         px, df_q1, dr_q1, symbol="SPY", market="US", exchange_calendar="XNYS",
