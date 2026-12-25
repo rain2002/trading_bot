@@ -1802,11 +1802,13 @@ def test_crash_recovery_intended_order_adopted_or_retried_safely(tmp_path, monke
     submitted_cids = [o["client_order_id"] for o in executor.submitted]
     # Adopted order must NOT be resubmitted
     assert adopted_cid not in submitted_cids
-    assert all(o["symbol"] != adopted_sym for o in executor.submitted)
     assert st["order_intents"][adopted_cid]["order_id"] == "ord-crash-adopted"
     assert st["order_intents"][adopted_cid]["status"] == "ACCEPTED"
-    # Never-reached-broker INTENDED order MUST reuse the exact same client_order_id (-a1)
-    assert retried_cid in submitted_cids
+    # Conservative account-wide fail-closed policy:
+    # Missing broker history for INTENDED is NOT proof it never reached Alpaca,
+    # and adopted order is still non-terminal, so ZERO new orders may be submitted.
+    assert submitted_cids == []
+    assert st["order_intents"][retried_cid]["last_error"] == "NOT_FOUND_AT_BROKER_AFTER_INTENT"
     assert st["rebal_pending"] is True
 
 
@@ -1864,7 +1866,124 @@ def test_unrelated_manual_open_order_enforces_account_wide_blocking_policy(tmp_p
         closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
     )
     assert mod._load_state()["rebal_pending"] is True
-    assert all(o["symbol"] != "MANUAL_XYZ" for o in buy_exec.submitted)
+    assert buy_exec.submitted == []
+
+
+def test_unresolved_buy_blocks_new_sell_and_unrelated_orders(tmp_path, monkeypatch):
+    """Account-wide policy: an unresolved BUY blocks opposite-side SELLs AND unrelated orders."""
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    closes["OLD_EXIT"] = pd.Series(50.0, index=closes.index)
+    vols["OLD_EXIT"] = pd.Series(1_000_000.0, index=vols.index)
+
+    # Holding OLD_EXIT would normally trigger a SELL order; open BUY on unrelated symbol MUST block it.
+    broker = _MockBroker(
+        positions={"OLD_EXIT": 100.0},
+        cash=5_000.0,
+        equity=10_000.0,
+        open_orders=[{
+            "id": "open-buy-1",
+            "client_order_id": "qc6-2026-12-MOM-OTHER-buy-a1",
+            "symbol": "OTHER",
+            "side": "BUY",
+            "qty": 5,
+            "filled_qty": 0,
+            "filled_avg_price": 0.0,
+            "status": "NEW",
+            "submitted_at": "2026-12-25T15:00:00Z",
+        }],
+    )
+    executor = _MockExecutor(broker)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers,
+        now_utc_override=datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc),
+    )
+    assert executor.submitted == []
+    assert mod._load_state()["rebal_pending"] is True
+
+
+def test_unknown_and_non_terminal_statuses_block_all_new_submissions(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    for non_term_status in ("INTENDED", "UNKNOWN", "PENDING_CANCEL", "PENDING_REPLACE", "CUSTOM_UNRECOGNIZED"):
+        sub_dir = tmp_path / non_term_status.lower()
+        sub_dir.mkdir(exist_ok=True)
+        mod = _patch_paths(monkeypatch, sub_dir)
+        tickers, closes, vols = _make_mock_panels()
+        state = {
+            "schema_version": 2,
+            "migration_status": "MIGRATED",
+            "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+            "last_rebal_ym": "2026-12",
+            "last_session_date": "2026-12-25",
+            "risk_off": False,
+            "rebal_pending": True,
+            "active_rebalance_id": "2026-12-MOM",
+            "rebalance_baseline_positions": {},
+            "order_intents": {
+                "cid-unresolved": {
+                    "rebalance_id": "2026-12-MOM",
+                    "client_order_id": "cid-unresolved",
+                    "order_id": "ord-unresolved",
+                    "symbol": "UNREL",
+                    "side": "BUY",
+                    "intended_qty": 10,
+                    "filled_qty": 0.0,
+                    "reconciled_filled_qty": 0.0,
+                    "avg_fill_price": 0.0,
+                    "attempt": 1,
+                    "submitted_at": "2026-12-25T15:00:00+00:00",
+                    "status": non_term_status,
+                    "last_error": None,
+                }
+            },
+            "mom_ranked": [],
+            "lowvol_ranked": [],
+            "fundamentals_ym": "2026-12",
+            "fundamentals_cache": {},
+            "hwm": 100_000.0,
+        }
+        mod._save_state(state)
+        broker = _MockBroker()
+        executor = _MockExecutor(broker)
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc),
+        )
+        assert executor.submitted == [], f"Expected zero orders for status={non_term_status}"
+        assert mod._load_state()["rebal_pending"] is True
+
+
+def test_restart_with_unresolved_order_submits_zero_new_orders(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    broker1 = _MockBroker()
+    exec1 = _MockExecutor(broker1)
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker1, executor=exec1,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    open_orders = [dict(o) for o in broker1.open_orders]
+    assert open_orders
+
+    # Simulate fresh process restart while broker orders are still open
+    broker2 = _MockBroker(open_orders=open_orders, positions={}, recent_orders=[])
+    exec2 = _MockExecutor(broker2)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker2, executor=exec2,
+        closes_override=closes, vols_override=vols, universe_override=tickers,
+        now_utc_override=datetime(2026, 12, 25, 17, 0, 0, tzinfo=timezone.utc),
+    )
+    assert exec2.submitted == []
+    assert mod._load_state()["rebal_pending"] is True
 
 
 def test_broker_status_query_failure_submits_zero_orders(tmp_path, monkeypatch):

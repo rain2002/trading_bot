@@ -395,15 +395,18 @@ def reconcile_order_intents(broker: Any, state: Dict[str, Any]) -> Tuple[set, Li
                 if cid not in unresolved_cids:
                     unresolved_cids.append(cid)
         else:
-            if cur_status == "INTENDED":
-                # Written before POST; never reached Alpaca -> safe to retry with same client_order_id
-                rec["last_error"] = "NOT_FOUND_AT_BROKER_AFTER_INTENT"
-            else:
-                # Was previously submitted/accepted/partial, now missing -> fail closed as UNKNOWN
+            # Never treat missing broker history as proof that an order never reached Alpaca.
+            # Keep INTENDED/missing orders unresolved so NO new orders are submitted until reconciled.
+            rec["last_error"] = (
+                "NOT_FOUND_AT_BROKER_AFTER_INTENT"
+                if cur_status == "INTENDED"
+                else "MISSING_FROM_BROKER_HISTORY"
+            )
+            if cur_status != "INTENDED":
                 rec["status"] = "UNKNOWN"
-                unresolved_pairs.add((str(rec["symbol"]).replace(".", "-").upper(), str(rec["side"]).upper()))
-                if cid not in unresolved_cids:
-                    unresolved_cids.append(cid)
+            unresolved_pairs.add((str(rec["symbol"]).replace(".", "-").upper(), str(rec["side"]).upper()))
+            if cid not in unresolved_cids:
+                unresolved_cids.append(cid)
 
     return unresolved_pairs, unresolved_cids
 
@@ -1003,17 +1006,18 @@ def run_cycle(
     prices = {sym: float(closes[sym].dropna().iloc[-1]) for sym in set(selected + held) if sym in closes.columns and not closes[sym].dropna().empty}
     sells, buys = compute_rebalance_orders(selected, effective_positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
 
-    # Never submit a duplicate order for any (symbol, side) that already has an unresolved order!
-    planned_sells = [o for o in sells if (o["symbol"].replace(".", "-").upper(), "SELL") not in unresolved_pairs]
-    planned_buys = [o for o in buys if (o["symbol"].replace(".", "-").upper(), "BUY") not in unresolved_pairs]
-    # Also do not start buys while ANY sell order remains unresolved
-    has_unresolved_sell = any(side == "SELL" for _, side in unresolved_pairs)
-    if has_unresolved_sell:
-        planned_buys = []
-    # Fail closed / defer ALL new orders while broker positions disagree with confirmed fills
-    if position_discrepancies:
+    # Conservative account-wide unresolved-order policy:
+    # If ANY locally tracked or broker-reported order remains unresolved (including
+    # INTENDED, UNKNOWN, NEW, ACCEPTED, PENDING_NEW, PARTIALLY_FILLED, PENDING_CANCEL,
+    # PENDING_REPLACE, SUBMITTED, or any unrecognized non-terminal status), OR if
+    # broker positions disagree with confirmed fills, defer ALL new orders (both
+    # buys and sells) during this cycle.
+    if unresolved_cids or unresolved_pairs or position_discrepancies:
         planned_sells = []
         planned_buys = []
+    else:
+        planned_sells = list(sells)
+        planned_buys = list(buys)
 
     executed_orders = []
     failed_orders = []
