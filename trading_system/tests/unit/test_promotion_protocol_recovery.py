@@ -375,3 +375,137 @@ def test_concurrent_promotion_attempts_only_one_wins(tmp_path):
     assert sum(1 for ok, _ in results if not ok) == 1
     assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
     assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"
+
+
+def test_crash_after_pending_intent_retry_completes_with_same_token(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, _, ev_hash, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Simulate crash immediately after PENDING intent persisted, before SignalRegistry consumed token
+    now_iso = t0.isoformat()
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-pending-1', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, paper_tok.token_id, now_iso, now_iso),
+    )
+    c.commit()
+    c.close()
+    assert sig_reg.get_consumed_token(paper_tok.token_id) is None
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "validated"
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # Retry with the exact same still-valid token -> resumes & completes without a second token
+    ok, msg = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok is True and "RECOVERED_PRE_TRANSITION" in msg
+    assert exp_reg.get_promotion("prom-pending-1")["state"] == "COMPLETED"
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+    assert exp_reg.get("EXP-1")["approved_by"] == "rain2002"
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"
+    consumed = sig_reg.get_consumed_token(paper_tok.token_id)
+    assert consumed is not None and consumed["approver_id"] == "rain2002"
+
+
+def test_signal_transient_db_failure_then_retry_succeeds(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    _, _, _, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Inject transient failure in SignalRegistry when inserting into used_approval_tokens
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute(
+        """
+        CREATE TRIGGER fail_token_consume BEFORE INSERT ON used_approval_tokens
+        BEGIN SELECT RAISE(ABORT, 'TRANSIENT_SIGNAL_DB_ERROR'); END;
+        """
+    )
+    c.commit()
+    c.close()
+
+    ok1, msg1 = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok1 is False and "TRANSIENT_SIGNAL_DB_ERROR" in msg1
+    prom = exp_reg.get_promotion_by_token(paper_tok.token_id)
+    assert prom["state"] == "FAILED_RECOVERABLE"
+    assert sig_reg.get_consumed_token(paper_tok.token_id) is None
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "validated"
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # Clear transient fault and retry with the same token -> succeeds cleanly
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("DROP TRIGGER fail_token_consume;")
+    c.commit()
+    c.close()
+
+    ok2, msg2 = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok2 is True and "RECOVERED_PRE_TRANSITION" in msg2
+    assert exp_reg.get_promotion(prom["promotion_id"])["state"] == "COMPLETED"
+    assert sig_reg.get_consumed_token(paper_tok.token_id) is not None
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+
+
+def test_expired_token_and_corrupted_promotion_record_fail_closed(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, _, ev_hash, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Persist PENDING row, then retry AFTER token expiry -> fails closed, unconsumed
+    now_iso = t0.isoformat()
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-exp-1', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, paper_tok.token_id, now_iso, now_iso),
+    )
+    c.commit()
+    c.close()
+
+    ok_exp, msg_exp = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0 + timedelta(seconds=1000),
+    )
+    assert ok_exp is False and "expired" in msg_exp
+    assert sig_reg.get_consumed_token(paper_tok.token_id) is None
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # Missing promotion record fails closed
+    ok_miss, _ = reconcile_promotion(exp_reg, sig_reg, "does-not-exist")
+    assert ok_miss is False
+
+    # Corrupted signal_fingerprint in promotion record fails closed without altering signal/experiment
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("UPDATE promotions SET signal_fingerprint = 'corrupted-fp' WHERE promotion_id = 'prom-exp-1'")
+    c.commit()
+    c.close()
+    ok_corrupt, msg_corrupt = reconcile_promotion(exp_reg, sig_reg, "prom-exp-1")
+    assert ok_corrupt is False and "signal_fingerprint mismatch" in msg_corrupt
+    assert exp_reg.get_promotion("prom-exp-1")["state"] == "FAILED_RECOVERABLE"
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # _update_promotion_state verifies rowcount == 1
+    try:
+        exp_reg._update_promotion_state("nonexistent-prom", "COMPLETED", None)
+        assert False, "Expected RuntimeError for rowcount != 1"
+    except RuntimeError as exc:
+        assert "affected 0 rows" in str(exc)

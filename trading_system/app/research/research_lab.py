@@ -215,10 +215,16 @@ class ExperimentRegistry:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE promotions SET state = ?, last_error = ?, updated_at = ? WHERE promotion_id = ?",
                 (state, last_error, now_iso, promotion_id),
             )
+            if cur.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                raise RuntimeError(
+                    f"FAIL_CLOSED: Promotion state update affected {cur.rowcount} rows "
+                    f"(expected 1) for promotion_id={promotion_id}."
+                )
             conn.execute("COMMIT;")
         finally:
             conn.close()
@@ -790,6 +796,23 @@ def reconcile_promotion(
     approver_id = str(prom["approver_id"])
     state = str(prom["state"])
 
+    prom_fp = str(prom.get("signal_fingerprint") or "").strip()
+    prom_ev_hash = str(prom.get("evidence_hash") or "").strip()
+    if not prom_fp or not prom_ev_hash:
+        msg = "FAIL_CLOSED: Promotion record missing required signal_fingerprint or evidence_hash."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
+
+    sig_check = signal_registry.get(sig_id, sig_ver)
+    if sig_check is None:
+        msg = f"FAIL_CLOSED: Signal {sig_id}@{sig_ver} missing during reconciliation."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
+    if str(sig_check.get("fingerprint") or "").strip() != prom_fp:
+        msg = f"FAIL_CLOSED: Persisted signal_fingerprint mismatch for {sig_id}@{sig_ver}."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
+
     try:
         sig_done = _verify_signal_promoted_for_token(signal_registry, sig_id, sig_ver, token_id, approver_id)
     except Exception as exc:
@@ -797,7 +820,7 @@ def reconcile_promotion(
         return False, f"FAIL_CLOSED: Reconciliation failed: {exc}"
 
     if not sig_done:
-        msg = "FAIL_CLOSED: Approval token was not consumed in SignalRegistry; retry with authorized promotion request."
+        msg = "FAIL_CLOSED: Approval token was not consumed in SignalRegistry; retry with original valid approval token."
         registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
         return False, msg
 
@@ -809,16 +832,23 @@ def reconcile_promotion(
         msg = f"FAIL_CLOSED: Experiment {exp_id} missing during reconciliation."
         registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
         return False, msg
+    if str(exp.get("experiment_id") or "") != exp_id:
+        msg = f"FAIL_CLOSED: Experiment identity mismatch for {exp_id}."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
 
     if exp.get("status") == "PASSED_WFA":
         try:
             conn = registry._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE experiments SET status = 'PAPER_SHADOW', approved_by = ? WHERE experiment_id = ? AND status = 'PASSED_WFA'",
                     (approver_id, exp_id),
                 )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK;")
+                    raise RuntimeError(f"FAIL_CLOSED: Experiment update affected {cur.rowcount} rows (expected 1).")
                 conn.execute("COMMIT;")
             finally:
                 conn.close()
@@ -842,6 +872,7 @@ def reconcile_promotion(
         or exp_final.get("status") != "PAPER_SHADOW"
         or str(exp_final.get("approved_by") or "") != approver_id
         or sig_final.get("stage") != "paper"
+        or str(sig_final.get("fingerprint") or "").strip() != prom_fp
     ):
         msg = "FAIL_CLOSED: Final cross-registry consistency check failed."
         registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
@@ -947,16 +978,49 @@ def promote_candidate_to_paper_shadow(
         promotion_id = str(existing_prom["promotion_id"])
         if existing_prom["state"] == "COMPLETED":
             sig_check = signal_registry.get(signal_id, version)
+            consumed = signal_registry.get_consumed_token(token_id)
             if (
                 exp.get("status") == "PAPER_SHADOW"
                 and str(exp.get("approved_by") or "") == approver
                 and sig_check is not None
                 and sig_check.get("stage") == "paper"
+                and str(sig_check.get("fingerprint") or "").strip() == persisted_fp
+                and consumed is not None
+                and str(consumed.get("approver_id") or "").strip() == approver
+                and str(consumed.get("scope") or "").strip() == f"{signal_id}@{version}:paper"
             ):
                 return True, f"PROMOTED_TO_PAPER_SHADOW (IDEMPOTENT_ALREADY_COMPLETED, promotion_id={promotion_id})"
             return reconcile_promotion(registry, signal_registry, promotion_id)
-        # Resume partial/interrupted promotion without consuming another token.
-        return reconcile_promotion(registry, signal_registry, promotion_id)
+        # Check whether the original single-use token was already consumed in SignalRegistry.
+        try:
+            sig_already = _verify_signal_promoted_for_token(signal_registry, signal_id, version, token_id, approver)
+        except Exception as exc:
+            registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
+            return False, f"FAIL_CLOSED: SignalRegistry reconciliation check failed: {exc}"
+        if sig_already:
+            return reconcile_promotion(registry, signal_registry, promotion_id)
+        # Unconsumed original token: safely resume Step A using this exact pre-verified token.
+        try:
+            signal_registry.transition_stage(
+                signal_id=signal_id,
+                version=version,
+                target_stage="paper",
+                requester_identity=requester_identity,
+                approval_token=approval_token,
+                validation_metrics=evidence,
+                experiment_id=experiment_id,
+                require_evidence_binding=True,
+                reason=f"PROMOTE_TO_PAPER_SHADOW:{experiment_id}",
+                as_of=as_of,
+            )
+            registry._update_promotion_state(promotion_id, "SIGNAL_PROMOTED", None)
+        except Exception as exc:
+            registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
+            return False, f"FAIL_CLOSED: SignalRegistry transition retry failed (promotion_id={promotion_id}): {exc}"
+        ok_rec, rec_msg = reconcile_promotion(registry, signal_registry, promotion_id)
+        if not ok_rec:
+            return False, rec_msg
+        return True, f"PROMOTED_TO_PAPER_SHADOW ({bm_msg}, RECOVERED_PRE_TRANSITION, approved_by={approver}, signal={signal_id}@{version}, promotion_id={promotion_id})"
 
     if exp.get("status") != "PASSED_WFA":
         return False, f"FAIL_CLOSED: Experiment {experiment_id} status={exp.get('status')} is not PASSED_WFA."
