@@ -440,6 +440,7 @@ def reconcile_positions_with_fills(
     state: Dict[str, Any],
     rebalance_id: str,
     positions: Any,
+    unresolved_pairs: Optional[set] = None,
     eps: float = 1e-6,
 ) -> Tuple[Dict[str, float], Dict[str, Dict[str, Any]]]:
     """
@@ -451,15 +452,21 @@ def reconcile_positions_with_fills(
     Explicit baseline advancement rules:
     - Never reset or replace rebalance_baseline_positions merely because
       active_rebalance_id changes (monthly rollover or regime flip).
+    - NEVER advance baseline[sym] while ANY order for sym is non-terminal
+      (INTENDED, UNKNOWN, NEW, ACCEPTED, PENDING_NEW, PARTIALLY_FILLED,
+      PENDING_CANCEL, PENDING_REPLACE, SUBMITTED, etc.) or present in
+      unresolved_pairs (broker-side open orders). This prevents premature
+      baseline advancement when Alpaca's positions endpoint reflects a fill
+      before the orders endpoint reports filled_qty.
     - Validate broker positions, persisted baseline quantities, and intent fill
       quantities for finiteness and non-negativity (fail closed on NaN, ±inf,
       negative, bool, or malformed values).
     - For any symbol with unreconciled confirmed fills, baseline[sym] advances
-      ONLY when abs(broker_qty - expected_qty) <= eps, at which point each
-      contributing intent's reconciled_filled_qty is advanced to filled_qty
-      (preventing double-counting).
-    - For symbols with ZERO unreconciled fills, baseline[sym] tracks the
-      validated broker snapshot so future sells/buys start from verified state.
+      ONLY when ALL orders for sym are terminal AND
+      abs(broker_qty - expected_qty) <= eps, at which point each contributing
+      intent's reconciled_filled_qty is advanced to filled_qty (no double-count).
+    - For symbols with ZERO unreconciled fills AND ZERO non-terminal orders,
+      baseline[sym] tracks the validated broker snapshot.
     """
     _ = rebalance_id  # Reconciliation intentionally spans ALL rebalance IDs.
     broker_pos = _normalize_positions(positions, label="broker")
@@ -467,12 +474,25 @@ def reconcile_positions_with_fills(
     if not isinstance(intents, dict):
         raise RuntimeError("Fail-Closed: Corrupted order_intents payload (expected dict).")
 
+    # Identify every symbol that currently has a non-terminal / unresolved order
+    non_terminal_syms: set = set()
+    for pair in (unresolved_pairs or set()):
+        if isinstance(pair, (tuple, list)) and len(pair) >= 1:
+            p_sym = str(pair[0] or "").replace(".", "-").upper()
+            if p_sym:
+                non_terminal_syms.add(p_sym)
+
     # Aggregate ALL unreconciled broker-confirmed cumulative fills across ALL rebalance IDs
     net_fills: Dict[str, float] = {}
     contributing_intents: Dict[str, List[Dict[str, Any]]] = {}
     for cid, rec in intents.items():
         if not isinstance(rec, dict):
             raise RuntimeError(f"Fail-Closed: Corrupted order intent record for {cid!r}.")
+        sym = str(rec.get("symbol") or "").replace(".", "-").upper()
+        side = str(rec.get("side") or "").upper()
+        rec_status = str(rec.get("status") or "UNKNOWN").upper()
+        if rec_status not in TERMINAL_ORDER_STATUSES and sym:
+            non_terminal_syms.add(sym)
         fq = _validate_finite_non_negative(rec.get("filled_qty", 0.0), f"intent {cid} filled_qty")
         rq = _validate_finite_non_negative(rec.get("reconciled_filled_qty", 0.0), f"intent {cid} reconciled_filled_qty")
         if rq > fq + eps:
@@ -482,8 +502,6 @@ def reconcile_positions_with_fills(
         pending_fq = fq - rq
         if pending_fq <= eps:
             continue
-        sym = str(rec.get("symbol") or "").replace(".", "-").upper()
-        side = str(rec.get("side") or "").upper()
         if not sym or side not in ("BUY", "SELL"):
             raise RuntimeError(f"Fail-Closed: Invalid symbol/side on unreconciled intent {cid!r}: {sym!r}/{side!r}.")
         delta = pending_fq if side == "BUY" else -pending_fq
@@ -492,18 +510,18 @@ def reconcile_positions_with_fills(
 
     baseline_raw = state.get("rebalance_baseline_positions")
     if baseline_raw is None:
-        if net_fills:
-            # Confirmed unreconciled fills exist, but no verified baseline exists:
-            # fail closed rather than treating a potentially stale snapshot as baseline.
+        if net_fills or non_terminal_syms:
+            # Confirmed unreconciled fills or non-terminal orders exist, but no verified baseline exists:
+            # fail closed rather than treating a potentially stale/mid-fill snapshot as baseline.
             discrepancies: Dict[str, Dict[str, Any]] = {
                 sym: {
                     "baseline": None,
-                    "net_fill": net_fills[sym],
+                    "net_fill": net_fills.get(sym, 0.0),
                     "expected": None,
                     "broker": broker_pos.get(sym, 0.0),
                     "reason": "MISSING_BASELINE_WITH_CONFIRMED_FILLS",
                 }
-                for sym in sorted(net_fills)
+                for sym in sorted(set(net_fills.keys()) | non_terminal_syms)
             }
             return broker_pos, discrepancies
         baseline = dict(broker_pos)
@@ -515,14 +533,15 @@ def reconcile_positions_with_fills(
     effective_pos = dict(broker_pos)
     discrepancies = {}
 
-    # Advance baseline only for symbols with zero unreconciled fills
+    # Advance baseline ONLY for symbols with zero unreconciled fills AND zero non-terminal orders
     for sym in set(baseline.keys()) | set(broker_pos.keys()):
-        if sym not in net_fills:
+        if sym not in net_fills and sym not in non_terminal_syms:
             baseline[sym] = broker_pos.get(sym, 0.0)
 
-    # Verify every symbol that has unreconciled fills across ANY rebalance_id
-    for sym, net_fill in sorted(net_fills.items()):
+    # Verify every symbol that has unreconciled fills OR non-terminal orders across ANY rebalance_id
+    for sym in sorted(set(net_fills.keys()) | non_terminal_syms):
         base_qty = baseline.get(sym, 0.0)
+        net_fill = net_fills.get(sym, 0.0)
         raw_expected_qty = base_qty + net_fill
         if raw_expected_qty < -eps:
             raise RuntimeError(
@@ -537,11 +556,15 @@ def reconcile_positions_with_fills(
                 "net_fill": net_fill,
                 "expected": expected_qty,
                 "broker": actual_qty,
+                "non_terminal": sym in non_terminal_syms,
             }
             effective_pos[sym] = expected_qty
+        elif sym in non_terminal_syms:
+            # Position happens to match expected_qty, but order fill state is still non-terminal:
+            # freeze baseline[sym] and reconciled_filled_qty until all orders for sym are terminal.
+            pass
         else:
-            # Verified broker position snapshot matches baseline + cumulative unreconciled fills.
-            # Advance baseline and mark contributing intents' filled quantities as reconciled.
+            # All orders for sym are terminal AND broker position matches baseline + cumulative fills.
             baseline[sym] = actual_qty
             for rec in contributing_intents.get(sym, []):
                 rec["reconciled_filled_qty"] = float(rec.get("filled_qty") or 0.0)
@@ -964,7 +987,9 @@ def run_cycle(
     # If any confirmed fill disagrees with broker positions (stale snapshot lag or
     # contradictory share count), defer ALL new orders and keep rebal_pending=True.
     effective_positions, position_discrepancies = (
-        reconcile_positions_with_fills(state, rebal_id, positions) if connected else (_normalize_positions(positions), {})
+        reconcile_positions_with_fills(state, rebal_id, positions, unresolved_pairs=unresolved_pairs)
+        if connected
+        else (_normalize_positions(positions), {})
     )
     if connected and not dry_run:
         _save_state(state)
@@ -1056,6 +1081,22 @@ def run_cycle(
             intent = intents[cid]
             intent["order_id"] = str(res.get("order_id") or intent.get("order_id") or "")
             intent["status"] = status
+            if status in ("FILLED", "PARTIALLY_FILLED"):
+                if "filled_quantity" in res and res.get("filled_quantity") is not None:
+                    raw_fq = _validate_finite_non_negative(res.get("filled_quantity"), f"submit {cid} filled_quantity")
+                    if status == "FILLED" and raw_fq <= 0.0 and int(intent.get("intended_qty", 0)) > 0:
+                        raise RuntimeError(
+                            f"Fail-Closed: Terminal FILLED response for {cid} missing positive filled_quantity."
+                        )
+                    intent["filled_qty"] = max(float(intent.get("filled_qty") or 0.0), raw_fq)
+                elif status == "FILLED" and int(intent.get("intended_qty", 0)) > 0:
+                    raise RuntimeError(
+                        f"Fail-Closed: Terminal FILLED response for {cid} missing filled_quantity."
+                    )
+                if res.get("fill_price") is not None:
+                    raw_px = _validate_finite_non_negative(res.get("fill_price"), f"submit {cid} fill_price")
+                    if raw_px > 0.0:
+                        intent["avg_fill_price"] = raw_px
             if res.get("error"):
                 intent["last_error"] = str(res["error"])
             if status not in TERMINAL_ORDER_STATUSES:
