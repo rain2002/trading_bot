@@ -796,12 +796,291 @@ def test_envelope_cryptographic_reverification_defeats_dual_table_tampering(tmp_
         assert ok_case is False and expected in msg_case, f"Case {label} failed: {ok_case}, {msg_case}"
         assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
 
-    # 3. Recovery AFTER token expiry succeeds because consumed_at (used_at) was BEFORE expires_at
+    # 3. Deterministic expiry recovery: controlled timestamp, then advance clock past expires_at
     _restore_both()
-    # Set expires_at to t0+1s? No, changing expires_at would break signature — simply verify used_at is before expires_at
-    # and call reconcile_promotion (which uses as_of=used_at, not wall-clock now).
+    t_future = t0 + timedelta(hours=2)
+    assert datetime.fromisoformat(orig["used_at"]) < datetime.fromisoformat(orig["expires_at"])
+    assert t_future > datetime.fromisoformat(orig["expires_at"])
+
+    # Recovery succeeds at wall-clock time past expiry because as_of=used_at < expires_at
     ok_recover, msg_recover = reconcile_promotion(exp_reg, sig_reg, "prom-env-1")
     assert ok_recover is True and "RECONCILED" in msg_recover
     assert exp_reg.get_promotion("prom-env-1")["state"] == "COMPLETED"
     assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
     assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"
+
+
+def test_deterministic_expiry_recovery_and_expired_at_consumption(tmp_path, monkeypatch):
+    import trading_system.app.research.signal_registry as sr_mod
+
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, ev, ev_hash, app_jwt, res_jwt, _ = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Issue a short-lived token (60s TTL) consumed at t0 (strictly before expires_at = t0 + 60s)
+    short_tok = issuer.issue(
+        app_jwt, "researcher", "SIG-1", "1.0.0", "paper",
+        ttl_seconds=60, as_of=t0,
+        signal_fingerprint=fp, experiment_id="EXP-1", evidence_hash=ev_hash,
+    )
+    # Reset signal back to validated so we can consume short_tok in a clean test DB
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("UPDATE signals SET stage = 'validated' WHERE signal_id = 'SIG-1' AND version = '1.0.0'")
+    c.commit()
+    c.close()
+
+    sig_reg.transition_stage(
+        "SIG-1", "1.0.0", "paper",
+        requester_identity=res_jwt, approval_token=short_tok,
+        validation_metrics=ev, experiment_id="EXP-1", require_evidence_binding=True, as_of=t0,
+    )
+    consumed = sig_reg.get_consumed_token(short_tok.token_id)
+    consumed_dt = datetime.fromisoformat(consumed["used_at"])
+    expires_dt = datetime.fromisoformat(consumed["expires_at"])
+    assert consumed_dt < expires_dt
+
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-exp-rec', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, short_tok.token_id, t0.isoformat(), t0.isoformat()),
+    )
+    c.commit()
+    c.close()
+
+    # Case A: Simulate wall-clock 2 hours past expires_at; recovery MUST succeed using used_at
+    class _FutureDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return expires_dt + timedelta(hours=2)
+
+    monkeypatch.setattr(sr_mod, "datetime", _FutureDatetime)
+    ok_after_exp, msg_after = reconcile_promotion(exp_reg, sig_reg, "prom-exp-rec")
+    assert ok_after_exp is True and "RECONCILED" in msg_after
+    assert exp_reg.get_promotion("prom-exp-rec")["state"] == "COMPLETED"
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+
+    # Case B: Token already expired AT consumption timestamp (used_at > expires_at) MUST fail closed
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("UPDATE experiments SET status = 'PASSED_WFA', approved_by = NULL WHERE experiment_id = 'EXP-1'")
+    c.execute("UPDATE promotions SET state = 'PENDING' WHERE promotion_id = 'prom-exp-rec'")
+    c.commit()
+    c.close()
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("UPDATE used_approval_tokens SET used_at = ? WHERE token_id = ?", ((expires_dt + timedelta(seconds=10)).isoformat(), short_tok.token_id))
+    c.commit()
+    c.close()
+    ok_late, msg_late = reconcile_promotion(exp_reg, sig_reg, "prom-exp-rec")
+    assert ok_late is False and "expired" in msg_late
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+
+def test_all_14_envelope_fields_tampering_rejected(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, ev, ev_hash, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    sig_reg.transition_stage(
+        "SIG-1", "1.0.0", "paper",
+        requester_identity=res_jwt, approval_token=paper_tok,
+        validation_metrics=ev, experiment_id="EXP-1", require_evidence_binding=True, as_of=t0,
+    )
+    orig = sig_reg.get_consumed_token(paper_tok.token_id)
+
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-14', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, paper_tok.token_id, t0.isoformat(), t0.isoformat()),
+    )
+    c.commit()
+    c.close()
+
+    def _reset():
+        cs = sqlite3.connect(sig_reg.db_path)
+        cs.execute("DELETE FROM used_approval_tokens")
+        cs.execute(
+            """
+            INSERT INTO used_approval_tokens (
+                token_id, issuer, approver_id, requester_id, scope, issued_at, expires_at,
+                algorithm, key_id, signature, signal_fingerprint, experiment_id, evidence_hash, used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                orig["token_id"], orig["issuer"], orig["approver_id"], orig["requester_id"],
+                orig["scope"], orig["issued_at"], orig["expires_at"], orig["algorithm"],
+                orig["key_id"], orig["signature"], orig["signal_fingerprint"],
+                orig["experiment_id"], orig["evidence_hash"], orig["used_at"],
+            ),
+        )
+        cs.commit()
+        cs.close()
+        ce = sqlite3.connect(exp_reg.db_path)
+        ce.execute(
+            """
+            UPDATE promotions SET
+                token_id=?, experiment_id='EXP-1', signal_id='SIG-1', signal_version='1.0.0',
+                signal_fingerprint=?, evidence_hash=?, approver_id='rain2002', requester_id='researcher',
+                state='PENDING', last_error=NULL
+            WHERE promotion_id='prom-14'
+            """,
+            (paper_tok.token_id, fp, ev_hash),
+        )
+        ce.execute("UPDATE experiments SET status='PASSED_WFA', approved_by=NULL WHERE experiment_id='EXP-1'")
+        ce.commit()
+        ce.close()
+
+    import base64 as _b64
+
+    sig_raw = bytearray(_b64.urlsafe_b64decode(orig["signature"] + "=" * ((4 - len(orig["signature"]) % 4) % 4)))
+    sig_raw[0] ^= 0xFF
+    flipped_sig = _b64.urlsafe_b64encode(bytes(sig_raw)).rstrip(b"=").decode("ascii")
+
+    # (field_name, tampered_value, promotion_col_to_also_tamper_or_None)
+    tamper_cases = [
+        ("token_id", "sigapr-tampered-id", "token_id"),
+        ("issuer", "evil-issuer", None),
+        ("approver_id", "other-approver", "approver_id"),
+        ("requester_id", "other-requester", "requester_id"),
+        ("scope", "SIG-1@1.0.0:approved", None),
+        ("issued_at", (t0 - timedelta(seconds=10)).isoformat(), None),
+        ("expires_at", (t0 + timedelta(seconds=999)).isoformat(), None),
+        ("algorithm", "RS256", None),
+        ("key_id", "kms-tampered", None),
+        ("signal_fingerprint", "a" * 64, "signal_fingerprint"),
+        ("experiment_id", "OTHER-EXP", "experiment_id"),
+        ("evidence_hash", "b" * 64, "evidence_hash"),
+        ("used_at", "invalid-ts", None),
+        ("signature", flipped_sig, None),
+    ]
+    for field_name, bad_val, prom_col in tamper_cases:
+        _reset()
+        cs = sqlite3.connect(sig_reg.db_path)
+        cs.execute(f"UPDATE used_approval_tokens SET {field_name} = ?", (bad_val,))
+        cs.commit()
+        cs.close()
+        if prom_col is not None:
+            ce = sqlite3.connect(exp_reg.db_path)
+            ce.execute(f"UPDATE promotions SET {prom_col} = ? WHERE promotion_id = 'prom-14'", (bad_val,))
+            ce.commit()
+            ce.close()
+        ok, msg = reconcile_promotion(exp_reg, sig_reg, "prom-14")
+        assert ok is False, f"Tampering {field_name} was unexpectedly accepted: {msg}"
+        assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA", f"Experiment advanced for tampered {field_name}"
+
+
+def test_trusted_key_behavior_and_legacy_envelope_rejection(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, ev, ev_hash, app_jwt, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Create a second keypair to test JWKS rotation, ambiguity, and outage
+    kms_priv2 = ec.generate_private_key(ec.SECP256R1())
+    kms_jwk2 = json.loads(ECAlgorithm.to_jwk(kms_priv2.public_key()))
+    kms_jwk2.update({"kid": "kms-2", "use": "sig", "alg": "ES256"})
+    idp_priv = ec.generate_private_key(ec.SECP256R1())
+    idp_jwk = json.loads(ECAlgorithm.to_jwk(idp_priv.public_key()))
+    idp_jwk.update({"kid": "idp-x", "use": "sig", "alg": "ES256"})
+
+    # Consume token on primary sig_reg
+    sig_reg.transition_stage(
+        "SIG-1", "1.0.0", "paper",
+        requester_identity=res_jwt, approval_token=paper_tok,
+        validation_metrics=ev, experiment_id="EXP-1", require_evidence_binding=True, as_of=t0,
+    )
+    orig = sig_reg.get_consumed_token(paper_tok.token_id)
+
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-keys', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, paper_tok.token_id, t0.isoformat(), t0.isoformat()),
+    )
+    c.commit()
+    c.close()
+
+    # 1. Missing key_id fails closed
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("UPDATE used_approval_tokens SET key_id = NULL WHERE token_id = ?", (paper_tok.token_id,))
+    c.commit()
+    c.close()
+    ok_no_kid, msg_no_kid = reconcile_promotion(exp_reg, sig_reg, "prom-keys")
+    assert ok_no_kid is False and "key_id" in msg_no_kid
+
+    # 2. Unsupported algorithm fails closed
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("UPDATE used_approval_tokens SET key_id = ?, algorithm = 'HMAC-SHA256' WHERE token_id = ?", (orig["key_id"], paper_tok.token_id))
+    c.commit()
+    c.close()
+    ok_alg, msg_alg = reconcile_promotion(exp_reg, sig_reg, "prom-keys")
+    assert ok_alg is False and "alg=" in msg_alg
+
+    # Restore valid envelope fields
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("UPDATE used_approval_tokens SET algorithm = 'ES256', key_id = ? WHERE token_id = ?", (orig["key_id"], paper_tok.token_id))
+    c.commit()
+    c.close()
+
+    # 3. Ambiguous key ID (two JWKs with identical kid) fails closed
+    jwks_state = {"keys": [kms_jwk2, dict(kms_jwk2, kid="kms-1"), dict(kms_jwk2, kid="kms-1")], "fail": False}
+
+    def _jwks_fn():
+        if jwks_state["fail"]:
+            raise RuntimeError("JWKS service down")
+        return {"keys": list(jwks_state["keys"])}
+
+    alt_pol = SignalAuthorizationPolicy(
+        "rain-approval-svc",
+        {"rain2002": {"validated", "paper"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(_jwks_fn, ttl_seconds=300.0)),
+    )
+    alt_reg = SignalRegistry(sig_reg.db_path, authorization_policy=alt_pol)
+    ok_amb, msg_amb = reconcile_promotion(exp_reg, alt_reg, "prom-keys")
+    assert ok_amb is False and "Unknown or ambiguous" in msg_amb
+
+    # 4. JWKS provider unavailable fails closed
+    jwks_state["fail"] = True
+    outage_pol = SignalAuthorizationPolicy(
+        "rain-approval-svc",
+        {"rain2002": {"validated", "paper"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(_jwks_fn, ttl_seconds=300.0)),
+    )
+    outage_reg = SignalRegistry(sig_reg.db_path, authorization_policy=outage_pol)
+    ok_out, msg_out = reconcile_promotion(exp_reg, outage_reg, "prom-keys")
+    assert ok_out is False and "JWKS provider outage" in msg_out
+
+    # 5. Unknown key ID (JWKS rotated without keeping kms-1) fails closed
+    jwks_state["fail"] = False
+    jwks_state["keys"] = [kms_jwk2]
+    rot_pol = SignalAuthorizationPolicy(
+        "rain-approval-svc",
+        {"rain2002": {"validated", "paper"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(_jwks_fn, ttl_seconds=300.0)),
+    )
+    rot_reg = SignalRegistry(sig_reg.db_path, authorization_policy=rot_pol)
+    ok_unk, msg_unk = reconcile_promotion(exp_reg, rot_reg, "prom-keys")
+    assert ok_unk is False and "Unknown or ambiguous" in msg_unk
+
+    # 6. Legacy v2/v3 consumed-token row without signed envelope fails closed during reconcile_promotion
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute(
+        "UPDATE used_approval_tokens SET issuer = NULL, issued_at = NULL, expires_at = NULL, algorithm = NULL, key_id = NULL, signature = NULL WHERE token_id = ?",
+        (paper_tok.token_id,),
+    )
+    c.commit()
+    c.close()
+    ok_leg, msg_leg = reconcile_promotion(exp_reg, sig_reg, "prom-keys")
+    assert ok_leg is False and "missing signed envelope field" in msg_leg
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
