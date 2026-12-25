@@ -509,3 +509,181 @@ def test_expired_token_and_corrupted_promotion_record_fail_closed(tmp_path):
         assert False, "Expected RuntimeError for rowcount != 1"
     except RuntimeError as exc:
         assert "affected 0 rows" in str(exc)
+
+
+def test_reconcile_verifies_authoritative_consumed_token_claims(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, ev, ev_hash, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Consume token in SignalRegistry, leaving ExperimentRegistry in PASSED_WFA + promotion PENDING
+    sig_reg.transition_stage(
+        "SIG-1", "1.0.0", "paper",
+        requester_identity=res_jwt, approval_token=paper_tok,
+        validation_metrics=ev, experiment_id="EXP-1", require_evidence_binding=True, as_of=t0,
+    )
+    # Confirm authoritative consumed token stores all 7 immutable claims
+    consumed = sig_reg.get_consumed_token(paper_tok.token_id)
+    assert consumed is not None
+    assert consumed["token_id"] == paper_tok.token_id
+    assert consumed["approver_id"] == "rain2002"
+    assert consumed["requester_id"] == "researcher"
+    assert consumed["scope"] == "SIG-1@1.0.0:paper"
+    assert consumed["signal_fingerprint"] == fp
+    assert consumed["experiment_id"] == "EXP-1"
+    assert consumed["evidence_hash"] == ev_hash
+
+    now_iso = t0.isoformat()
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-claims-1', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, paper_tok.token_id, now_iso, now_iso),
+    )
+    c.commit()
+    c.close()
+
+    # 1. Tampered evidence_hash in promotions after consumption -> rejected
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("UPDATE promotions SET evidence_hash = 'tampered-ev-hash' WHERE promotion_id = 'prom-claims-1'")
+    c.commit()
+    c.close()
+    ok, msg = reconcile_promotion(exp_reg, sig_reg, "prom-claims-1")
+    assert ok is False and "evidence_hash mismatch" in msg
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # 2. Tampered requester_id in promotions -> rejected
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("UPDATE promotions SET evidence_hash = ?, requester_id = 'impostor' WHERE promotion_id = 'prom-claims-1'", (ev_hash,))
+    c.commit()
+    c.close()
+    ok, msg = reconcile_promotion(exp_reg, sig_reg, "prom-claims-1")
+    assert ok is False and "requester_id mismatch" in msg
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # 3. Tampered experiment_id in promotions -> rejected
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("UPDATE promotions SET requester_id = 'researcher', experiment_id = 'OTHER-EXP' WHERE promotion_id = 'prom-claims-1'")
+    c.commit()
+    c.close()
+    ok, msg = reconcile_promotion(exp_reg, sig_reg, "prom-claims-1")
+    assert ok is False and "experiment_id mismatch" in msg
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # Restore valid experiment_id
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("UPDATE promotions SET experiment_id = 'EXP-1' WHERE promotion_id = 'prom-claims-1'")
+    c.commit()
+    c.close()
+
+    # 4. Consumed token scope mismatch -> rejected
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("UPDATE used_approval_tokens SET scope = 'SIG-1@1.0.0:approved' WHERE token_id = ?", (paper_tok.token_id,))
+    c.commit()
+    c.close()
+    ok, msg = reconcile_promotion(exp_reg, sig_reg, "prom-claims-1")
+    assert ok is False and "scope mismatch" in msg
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # 5. Missing consumed approval record (even while signal.stage == 'paper') -> rejected
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute("DELETE FROM used_approval_tokens WHERE token_id = ?", (paper_tok.token_id,))
+    c.commit()
+    c.close()
+    ok, msg = reconcile_promotion(exp_reg, sig_reg, "prom-claims-1")
+    assert ok is False and "not consumed" in msg
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # Restore authoritative consumed token record and run concurrent reconciliations
+    c = sqlite3.connect(sig_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO used_approval_tokens (
+            token_id, approver_id, scope, used_at, requester_id, signal_fingerprint, experiment_id, evidence_hash
+        ) VALUES (?, 'rain2002', 'SIG-1@1.0.0:paper', ?, 'researcher', ?, 'EXP-1', ?)
+        """,
+        (paper_tok.token_id, now_iso, fp, ev_hash),
+    )
+    c.commit()
+    c.close()
+
+    rec_results = []
+    barrier = threading.Barrier(2)
+
+    def _rec():
+        barrier.wait()
+        rec_results.append(reconcile_promotion(exp_reg, sig_reg, "prom-claims-1"))
+
+    t1, t2 = threading.Thread(target=_rec), threading.Thread(target=_rec)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert all(ok for ok, _ in rec_results)
+    assert exp_reg.get_promotion("prom-claims-1")["state"] == "COMPLETED"
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"
+
+
+def test_signal_registry_v2_to_v3_migration_preserves_legacy_consumed_tokens(tmp_path):
+    db_path = tmp_path / "legacy_v2.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE signals (
+            signal_id TEXT NOT NULL, version TEXT NOT NULL, name TEXT NOT NULL,
+            hypothesis TEXT NOT NULL, formula TEXT NOT NULL, params_json TEXT NOT NULL,
+            asset_class TEXT NOT NULL, asset_universe_json TEXT NOT NULL DEFAULT '[]',
+            timeframe TEXT NOT NULL DEFAULT 'EOD', observation_frequency TEXT NOT NULL DEFAULT 'daily',
+            horizon_bars INTEGER NOT NULL, required_data_json TEXT NOT NULL DEFAULT '[]',
+            data_vintage_hash TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            stage TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+            metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            PRIMARY KEY (signal_id, version)
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE signal_lifecycle_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT NOT NULL, version TEXT NOT NULL,
+            from_stage TEXT, to_stage TEXT NOT NULL, actor TEXT NOT NULL, approver_id TEXT,
+            token_id TEXT, reason TEXT NOT NULL, metrics_json TEXT, timestamp TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE used_approval_tokens (
+            token_id TEXT PRIMARY KEY, approver_id TEXT NOT NULL, scope TEXT NOT NULL, used_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "CREATE TABLE signal_evaluations (id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT NOT NULL, version TEXT NOT NULL, eval_end TEXT NOT NULL, holdout_start TEXT NOT NULL, metrics_json TEXT NOT NULL, recorded_at TEXT NOT NULL);"
+    )
+    conn.execute(
+        "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, migrated_at TEXT NOT NULL);"
+    )
+    conn.execute("INSERT INTO schema_meta VALUES (1, 2, '2026-12-20T00:00:00+00:00');")
+    conn.execute(
+        "INSERT INTO used_approval_tokens VALUES ('legacy-tok-1', 'rain2002', 'S1@1.0:paper', '2026-12-20T00:00:00+00:00');"
+    )
+    conn.commit()
+    conn.close()
+
+    reg = SignalRegistry(str(db_path))
+    assert reg.get_schema_version() == 3
+    tok = reg.get_consumed_token("legacy-tok-1")
+    assert tok is not None
+    assert tok["token_id"] == "legacy-tok-1"
+    assert tok["approver_id"] == "rain2002"
+    assert tok["scope"] == "S1@1.0:paper"
+    assert tok["requester_id"] is None
+    assert tok["signal_fingerprint"] is None
+    assert tok["experiment_id"] is None
+    assert tok["evidence_hash"] is None

@@ -36,7 +36,7 @@ import pandas as pd
 from scipy.stats import spearmanr
 
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 SIGNAL_LIFECYCLE_STAGES: Tuple[str, ...] = (
     "discovered",
@@ -1171,7 +1171,11 @@ class SignalRegistry:
                         token_id TEXT PRIMARY KEY,
                         approver_id TEXT NOT NULL,
                         scope TEXT NOT NULL,
-                        used_at TEXT NOT NULL
+                        used_at TEXT NOT NULL,
+                        requester_id TEXT,
+                        signal_fingerprint TEXT,
+                        experiment_id TEXT,
+                        evidence_hash TEXT
                     );
                     """
                 )
@@ -1224,6 +1228,17 @@ class SignalRegistry:
                 ]:
                     if col_name not in ev_cols:
                         conn.execute(f"ALTER TABLE signal_lifecycle_events ADD COLUMN {col_name} {col_ddl};")
+
+                # Idempotent v2 -> v3 migration: persist immutable approval claims on consumed tokens
+                tok_cols = {r["name"] for r in conn.execute("PRAGMA table_info(used_approval_tokens);").fetchall()}
+                for col_name, col_ddl in [
+                    ("requester_id", "TEXT"),
+                    ("signal_fingerprint", "TEXT"),
+                    ("experiment_id", "TEXT"),
+                    ("evidence_hash", "TEXT"),
+                ]:
+                    if col_name not in tok_cols:
+                        conn.execute(f"ALTER TABLE used_approval_tokens ADD COLUMN {col_name} {col_ddl};")
 
                 conn.execute(
                     """
@@ -1340,7 +1355,12 @@ class SignalRegistry:
         """Read-only lookup of a consumed single-use approval token record."""
         with self._conn_ctx() as conn:
             row = conn.execute(
-                "SELECT token_id, approver_id, scope, used_at FROM used_approval_tokens WHERE token_id = ?",
+                """
+                SELECT token_id, approver_id, requester_id, scope,
+                       signal_fingerprint, experiment_id, evidence_hash, used_at
+                FROM used_approval_tokens
+                WHERE token_id = ?
+                """,
                 (str(token_id),),
             ).fetchone()
         return dict(row) if row is not None else None
@@ -1460,9 +1480,24 @@ class SignalRegistry:
                 if used is not None:
                     conn.execute("ROLLBACK;")
                     raise PermissionError(f"FAIL_CLOSED: ApprovalToken {token_id!r} was already used (replay rejected).")
+                tok_obj = approval_token  # type: ignore[assignment]
                 conn.execute(
-                    "INSERT INTO used_approval_tokens (token_id, approver_id, scope, used_at) VALUES (?, ?, ?, ?);",
-                    (token_id, approver_id, f"{signal_id}@{version}:{target_stage}", now_iso),
+                    """
+                    INSERT INTO used_approval_tokens (
+                        token_id, approver_id, scope, used_at,
+                        requester_id, signal_fingerprint, experiment_id, evidence_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        token_id,
+                        approver_id,
+                        f"{signal_id}@{version}:{target_stage}",
+                        now_iso,
+                        requester,
+                        tok_obj.signal_fingerprint,
+                        tok_obj.experiment_id,
+                        tok_obj.evidence_hash,
+                    ),
                 )
 
             conn.execute(

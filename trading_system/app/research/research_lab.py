@@ -754,23 +754,43 @@ def _verify_signal_promoted_for_token(
     signal_version: str,
     token_id: str,
     approver_id: str,
+    *,
+    requester_id: str,
+    signal_fingerprint: str,
+    experiment_id: str,
+    evidence_hash: str,
 ) -> bool:
     expected_scope = f"{signal_id}@{signal_version}:paper"
     consumed = signal_registry.get_consumed_token(token_id)
     if consumed is None:
         return False
-    if str(consumed.get("approver_id") or "").strip() != approver_id:
-        raise PermissionError(
-            f"FAIL_CLOSED: Consumed token {token_id!r} approver mismatch."
-        )
-    if str(consumed.get("scope") or "").strip() != expected_scope:
-        raise PermissionError(
-            f"FAIL_CLOSED: Consumed token {token_id!r} scope mismatch (got {consumed.get('scope')!r})."
-        )
+    for claim_name, expected_val in (
+        ("token_id", token_id),
+        ("approver_id", approver_id),
+        ("requester_id", requester_id),
+        ("scope", expected_scope),
+        ("signal_fingerprint", signal_fingerprint),
+        ("experiment_id", experiment_id),
+        ("evidence_hash", evidence_hash),
+    ):
+        actual_val = consumed.get(claim_name)
+        if actual_val is None or not str(actual_val).strip():
+            raise PermissionError(
+                f"FAIL_CLOSED: Consumed token {token_id!r} missing required immutable claim {claim_name!r}."
+            )
+        if str(actual_val).strip() != str(expected_val).strip():
+            raise PermissionError(
+                f"FAIL_CLOSED: Consumed token {token_id!r} {claim_name} mismatch "
+                f"(consumed={actual_val!r}, promotion={expected_val!r})."
+            )
     sig_row = signal_registry.get(signal_id, signal_version)
     if sig_row is None or str(sig_row.get("stage")) != "paper":
         raise RuntimeError(
             f"FAIL_CLOSED: Token {token_id!r} consumed but signal {signal_id}@{signal_version} is not in 'paper' stage."
+        )
+    if str(sig_row.get("fingerprint") or "").strip() != str(signal_fingerprint).strip():
+        raise PermissionError(
+            f"FAIL_CLOSED: Persisted signal_fingerprint mismatch for {signal_id}@{signal_version}."
         )
     return True
 
@@ -798,8 +818,9 @@ def reconcile_promotion(
 
     prom_fp = str(prom.get("signal_fingerprint") or "").strip()
     prom_ev_hash = str(prom.get("evidence_hash") or "").strip()
-    if not prom_fp or not prom_ev_hash:
-        msg = "FAIL_CLOSED: Promotion record missing required signal_fingerprint or evidence_hash."
+    prom_requester = str(prom.get("requester_id") or "").strip()
+    if not prom_fp or not prom_ev_hash or not prom_requester:
+        msg = "FAIL_CLOSED: Promotion record missing required signal_fingerprint, evidence_hash, or requester_id."
         registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
         return False, msg
 
@@ -814,7 +835,17 @@ def reconcile_promotion(
         return False, msg
 
     try:
-        sig_done = _verify_signal_promoted_for_token(signal_registry, sig_id, sig_ver, token_id, approver_id)
+        sig_done = _verify_signal_promoted_for_token(
+            signal_registry,
+            sig_id,
+            sig_ver,
+            token_id,
+            approver_id,
+            requester_id=prom_requester,
+            signal_fingerprint=prom_fp,
+            experiment_id=exp_id,
+            evidence_hash=prom_ev_hash,
+        )
     except Exception as exc:
         registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
         return False, f"FAIL_CLOSED: Reconciliation failed: {exc}"
@@ -978,22 +1009,42 @@ def promote_candidate_to_paper_shadow(
         promotion_id = str(existing_prom["promotion_id"])
         if existing_prom["state"] == "COMPLETED":
             sig_check = signal_registry.get(signal_id, version)
-            consumed = signal_registry.get_consumed_token(token_id)
+            try:
+                consumed_ok = _verify_signal_promoted_for_token(
+                    signal_registry,
+                    signal_id,
+                    version,
+                    token_id,
+                    approver,
+                    requester_id=requester,
+                    signal_fingerprint=persisted_fp,
+                    experiment_id=experiment_id,
+                    evidence_hash=ev_hash,
+                )
+            except Exception as exc:
+                return False, f"FAIL_CLOSED: Completed promotion integrity check failed: {exc}"
             if (
-                exp.get("status") == "PAPER_SHADOW"
+                consumed_ok
+                and exp.get("status") == "PAPER_SHADOW"
                 and str(exp.get("approved_by") or "") == approver
                 and sig_check is not None
                 and sig_check.get("stage") == "paper"
-                and str(sig_check.get("fingerprint") or "").strip() == persisted_fp
-                and consumed is not None
-                and str(consumed.get("approver_id") or "").strip() == approver
-                and str(consumed.get("scope") or "").strip() == f"{signal_id}@{version}:paper"
             ):
                 return True, f"PROMOTED_TO_PAPER_SHADOW (IDEMPOTENT_ALREADY_COMPLETED, promotion_id={promotion_id})"
             return reconcile_promotion(registry, signal_registry, promotion_id)
         # Check whether the original single-use token was already consumed in SignalRegistry.
         try:
-            sig_already = _verify_signal_promoted_for_token(signal_registry, signal_id, version, token_id, approver)
+            sig_already = _verify_signal_promoted_for_token(
+                signal_registry,
+                signal_id,
+                version,
+                token_id,
+                approver,
+                requester_id=requester,
+                signal_fingerprint=persisted_fp,
+                experiment_id=experiment_id,
+                evidence_hash=ev_hash,
+            )
         except Exception as exc:
             registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
             return False, f"FAIL_CLOSED: SignalRegistry reconciliation check failed: {exc}"
@@ -1065,7 +1116,17 @@ def promote_candidate_to_paper_shadow(
 
     # Step A: Commit SignalRegistry transition (consumes single-use token atomically).
     try:
-        sig_already = _verify_signal_promoted_for_token(signal_registry, signal_id, version, token_id, approver)
+        sig_already = _verify_signal_promoted_for_token(
+            signal_registry,
+            signal_id,
+            version,
+            token_id,
+            approver,
+            requester_id=requester,
+            signal_fingerprint=persisted_fp,
+            experiment_id=experiment_id,
+            evidence_hash=ev_hash,
+        )
         if not sig_already:
             signal_registry.transition_stage(
                 signal_id=signal_id,
