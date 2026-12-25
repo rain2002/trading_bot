@@ -286,11 +286,12 @@ def _token_signing_payload(
 @dataclass(frozen=True)
 class AuthenticatedIdentity:
     """
-    Verified human/service identity issued by an external Identity Provider (OIDC/SSO/KMS).
-    Callers cannot fabricate a valid instance without the IdP signing key.
+    Externally issued human/service identity assertion (e.g. OIDC/SSO/MFA token).
+    ExternalIdentityVerifier is strictly verify-only and never mints assertions.
     """
     subject_id: str
     issuer: str
+    audience: str
     auth_method: str
     authenticated_at: str
     expires_at: str
@@ -300,6 +301,7 @@ class AuthenticatedIdentity:
 def _identity_signing_payload(
     subject_id: str,
     issuer: str,
+    audience: str,
     auth_method: str,
     authenticated_at: str,
     expires_at: str,
@@ -308,6 +310,7 @@ def _identity_signing_payload(
         {
             "subject_id": str(subject_id).strip(),
             "issuer": str(issuer).strip(),
+            "audience": str(audience).strip(),
             "auth_method": str(auth_method).strip(),
             "authenticated_at": str(authenticated_at).strip(),
             "expires_at": str(expires_at).strip(),
@@ -317,57 +320,53 @@ def _identity_signing_payload(
     ).encode("utf-8")
 
 
-class IdentityVerifier:
+class ExternalIdentityVerifier:
     """
-    External identity verification boundary (e.g. OIDC JWT / WebAuthn / KMS attestation).
-    Production deployments MUST source `idp_secret_key` outside repository config & research code.
+    Verify-only external identity verification boundary (no authenticate() or minting method).
+    Production deployment dependency: replace `verification_key` HMAC check with real
+    OIDC/JWT RS256/ES256 JWKS verification sourced from your corporate IdP / KMS.
     """
 
-    def __init__(self, trusted_idp_issuer: str, idp_secret_key: bytes):
+    def __init__(
+        self,
+        trusted_idp_issuer: str,
+        expected_audience: str,
+        verification_key: bytes,
+        required_auth_methods: Optional[Set[str]] = None,
+    ):
         if not trusted_idp_issuer or not str(trusted_idp_issuer).strip():
             raise ValueError("FAIL_CLOSED: trusted_idp_issuer must be non-empty.")
-        if not isinstance(idp_secret_key, (bytes, bytearray)) or len(idp_secret_key) < 32:
-            raise ValueError("FAIL_CLOSED: idp_secret_key must be at least 32 bytes.")
+        if not expected_audience or not str(expected_audience).strip():
+            raise ValueError("FAIL_CLOSED: expected_audience must be non-empty.")
+        if not isinstance(verification_key, (bytes, bytearray)) or len(verification_key) < 32:
+            raise ValueError("FAIL_CLOSED: verification_key must be at least 32 bytes.")
         self.trusted_idp_issuer = str(trusted_idp_issuer).strip()
-        self._idp_secret_key = bytes(idp_secret_key)
-
-    def authenticate(
-        self,
-        subject_id: str,
-        auth_method: str = "oidc_mfa",
-        ttl_seconds: int = 900,
-        as_of: Optional[datetime] = None,
-    ) -> AuthenticatedIdentity:
-        """Mints an authenticated identity assertion (represents external IdP login)."""
-        if not str(subject_id or "").strip():
-            raise PermissionError("FAIL_CLOSED: subject_id must be non-empty.")
-        now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
-        exp = now + timedelta(seconds=int(ttl_seconds))
-        auth_iso, exp_iso = now.isoformat(), exp.isoformat()
-        sig = hmac.new(
-            self._idp_secret_key,
-            _identity_signing_payload(subject_id, self.trusted_idp_issuer, auth_method, auth_iso, exp_iso),
-            hashlib.sha256,
-        ).hexdigest()
-        return AuthenticatedIdentity(
-            subject_id=str(subject_id).strip(),
-            issuer=self.trusted_idp_issuer,
-            auth_method=str(auth_method).strip(),
-            authenticated_at=auth_iso,
-            expires_at=exp_iso,
-            signature=sig,
-        )
+        self.expected_audience = str(expected_audience).strip()
+        self._verification_key = bytes(verification_key)
+        self.required_auth_methods: Set[str] = {
+            str(m).strip().lower() for m in (required_auth_methods or {"oidc_mfa", "webauthn_mfa", "mfa"})
+        }
 
     def verify(self, identity: Optional[AuthenticatedIdentity], as_of: Optional[datetime] = None) -> str:
         if not isinstance(identity, AuthenticatedIdentity):
-            raise PermissionError("FAIL_CLOSED: Valid AuthenticatedIdentity required.")
+            raise PermissionError("FAIL_CLOSED: Valid externally issued AuthenticatedIdentity required.")
+        if not str(identity.subject_id or "").strip():
+            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity.subject_id cannot be empty.")
         if str(identity.issuer).strip() != self.trusted_idp_issuer:
             raise PermissionError(f"FAIL_CLOSED: Untrusted IdP issuer {identity.issuer!r}.")
+        if str(identity.audience).strip() != self.expected_audience:
+            raise PermissionError(f"FAIL_CLOSED: Invalid IdP audience {identity.audience!r}.")
+        auth_m = str(identity.auth_method or "").strip().lower()
+        if auth_m not in self.required_auth_methods:
+            raise PermissionError(
+                f"FAIL_CLOSED: Unacceptable auth_method {identity.auth_method!r} (MFA required)."
+            )
         expected = hmac.new(
-            self._idp_secret_key,
+            self._verification_key,
             _identity_signing_payload(
                 identity.subject_id,
                 identity.issuer,
+                identity.audience,
                 identity.auth_method,
                 identity.authenticated_at,
                 identity.expires_at,
@@ -383,7 +382,13 @@ class IdentityVerifier:
             raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity authenticated_at is in the future.")
         if exp_dt <= now:
             raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity has expired.")
+        if exp_dt <= auth_dt:
+            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity expires_at must be after authenticated_at.")
         return str(identity.subject_id).strip()
+
+
+# Backwards-compatibility alias (verify-only; authenticate() permanently removed)
+IdentityVerifier = ExternalIdentityVerifier
 
 
 class SignalApprovalIssuer:
