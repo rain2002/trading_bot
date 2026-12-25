@@ -171,35 +171,30 @@ def _assert_pre_holdout(
 def _align_signal_returns_and_labels(
     signal_values: pd.Series,
     forward_returns: pd.Series,
-    label_end_timestamps: Union[pd.DatetimeIndex, pd.Series],
+    label_end_timestamps: pd.Series,
     holdout_start: pd.Timestamp,
 ) -> pd.DataFrame:
     if not isinstance(signal_values, pd.Series) or not isinstance(forward_returns, pd.Series):
         raise ValueError("FAIL_CLOSED: signal_values and forward_returns must be pandas Series.")
     if label_end_timestamps is None:
         raise ValueError("FAIL_CLOSED: Missing label_end_timestamps.")
+    if not isinstance(label_end_timestamps, pd.Series):
+        raise ValueError(
+            "FAIL_CLOSED: Positional DatetimeIndex is rejected; label_end_timestamps must be an "
+            "explicitly indexed pandas Series mapping signal_timestamp -> label_end_timestamp."
+        )
 
     h_utc = _normalize_utc_timestamp(holdout_start, "holdout_start")
     sig_idx = _assert_pre_holdout(signal_values.index, h_utc, "signal_values")
     ret_idx = _assert_pre_holdout(forward_returns.index, h_utc, "forward_returns")
 
-    if isinstance(label_end_timestamps, pd.Series):
-        lbl_map_idx = _normalize_utc_index(label_end_timestamps.index, "label_end_timestamps.index")
-        if not lbl_map_idx.equals(sig_idx):
-            raise ValueError(
-                "FAIL_CLOSED: label_end_timestamps Series index must match signal_values index exactly "
-                "(no reordered, missing, or mismatched label mappings)."
-            )
-        lbl_raw = pd.DatetimeIndex(label_end_timestamps.tolist())
-    elif isinstance(label_end_timestamps, pd.DatetimeIndex):
-        if len(label_end_timestamps) != len(sig_idx):
-            raise ValueError(
-                "FAIL_CLOSED: label_end_timestamps length must match signal_values length."
-            )
-        lbl_raw = label_end_timestamps
-    else:
-        raise ValueError("FAIL_CLOSED: label_end_timestamps must be a DatetimeIndex or indexed Series.")
-
+    lbl_map_idx = _normalize_utc_index(label_end_timestamps.index, "label_end_timestamps.index")
+    if not lbl_map_idx.equals(sig_idx):
+        raise ValueError(
+            "FAIL_CLOSED: label_end_timestamps Series index must match signal_values index exactly "
+            "(no reordered, duplicate, missing, or mismatched label mappings)."
+        )
+    lbl_raw = pd.DatetimeIndex(label_end_timestamps.tolist())
     if len(lbl_raw) == 0 or lbl_raw.tz is None or lbl_raw.isna().any():
         raise ValueError("FAIL_CLOSED: label_end_timestamps must be non-empty, non-null, and timezone-aware.")
     lbl_utc = lbl_raw.tz_convert("UTC")
@@ -288,23 +283,133 @@ def _token_signing_payload(
     return canonical.encode("utf-8")
 
 
+@dataclass(frozen=True)
+class AuthenticatedIdentity:
+    """
+    Verified human/service identity issued by an external Identity Provider (OIDC/SSO/KMS).
+    Callers cannot fabricate a valid instance without the IdP signing key.
+    """
+    subject_id: str
+    issuer: str
+    auth_method: str
+    authenticated_at: str
+    expires_at: str
+    signature: str
+
+
+def _identity_signing_payload(
+    subject_id: str,
+    issuer: str,
+    auth_method: str,
+    authenticated_at: str,
+    expires_at: str,
+) -> bytes:
+    return json.dumps(
+        {
+            "subject_id": str(subject_id).strip(),
+            "issuer": str(issuer).strip(),
+            "auth_method": str(auth_method).strip(),
+            "authenticated_at": str(authenticated_at).strip(),
+            "expires_at": str(expires_at).strip(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+class IdentityVerifier:
+    """
+    External identity verification boundary (e.g. OIDC JWT / WebAuthn / KMS attestation).
+    Production deployments MUST source `idp_secret_key` outside repository config & research code.
+    """
+
+    def __init__(self, trusted_idp_issuer: str, idp_secret_key: bytes):
+        if not trusted_idp_issuer or not str(trusted_idp_issuer).strip():
+            raise ValueError("FAIL_CLOSED: trusted_idp_issuer must be non-empty.")
+        if not isinstance(idp_secret_key, (bytes, bytearray)) or len(idp_secret_key) < 32:
+            raise ValueError("FAIL_CLOSED: idp_secret_key must be at least 32 bytes.")
+        self.trusted_idp_issuer = str(trusted_idp_issuer).strip()
+        self._idp_secret_key = bytes(idp_secret_key)
+
+    def authenticate(
+        self,
+        subject_id: str,
+        auth_method: str = "oidc_mfa",
+        ttl_seconds: int = 900,
+        as_of: Optional[datetime] = None,
+    ) -> AuthenticatedIdentity:
+        """Mints an authenticated identity assertion (represents external IdP login)."""
+        if not str(subject_id or "").strip():
+            raise PermissionError("FAIL_CLOSED: subject_id must be non-empty.")
+        now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
+        exp = now + timedelta(seconds=int(ttl_seconds))
+        auth_iso, exp_iso = now.isoformat(), exp.isoformat()
+        sig = hmac.new(
+            self._idp_secret_key,
+            _identity_signing_payload(subject_id, self.trusted_idp_issuer, auth_method, auth_iso, exp_iso),
+            hashlib.sha256,
+        ).hexdigest()
+        return AuthenticatedIdentity(
+            subject_id=str(subject_id).strip(),
+            issuer=self.trusted_idp_issuer,
+            auth_method=str(auth_method).strip(),
+            authenticated_at=auth_iso,
+            expires_at=exp_iso,
+            signature=sig,
+        )
+
+    def verify(self, identity: Optional[AuthenticatedIdentity], as_of: Optional[datetime] = None) -> str:
+        if not isinstance(identity, AuthenticatedIdentity):
+            raise PermissionError("FAIL_CLOSED: Valid AuthenticatedIdentity required.")
+        if str(identity.issuer).strip() != self.trusted_idp_issuer:
+            raise PermissionError(f"FAIL_CLOSED: Untrusted IdP issuer {identity.issuer!r}.")
+        expected = hmac.new(
+            self._idp_secret_key,
+            _identity_signing_payload(
+                identity.subject_id,
+                identity.issuer,
+                identity.auth_method,
+                identity.authenticated_at,
+                identity.expires_at,
+            ),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, str(identity.signature or "")):
+            raise PermissionError("FAIL_CLOSED: Forged or tampered AuthenticatedIdentity signature.")
+        now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
+        auth_dt = _normalize_utc_timestamp(identity.authenticated_at, "authenticated_at").to_pydatetime()
+        exp_dt = _normalize_utc_timestamp(identity.expires_at, "expires_at").to_pydatetime()
+        if (auth_dt - now).total_seconds() > 60.0:
+            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity authenticated_at is in the future.")
+        if exp_dt <= now:
+            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity has expired.")
+        return str(identity.subject_id).strip()
+
+
 class SignalApprovalIssuer:
     """
     Separate trusted issuance boundary that mints HMAC-SHA256 signed, single-use,
-    scoped ApprovalTokens. Must NEVER be exposed to research evaluation scripts.
+    scoped ApprovalTokens. Requires a verified AuthenticatedIdentity from the IdP
+    (never accepts a bare approver_id string).
     """
 
-    def __init__(self, issuer_id: str, secret_key: bytes):
+    def __init__(
+        self,
+        issuer_id: str,
+        secret_key: bytes,
+        identity_verifier: Optional[IdentityVerifier] = None,
+    ):
         if not issuer_id or not str(issuer_id).strip():
             raise ValueError("FAIL_CLOSED: issuer_id must be non-empty.")
         if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) < 32:
             raise ValueError("FAIL_CLOSED: secret_key must be at least 32 bytes.")
         self.issuer_id = str(issuer_id).strip()
         self._secret_key = bytes(secret_key)
+        self._identity_verifier = identity_verifier
 
     def issue(
         self,
-        approver_id: str,
+        approver_identity: AuthenticatedIdentity,
         requester_id: str,
         signal_id: str,
         version: str,
@@ -312,6 +417,9 @@ class SignalApprovalIssuer:
         ttl_seconds: int = 900,
         as_of: Optional[datetime] = None,
     ) -> ApprovalToken:
+        if self._identity_verifier is None:
+            raise PermissionError("FAIL_CLOSED: No trusted IdentityVerifier configured on SignalApprovalIssuer.")
+        verified_approver = self._identity_verifier.verify(approver_identity, as_of=as_of)
         if int(ttl_seconds) <= 0 or int(ttl_seconds) > 86400:
             raise ValueError("FAIL_CLOSED: ttl_seconds must be in (0, 86400].")
         now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
@@ -320,12 +428,12 @@ class SignalApprovalIssuer:
         scope = f"{signal_id}@{version}:{target_stage}"
         issued_iso = now.isoformat()
         expires_iso = exp.isoformat()
-        payload = _token_signing_payload(tid, self.issuer_id, approver_id, requester_id, scope, issued_iso, expires_iso)
+        payload = _token_signing_payload(tid, self.issuer_id, verified_approver, requester_id, scope, issued_iso, expires_iso)
         sig = hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
         return ApprovalToken(
             token_id=tid,
             issuer=self.issuer_id,
-            approver_id=str(approver_id).strip(),
+            approver_id=verified_approver,
             requester_id=str(requester_id).strip(),
             scope=scope,
             issued_at=issued_iso,
@@ -456,9 +564,11 @@ class SignalRegistry:
         self,
         db_path: str,
         authorization_policy: Optional[SignalAuthorizationPolicy] = None,
+        identity_verifier: Optional[IdentityVerifier] = None,
     ):
         self.db_path = os.path.abspath(db_path)
         self._auth_policy = authorization_policy
+        self._identity_verifier = identity_verifier
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._init_and_migrate_db()
 
@@ -553,6 +663,14 @@ class SignalRegistry:
                     );
                     """
                 )
+
+                # Fail closed on unsupported future schema versions
+                existing_ver_row = conn.execute("SELECT version FROM schema_meta WHERE id = 1").fetchone()
+                if existing_ver_row is not None and int(existing_ver_row["version"]) > CURRENT_SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"FAIL_CLOSED: Unsupported future SignalRegistry schema version "
+                        f"{existing_ver_row['version']} (max supported={CURRENT_SCHEMA_VERSION})."
+                    )
 
                 # Idempotent column migrations for legacy v1 (fa47047) tables
                 sig_cols = {r["name"] for r in conn.execute("PRAGMA table_info(signals);").fetchall()}
@@ -697,7 +815,8 @@ class SignalRegistry:
         signal_id: str,
         version: str,
         target_stage: str,
-        requested_by: str,
+        requested_by: Optional[str] = None,
+        requester_identity: Optional[AuthenticatedIdentity] = None,
         approval_token: Optional[ApprovalToken] = None,
         reason: str = "",
         validation_metrics: Optional[Dict[str, Any]] = None,
@@ -705,15 +824,15 @@ class SignalRegistry:
     ) -> Dict[str, Any]:
         if target_stage not in SIGNAL_LIFECYCLE_STAGES:
             raise ValueError(f"FAIL_CLOSED: Invalid target stage {target_stage!r}.")
-        requester = str(requested_by or "").strip()
-        if not requester:
-            raise PermissionError("FAIL_CLOSED: requested_by is required.")
 
         approver_id: Optional[str] = None
         token_id: Optional[str] = None
         if target_stage in APPROVAL_REQUIRED_STAGES:
-            if self._auth_policy is None:
-                raise PermissionError("FAIL_CLOSED: No trusted SignalAuthorizationPolicy configured.")
+            if self._auth_policy is None or self._identity_verifier is None:
+                raise PermissionError(
+                    "FAIL_CLOSED: Trusted SignalAuthorizationPolicy and IdentityVerifier required."
+                )
+            requester = self._identity_verifier.verify(requester_identity, as_of=as_of)
             self._auth_policy.verify_token(
                 token=approval_token,
                 signal_id=signal_id,
@@ -724,6 +843,10 @@ class SignalRegistry:
             )
             approver_id = approval_token.approver_id  # type: ignore[union-attr]
             token_id = approval_token.token_id  # type: ignore[union-attr]
+        else:
+            requester = str(requested_by or "").strip()
+            if not requester:
+                raise PermissionError("FAIL_CLOSED: requested_by is required.")
 
         now_iso = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").isoformat()
         with self._conn_ctx() as conn:
