@@ -1062,6 +1062,291 @@ def test_normal_consecutive_rebalances_after_prior_fills_reconcile(tmp_path, mon
     assert executor.submitted == []
 
 
+def _write_legacy_state_and_trades(tmp_path, state_override=None, trade_rows=None):
+    import csv, json
+    legacy_state = {
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-12",
+        "last_session_date": "2026-12-25",
+        "risk_off": False,
+        "rebal_pending": False,
+        "mom_ranked": [],
+        "lowvol_ranked": [],
+        "fundamentals_ym": "2026-12",
+        "fundamentals_cache": {},
+        "hwm": 100000.0,
+    }
+    if state_override:
+        legacy_state.update(state_override)
+    (tmp_path / "state.json").write_text(json.dumps(legacy_state), encoding="utf-8")
+    if trade_rows is not None:
+        with open(tmp_path / "trades.csv", "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=["timestamp", "session_date", "mode", "symbol", "side", "quantity", "price_hint", "status", "order_id"],
+            )
+            writer.writeheader()
+            for r in trade_rows:
+                writer.writerow(r)
+
+
+def test_legacy_state_no_order_intents_blocks_when_broker_history_incomplete(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    _write_legacy_state_and_trades(
+        tmp_path,
+        trade_rows=[{
+            "timestamp": "2026-12-08 01:57:00",
+            "session_date": "2026-12-08",
+            "mode": "MOM",
+            "symbol": "SN",
+            "side": "buy",
+            "quantity": "35",
+            "price_hint": "262.71",
+            "status": "SUBMITTED",
+            "order_id": "dba7835e-3879-4905-a057-0c0b63cea54f",
+        }],
+    )
+    # Broker history is missing the historical SUBMITTED order -> MUST fail closed (never infer!)
+    broker = _MockBroker(positions={}, recent_orders=[], open_orders=[])
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="LEGACY_ORDER_MISSING_FROM_BROKER_HISTORY"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert executor.submitted == []
+    st = mod._load_state()
+    assert st["migration_status"] == "PENDING_MANUAL_REVIEW"
+    assert st["rebalance_baseline_positions"] is None
+    assert "original_state_snapshot" in st["migration_evidence"]
+
+
+def test_legacy_state_historical_submitted_not_assumed_filled_and_succeeds_when_verified(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    oid_buy = "11111111-1111-1111-1111-111111111111"
+    oid_canceled = "22222222-2222-2222-2222-222222222222"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        trade_rows=[
+            {"timestamp": "2026-12-08 01:57:00", "session_date": "2026-12-08", "mode": "MOM",
+             "symbol": "STK00", "side": "buy", "quantity": "10", "price_hint": "100.0", "status": "SUBMITTED", "order_id": oid_buy},
+            {"timestamp": "2026-12-08 01:57:00", "session_date": "2026-12-08", "mode": "MOM",
+             "symbol": "STK01", "side": "buy", "quantity": "10", "price_hint": "100.0", "status": "SUBMITTED", "order_id": oid_canceled},
+        ],
+    )
+    # Broker proves oid_buy FILLED (10) and oid_canceled CANCELED (0). Positions show STK00: 10, STK01: 0.
+    broker = _MockBroker(
+        positions={"STK00": 10.0},
+        recent_orders=[
+            {"id": oid_buy, "client_order_id": "legacy-buy-1", "symbol": "STK00", "side": "BUY",
+             "qty": 10, "filled_qty": 10, "filled_avg_price": 100.0, "status": "FILLED", "submitted_at": "2026-12-08T01:57:00Z"},
+            {"id": oid_canceled, "client_order_id": "legacy-can-1", "symbol": "STK01", "side": "BUY",
+             "qty": 10, "filled_qty": 0, "filled_avg_price": 0.0, "status": "CANCELED", "submitted_at": "2026-12-08T01:57:00Z"},
+        ],
+    )
+    executor = _MockExecutor(broker)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers,
+        now_utc_override=datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+    )
+    st = mod._load_state()
+    assert st["schema_version"] == 2
+    assert st["migration_status"] == "MIGRATED"
+    assert st["rebalance_baseline_positions"]["STK00"] == 10.0
+    assert st["order_intents"]["legacy-buy-1"]["filled_qty"] == 10.0
+    assert st["order_intents"]["legacy-can-1"]["filled_qty"] == 0.0
+
+
+def test_legacy_bootstrap_blocks_on_open_orders_and_stale_positions(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    oid = "33333333-3333-3333-3333-333333333333"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        trade_rows=[
+            {"timestamp": "2026-12-08 01:57:00", "session_date": "2026-12-08", "mode": "MOM",
+             "symbol": "STK00", "side": "buy", "quantity": "10", "price_hint": "100.0", "status": "SUBMITTED", "order_id": oid},
+        ],
+    )
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Existing open order blocks bootstrap
+    open_broker = _MockBroker(open_orders=[{"id": "open-1", "symbol": "STK00", "side": "BUY", "status": "NEW"}])
+    open_exec = _MockExecutor(open_broker)
+    with pytest.raises(RuntimeError, match="OPEN_ORDERS_PRESENT_AT_BOOTSTRAP"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=open_broker, executor=open_exec,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert open_exec.submitted == []
+
+    # 2. Filled historical order with stale position snapshot (positions={}) blocks bootstrap
+    stale_broker = _MockBroker(
+        positions={},
+        recent_orders=[
+            {"id": oid, "client_order_id": "leg-1", "symbol": "STK00", "side": "BUY",
+             "qty": 10, "filled_qty": 10, "filled_avg_price": 100.0, "status": "FILLED", "submitted_at": "2026-12-08T01:57:00Z"},
+        ],
+    )
+    stale_exec = _MockExecutor(stale_broker)
+    with pytest.raises(RuntimeError, match="LEGACY_POSITION_MISMATCH"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=stale_broker, executor=stale_exec,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert stale_exec.submitted == []
+    assert mod._load_state()["migration_status"] == "PENDING_MANUAL_REVIEW"
+
+
+def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    oid = "44444444-4444-4444-4444-444444444444"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        trade_rows=[
+            {"timestamp": "2026-12-08 01:57:00", "session_date": "2026-12-08", "mode": "MOM",
+             "symbol": "STK00", "side": "buy", "quantity": "10", "price_hint": "100.0", "status": "SUBMITTED", "order_id": oid},
+        ],
+    )
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    # First attempt fails closed (simulating interrupted/stale broker)
+    b1 = _MockBroker(positions={}, recent_orders=[])
+    with pytest.raises(RuntimeError, match="LEGACY_ORDER_MISSING_FROM_BROKER_HISTORY"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=b1, executor=_MockExecutor(b1),
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    orig_snap = mod._load_state()["migration_evidence"]["original_state_snapshot"]
+
+    # Restart with complete broker history -> completes migration cleanly and preserves original snapshot history
+    b2 = _MockBroker(
+        positions={"STK00": 10.0},
+        recent_orders=[
+            {"id": oid, "client_order_id": "leg-r", "symbol": "STK00", "side": "BUY",
+             "qty": 10, "filled_qty": 10, "filled_avg_price": 100.0, "status": "FILLED", "submitted_at": "2026-12-08T01:57:00Z"},
+        ],
+    )
+    e2 = _MockExecutor(b2)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=b2, executor=e2,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    st_after = mod._load_state()
+    assert orig_snap["last_rebal_ym"] == "2026-12"
+    assert st_after["schema_version"] == 2
+    assert st_after["migration_status"] == "MIGRATED"
+    baseline_after = dict(st_after["rebalance_baseline_positions"])
+
+    # Repeated run does NOT re-run migration or corrupt baseline/intents
+    mod.run_cycle(
+        skip_fundamentals=True, broker=b2, executor=_MockExecutor(b2),
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    st_repeat = mod._load_state()
+    assert st_repeat["schema_version"] == 2
+    assert st_repeat["migration_status"] == "MIGRATED"
+    assert st_repeat["rebalance_baseline_positions"]["STK00"] == baseline_after["STK00"]
+
+
+def test_legacy_state_corrupted_json_and_invalid_schema_fail_closed(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Corrupt JSON
+    (tmp_path / "state.json").write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Corrupted state JSON"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+
+    # 2. Unsupported schema version
+    _write_legacy_state_and_trades(tmp_path, state_override={"schema_version": 99})
+    with pytest.raises(RuntimeError, match="schema_version"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+
+
+def test_sell_fills_exceeding_verified_baseline_fail_closed_without_clamping(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+
+    # 1. reconcile_positions_with_fills rejects baseline + net_confirmed_fills < 0
+    state = {
+        "schema_version": 2,
+        "migration_status": "MIGRATED",
+        "active_rebalance_id": "2026-12-MOM",
+        "rebalance_baseline_positions": {"OLD_EXIT": 10.0},
+        "order_intents": {
+            "cid-oversell": {
+                "rebalance_id": "2026-12-MOM",
+                "symbol": "OLD_EXIT",
+                "side": "SELL",
+                "filled_qty": 25.0,
+                "reconciled_filled_qty": 0.0,
+                "status": "FILLED",
+            }
+        },
+    }
+    with pytest.raises(RuntimeError, match="Impossible negative expected position"):
+        mod.reconcile_positions_with_fills(state, "2026-12-MOM", {"OLD_EXIT": 0.0})
+
+    # 2. bootstrap_legacy_state rejects sell fills exceeding zero baseline
+    oid_sell = "55555555-5555-5555-5555-555555555555"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        trade_rows=[
+            {"timestamp": "2026-12-11 12:08:02", "session_date": "2026-12-11", "mode": "LOWVOL",
+             "symbol": "OLD_EXIT", "side": "sell", "quantity": "15", "price_hint": "50.0", "status": "SUBMITTED", "order_id": oid_sell},
+        ],
+    )
+    broker = _MockBroker(
+        positions={},
+        recent_orders=[
+            {"id": oid_sell, "client_order_id": "leg-sell", "symbol": "OLD_EXIT", "side": "SELL",
+             "qty": 15, "filled_qty": 15, "filled_avg_price": 50.0, "status": "FILLED", "submitted_at": "2026-12-11T12:08:02Z"},
+        ],
+    )
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="NEGATIVE_EXPECTED_POSITION_FROM_SELL_FILLS"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert executor.submitted == []
+
+
 def test_completed_sell_proceeds_to_buy_phase_without_duplicate_sell(tmp_path, monkeypatch):
     from datetime import datetime, timezone
 
@@ -1135,6 +1420,8 @@ def test_crash_recovery_intended_order_adopted_or_retried_safely(tmp_path, monke
     # 1) adopted_cid reached Alpaca before crash (now ACCEPTED in broker.open_orders)
     # 2) retried_cid never reached Alpaca before crash (absent at broker)
     state = {
+        "schema_version": 2,
+        "migration_status": "MIGRATED",
         "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
         "last_rebal_ym": "2026-12",
         "last_session_date": "2026-12-25",

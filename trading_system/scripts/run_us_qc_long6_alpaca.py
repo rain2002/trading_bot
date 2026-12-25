@@ -298,6 +298,7 @@ def _download_panels(tickers: List[str], period: str = "400d") -> Tuple[pd.DataF
 
 TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
 OPEN_ORDER_STATUSES = {"NEW", "ACCEPTED", "PENDING_NEW", "PARTIALLY_FILLED", "SUBMITTED", "ACCEPTED_FOR_BIDDING", "PENDING_CANCEL", "PENDING_REPLACE"}
+STATE_SCHEMA_VERSION = 2
 
 
 def _build_client_order_id(rebalance_id: str, symbol: str, side: str, attempt: int) -> str:
@@ -522,7 +523,13 @@ def reconcile_positions_with_fills(
     # Verify every symbol that has unreconciled fills across ANY rebalance_id
     for sym, net_fill in sorted(net_fills.items()):
         base_qty = baseline.get(sym, 0.0)
-        expected_qty = max(0.0, base_qty + net_fill)
+        raw_expected_qty = base_qty + net_fill
+        if raw_expected_qty < -eps:
+            raise RuntimeError(
+                f"Fail-Closed: Impossible negative expected position for {sym}: "
+                f"baseline ({base_qty}) + net_confirmed_fills ({net_fill}) = {raw_expected_qty}."
+            )
+        expected_qty = 0.0 if raw_expected_qty < 0.0 else raw_expected_qty
         actual_qty = broker_pos.get(sym, 0.0)
         if abs(actual_qty - expected_qty) > eps:
             discrepancies[sym] = {
@@ -544,16 +551,272 @@ def reconcile_positions_with_fills(
     return effective_pos, discrepancies
 
 
+def _read_legacy_trades_csv(trades_csv_path: str) -> List[Dict[str, str]]:
+    """Read historical trade records; fail closed on malformed CSV payloads."""
+    if not os.path.exists(trades_csv_path):
+        return []
+    rows: List[Dict[str, str]] = []
+    try:
+        with open(trades_csv_path, "r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            if not reader.fieldnames:
+                return []
+            required_cols = {"symbol", "side", "quantity", "order_id"}
+            missing = required_cols - set(reader.fieldnames)
+            if missing:
+                raise RuntimeError(f"Fail-Closed: Legacy trades CSV missing required columns: {sorted(missing)}.")
+            for row in reader:
+                if not row or not any((v or "").strip() for v in row.values()):
+                    continue
+                rows.append({k: (v or "").strip() for k, v in row.items() if k is not None})
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Fail-Closed: Failed to parse legacy trades CSV ({trades_csv_path}): {exc}") from exc
+    return rows
+
+
+def _needs_legacy_bootstrap(state: Dict[str, Any], trades_csv_path: str) -> bool:
+    """Determine whether state requires explicit legacy migration/bootstrap."""
+    ver = state.get("schema_version")
+    status = state.get("migration_status")
+    if ver is not None:
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver != STATE_SCHEMA_VERSION:
+            raise RuntimeError(f"Fail-Closed: Unsupported/corrupted state schema_version: {ver!r}.")
+    if status is not None and status not in ("NOT_REQUIRED", "MIGRATED", "PENDING_MANUAL_REVIEW"):
+        raise RuntimeError(f"Fail-Closed: Corrupted migration_status: {status!r}.")
+    if status == "PENDING_MANUAL_REVIEW":
+        return True
+    if ver == STATE_SCHEMA_VERSION and status in ("NOT_REQUIRED", "MIGRATED"):
+        return False
+    # Missing schema_version or migration_status -> legacy state if persisted or trade log exists
+    return True
+
+
+def bootstrap_legacy_state(
+    state: Dict[str, Any],
+    broker: Any,
+    positions: Any,
+    trades_csv_path: str,
+    now_utc: datetime,
+    eps: float = 1e-6,
+) -> Dict[str, Any]:
+    """
+    Explicit, idempotent, fail-closed migration from legacy QC_US_LONG6 state
+    (no schema_version / order_intents / baseline) to STATE_SCHEMA_VERSION = 2.
+
+    Safety invariants:
+    - Never infer that a historical SUBMITTED CSV row was filled.
+    - Never infer that an absent broker order was never submitted or filled.
+    - Never establish a baseline if any open order exists, any legacy trade is
+      missing from broker history or non-terminal, any sell-fill total makes
+      expected position negative, or broker positions disagree with cumulative
+      broker-confirmed fills.
+    - On any failure, preserve the original state fields and persist auditable
+      migration_evidence with migration_status = "PENDING_MANUAL_REVIEW", then
+      raise RuntimeError so NO orders are planned or submitted.
+    """
+    if not isinstance(state, dict):
+        raise RuntimeError("Fail-Closed: Corrupted legacy state (expected dict).")
+
+    broker_pos = _normalize_positions(positions, label="broker")
+    open_orders = list(broker.get_open_orders())
+    recent_orders = list(broker.get_recent_orders(limit=500))
+    legacy_trades = _read_legacy_trades_csv(trades_csv_path)
+
+    # Preserve original snapshot once on first bootstrap attempt for audit trail
+    existing_ev = state.get("migration_evidence") if isinstance(state.get("migration_evidence"), dict) else {}
+    original_snapshot = existing_ev.get("original_state_snapshot")
+    if original_snapshot is None:
+        original_snapshot = {
+            k: v for k, v in state.items()
+            if k not in ("migration_evidence", "migration_status", "schema_version")
+        }
+
+    def _fail_bootstrap(reason: str, details: Dict[str, Any]) -> None:
+        state["migration_status"] = "PENDING_MANUAL_REVIEW"
+        state["migration_evidence"] = {
+            "attempted_at": now_utc.isoformat(),
+            "reason": reason,
+            "details": details,
+            "legacy_trades_count": len(legacy_trades),
+            "open_orders_count": len(open_orders),
+            "recent_orders_count": len(recent_orders),
+            "broker_positions": broker_pos,
+            "original_state_snapshot": original_snapshot,
+            "recovery_action_required": (
+                "Explicitly reconcile historical Alpaca orders and positions, resolve any open or "
+                "missing orders, and re-run migration before resuming automated order submission."
+            ),
+        }
+        _save_state(state)
+        raise RuntimeError(f"Fail-Closed: Legacy state migration blocked ({reason}). Manual recovery required.")
+
+    # 1. Fail closed if any broker open order exists during bootstrap
+    if open_orders:
+        _fail_bootstrap(
+            "OPEN_ORDERS_PRESENT_AT_BOOTSTRAP",
+            {
+                "open_order_ids": [str(o.get("id") or o.get("client_order_id") or "") for o in open_orders],
+            },
+        )
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for o in recent_orders:
+        oid = str(o.get("id") or "")
+        if oid:
+            by_id[oid] = o
+
+    # 2. Verify every legacy trade row against authoritative broker history
+    migrated_intents: Dict[str, Dict[str, Any]] = {}
+    missing_order_ids: List[str] = []
+    non_terminal_order_ids: List[str] = []
+    mismatched_orders: List[Dict[str, Any]] = []
+    verified_broker_ids: set = set()
+
+    for row in legacy_trades:
+        oid = row.get("order_id", "")
+        sym = row.get("symbol", "").replace(".", "-").upper()
+        side = row.get("side", "").upper()
+        if not oid:
+            _fail_bootstrap("LEGACY_TRADE_MISSING_ORDER_ID", {"row": row})
+        if not sym or side not in ("BUY", "SELL"):
+            _fail_bootstrap("LEGACY_TRADE_INVALID_SYMBOL_OR_SIDE", {"row": row})
+        matched = by_id.get(oid)
+        if matched is None:
+            missing_order_ids.append(oid)
+            continue
+        b_sym = str(matched.get("symbol") or "").replace(".", "-").upper()
+        b_side = str(matched.get("side") or "").upper()
+        b_status = str(matched.get("status") or "UNKNOWN").upper()
+        if b_sym != sym or b_side != side:
+            mismatched_orders.append({"order_id": oid, "csv": (sym, side), "broker": (b_sym, b_side)})
+            continue
+        if b_status not in TERMINAL_ORDER_STATUSES:
+            non_terminal_order_ids.append(oid)
+            continue
+        fq = _validate_finite_non_negative(matched.get("filled_qty", 0.0), f"legacy order {oid} filled_qty")
+        intended = _validate_finite_non_negative(matched.get("qty", row.get("quantity", 0)), f"legacy order {oid} qty")
+        avg_px = _validate_finite_non_negative(matched.get("filled_avg_price", 0.0), f"legacy order {oid} avg_fill_price")
+        cid = str(matched.get("client_order_id") or f"legacy-{oid}")
+        migrated_intents[cid] = {
+            "rebalance_id": "legacy-migrated",
+            "client_order_id": cid,
+            "order_id": oid,
+            "symbol": b_sym,
+            "side": b_side,
+            "intended_qty": int(round(intended)),
+            "filled_qty": fq,
+            "reconciled_filled_qty": fq,
+            "avg_fill_price": avg_px,
+            "attempt": 1,
+            "submitted_at": str(matched.get("submitted_at") or row.get("timestamp") or now_utc.isoformat()),
+            "status": b_status,
+            "last_error": None,
+            "migrated": True,
+        }
+        verified_broker_ids.add(oid)
+
+    if missing_order_ids:
+        _fail_bootstrap("LEGACY_ORDER_MISSING_FROM_BROKER_HISTORY", {"missing_order_ids": missing_order_ids})
+    if mismatched_orders:
+        _fail_bootstrap("LEGACY_ORDER_METADATA_MISMATCH", {"mismatched_orders": mismatched_orders})
+    if non_terminal_order_ids:
+        _fail_bootstrap("LEGACY_ORDER_NON_TERMINAL", {"non_terminal_order_ids": non_terminal_order_ids})
+
+    # Include any additional terminal broker recent orders not present in local CSV
+    for oid, o in by_id.items():
+        if oid in verified_broker_ids:
+            continue
+        b_status = str(o.get("status") or "UNKNOWN").upper()
+        if b_status not in TERMINAL_ORDER_STATUSES:
+            _fail_bootstrap("UNTRACKED_BROKER_ORDER_NON_TERMINAL", {"order_id": oid, "status": b_status})
+        fq = _validate_finite_non_negative(o.get("filled_qty", 0.0), f"broker order {oid} filled_qty")
+        if fq <= eps:
+            continue
+        b_sym = str(o.get("symbol") or "").replace(".", "-").upper()
+        b_side = str(o.get("side") or "").upper()
+        if not b_sym or b_side not in ("BUY", "SELL"):
+            _fail_bootstrap("UNTRACKED_BROKER_ORDER_INVALID_METADATA", {"order_id": oid})
+        intended = _validate_finite_non_negative(o.get("qty", fq), f"broker order {oid} qty")
+        avg_px = _validate_finite_non_negative(o.get("filled_avg_price", 0.0), f"broker order {oid} avg_fill_price")
+        cid = str(o.get("client_order_id") or f"legacy-{oid}")
+        migrated_intents[cid] = {
+            "rebalance_id": "legacy-migrated",
+            "client_order_id": cid,
+            "order_id": oid,
+            "symbol": b_sym,
+            "side": b_side,
+            "intended_qty": int(round(intended)),
+            "filled_qty": fq,
+            "reconciled_filled_qty": fq,
+            "avg_fill_price": avg_px,
+            "attempt": 1,
+            "submitted_at": str(o.get("submitted_at") or now_utc.isoformat()),
+            "status": b_status,
+            "last_error": None,
+            "migrated": True,
+        }
+
+    # 3. Reconcile cumulative broker-confirmed fills from zero baseline against broker positions
+    net_fills: Dict[str, float] = {}
+    for rec in migrated_intents.values():
+        fq = float(rec["filled_qty"])
+        if fq <= eps:
+            continue
+        sym = rec["symbol"]
+        delta = fq if rec["side"] == "BUY" else -fq
+        net_fills[sym] = net_fills.get(sym, 0.0) + delta
+
+    position_mismatches: Dict[str, Dict[str, float]] = {}
+    for sym in sorted(set(net_fills.keys()) | set(broker_pos.keys())):
+        raw_expected = net_fills.get(sym, 0.0)
+        if raw_expected < -eps:
+            _fail_bootstrap(
+                "NEGATIVE_EXPECTED_POSITION_FROM_SELL_FILLS",
+                {"symbol": sym, "baseline": 0.0, "net_confirmed_fills": raw_expected, "broker": broker_pos.get(sym, 0.0)},
+            )
+        expected = 0.0 if raw_expected < 0.0 else raw_expected
+        actual = broker_pos.get(sym, 0.0)
+        if abs(actual - expected) > eps:
+            position_mismatches[sym] = {"expected": expected, "broker": actual, "net_fill": raw_expected}
+
+    if position_mismatches:
+        _fail_bootstrap("LEGACY_POSITION_MISMATCH", {"position_mismatches": position_mismatches})
+
+    # 4. Migration succeeded with full evidence: establish verified baseline and schema v2
+    state["order_intents"] = migrated_intents
+    state["rebalance_baseline_positions"] = dict(broker_pos)
+    state["rebalance_baseline_id"] = state.get("active_rebalance_id") or "legacy-migrated"
+    state["schema_version"] = STATE_SCHEMA_VERSION
+    state["migration_status"] = "MIGRATED"
+    state["migration_evidence"] = {
+        "migrated_at": now_utc.isoformat(),
+        "legacy_trades_count": len(legacy_trades),
+        "reconciled_orders_count": len(migrated_intents),
+        "verified_baseline_positions": dict(broker_pos),
+    }
+    _save_state(state)
+    return state
+
+
 def _load_state() -> Dict[str, Any]:
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            st = json.load(f)
-            st.setdefault("active_rebalance_id", None)
-            st.setdefault("order_intents", {})
-            st.setdefault("rebalance_baseline_id", None)
-            st.setdefault("rebalance_baseline_positions", None)
-            return st
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                st = json.load(f)
+        except Exception as exc:
+            raise RuntimeError(f"Fail-Closed: Corrupted state JSON ({STATE_FILE}): {exc}") from exc
+        if not isinstance(st, dict):
+            raise RuntimeError(f"Fail-Closed: Corrupted state JSON ({STATE_FILE}): expected object.")
+        st.setdefault("active_rebalance_id", None)
+        st.setdefault("order_intents", {})
+        st.setdefault("rebalance_baseline_id", None)
+        st.setdefault("rebalance_baseline_positions", None)
+        return st
     return {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "migration_status": "NOT_REQUIRED",
         "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
         "last_rebal_ym": None,
         "last_session_date": None,
@@ -635,6 +898,12 @@ def run_cycle(
     now_utc = now_utc_override or datetime.now(timezone.utc)
     cur_ym = f"{now_utc.year:04d}-{now_utc.month:02d}"
     session_date = now_utc.strftime("%Y-%m-%d")
+
+    # Step -1: Explicit legacy state bootstrap/migration before ANY order planning or submission.
+    if connected and not dry_run and _needs_legacy_bootstrap(state, TRADES_CSV):
+        bootstrap_legacy_state(state, broker, positions, TRADES_CSV, now_utc)
+    elif not dry_run and _needs_legacy_bootstrap(state, TRADES_CSV):
+        raise RuntimeError("Fail-Closed: Legacy state migration requires connected Alpaca Paper broker.")
 
     # Step 0: Reconcile all open & locally pending orders from broker BEFORE planning new orders.
     unresolved_pairs: set = set()
