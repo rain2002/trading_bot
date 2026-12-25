@@ -111,14 +111,18 @@ def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
     submitted_ids = []
 
     class FakeBroker:
-        def __init__(self, **kwargs): pass
+        def __init__(self, **kwargs):
+            self.base_url = "https://paper-api.alpaca.markets"
         def is_connected(self): return True
         def get_account_details(self): return {"equity": 100000.0, "cash": 100000.0}
         def get_positions(self): return {}
+        def get_open_orders(self): return []
+        def get_recent_orders(self, limit=500): return []
         def cancel_pending_buy_orders(self): return 0
 
     class FakeExec:
         def __init__(self, **kwargs):
+            self.base_url = "https://paper-api.alpaca.markets"
             self.calls = 0
         def submit_order(self, order):
             self.calls += 1

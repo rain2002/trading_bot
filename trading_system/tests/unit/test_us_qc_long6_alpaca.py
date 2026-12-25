@@ -407,3 +407,310 @@ def test_cancel_pending_buy_orders_fails_closed_on_error(monkeypatch):
     with pytest.raises(OrderExecutionError, match="Failed to cancel pending buy order"):
         broker.cancel_pending_buy_orders()
 
+
+def test_filled_order_with_stale_position_snapshot_keeps_rebal_pending(tmp_path, monkeypatch):
+    """
+    A terminal FILLED order whose broker position snapshot has not yet updated
+    MUST NOT falsely clear rebal_pending.
+    NOTE: This test also documents current runner behavior: because the FILLED
+    order is no longer in unresolved_pairs while broker.positions is still empty,
+    the runner treats the target as unfilled and submits a replacement attempt (-a2).
+    """
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    # Cycle 1: submit initial buys
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    assert len(executor.submitted) == 10
+    first_ord = dict(broker.open_orders[0])
+
+    # Move all orders to FILLED in broker recent_orders, but leave broker.positions EMPTY (stale snapshot)
+    broker.recent_orders = [
+        {**o, "status": "FILLED", "filled_qty": o["qty"], "filled_avg_price": 100.0}
+        for o in broker.open_orders
+    ]
+    broker.open_orders = []
+    broker.positions = {}
+
+    t1 = datetime(2026, 12, 25, 16, 5, 0, tzinfo=timezone.utc)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t1,
+    )
+    st = mod._load_state()
+    assert st["order_intents"][first_ord["client_order_id"]]["status"] == "FILLED"
+    # Critical invariant: rebalance must NOT be falsely marked complete
+    assert st["rebal_pending"] is True
+
+
+def test_completed_sell_proceeds_to_buy_phase_without_duplicate_sell(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    closes["OLD_EXIT"] = pd.Series(50.0, index=closes.index)
+    vols["OLD_EXIT"] = pd.Series(1_000_000.0, index=vols.index)
+
+    broker = _MockBroker(
+        positions={"OLD_EXIT": 100.0},
+        cash=5_000.0,
+        equity=10_000.0,
+        open_orders=[],
+    )
+    executor = _MockExecutor(broker)
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    # Cycle 1: sell OLD_EXIT; buys are planned or blocked after sell submission
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    sell_submits_1 = [o for o in executor.submitted if o["symbol"] == "OLD_EXIT" and o["side"].upper() == "SELL"]
+    assert len(sell_submits_1) == 1
+    sell_cid = sell_submits_1[0]["client_order_id"]
+
+    # Broker fills the sell and updates cash & positions
+    broker.recent_orders = [
+        {**o, "status": "FILLED", "filled_qty": o["qty"], "filled_avg_price": 50.0}
+        for o in broker.open_orders
+        if o["client_order_id"] == sell_cid
+    ]
+    broker.open_orders = [o for o in broker.open_orders if o["client_order_id"] != sell_cid]
+    broker.positions = {}
+    broker.cash = 10_000.0
+    broker.equity = 10_000.0
+
+    # Cycle 2: buy phase executes; ZERO duplicate sells submitted for OLD_EXIT
+    executor.submitted.clear()
+    t1 = datetime(2026, 12, 25, 17, 0, 0, tzinfo=timezone.utc)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t1,
+    )
+    st = mod._load_state()
+    assert st["order_intents"][sell_cid]["status"] == "FILLED"
+    sell_submits_2 = [o for o in executor.submitted if o["symbol"] == "OLD_EXIT" and o["side"].upper() == "SELL"]
+    buy_submits_2 = [o for o in executor.submitted if o["side"].upper() == "BUY"]
+    assert sell_submits_2 == []
+    assert buy_submits_2
+
+
+def test_crash_recovery_intended_order_adopted_or_retried_safely(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    # First run with dry_run=False and broker holding a pre-crash accepted order
+    # Determine ranked symbols deterministically via compute_qc_long6_rankings
+    mom_ranked, _, _ = mod.compute_qc_long6_rankings(closes, vols, quality_meta=None)
+    selected = mod.select_with_buffer(mom_ranked, [])
+    adopted_sym = selected[0]
+    retried_sym = selected[1]
+    rebal_id = "2026-12-MOM"
+    adopted_cid = f"qc6-{rebal_id}-{adopted_sym}-buy-a1"
+    retried_cid = f"qc6-{rebal_id}-{retried_sym}-buy-a1"
+
+    # Simulate pre-crash state with two write-ahead INTENDED records:
+    # 1) adopted_cid reached Alpaca before crash (now ACCEPTED in broker.open_orders)
+    # 2) retried_cid never reached Alpaca before crash (absent at broker)
+    state = {
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-12",
+        "last_session_date": "2026-12-25",
+        "risk_off": False,
+        "rebal_pending": True,
+        "active_rebalance_id": rebal_id,
+        "order_intents": {
+            adopted_cid: {
+                "rebalance_id": rebal_id,
+                "client_order_id": adopted_cid,
+                "order_id": "",
+                "symbol": adopted_sym,
+                "side": "BUY",
+                "intended_qty": 50,
+                "filled_qty": 0.0,
+                "avg_fill_price": 0.0,
+                "attempt": 1,
+                "submitted_at": "2026-12-25T15:59:00+00:00",
+                "status": "INTENDED",
+                "last_error": None,
+            },
+            retried_cid: {
+                "rebalance_id": rebal_id,
+                "client_order_id": retried_cid,
+                "order_id": "",
+                "symbol": retried_sym,
+                "side": "BUY",
+                "intended_qty": 50,
+                "filled_qty": 0.0,
+                "avg_fill_price": 0.0,
+                "attempt": 1,
+                "submitted_at": "2026-12-25T15:59:00+00:00",
+                "status": "INTENDED",
+                "last_error": None,
+            },
+        },
+        "mom_ranked": mom_ranked,
+        "lowvol_ranked": [],
+        "fundamentals_ym": "2026-12",
+        "fundamentals_cache": {},
+        "hwm": 100_000.0,
+    }
+    mod._save_state(state)
+
+    broker = _MockBroker(
+        open_orders=[{
+            "id": "ord-crash-adopted",
+            "client_order_id": adopted_cid,
+            "symbol": adopted_sym,
+            "side": "BUY",
+            "qty": 50,
+            "filled_qty": 0,
+            "filled_avg_price": 0.0,
+            "status": "ACCEPTED",
+            "submitted_at": "2026-12-25T15:59:01Z",
+        }]
+    )
+    executor = _MockExecutor(broker)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    st = mod._load_state()
+    submitted_cids = [o["client_order_id"] for o in executor.submitted]
+    # Adopted order must NOT be resubmitted
+    assert adopted_cid not in submitted_cids
+    assert all(o["symbol"] != adopted_sym for o in executor.submitted)
+    assert st["order_intents"][adopted_cid]["order_id"] == "ord-crash-adopted"
+    assert st["order_intents"][adopted_cid]["status"] == "ACCEPTED"
+    # Never-reached-broker INTENDED order MUST reuse the exact same client_order_id (-a1)
+    assert retried_cid in submitted_cids
+    assert st["rebal_pending"] is True
+
+
+def test_unrelated_manual_open_order_enforces_account_wide_blocking_policy(tmp_path, monkeypatch):
+    """
+    Explicitly verifies and documents the account-wide open-order blocking policy:
+    1. Any unrelated open SELL order blocks ALL planned buys and keeps rebal_pending=True.
+    2. Any unrelated open BUY order adds its ID to unresolved_cids and keeps rebal_pending=True.
+    """
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    # Case 1: Unrelated manual open SELL blocks ALL buys and keeps rebal_pending True
+    sell_broker = _MockBroker(
+        open_orders=[{
+            "id": "manual-sell-1",
+            "client_order_id": "manual-user-sell-xyz",
+            "symbol": "MANUAL_XYZ",
+            "side": "SELL",
+            "qty": 10,
+            "filled_qty": 0,
+            "filled_avg_price": 0.0,
+            "status": "NEW",
+            "submitted_at": "2026-12-25T15:00:00Z",
+        }]
+    )
+    sell_exec = _MockExecutor(sell_broker)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=sell_broker, executor=sell_exec,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    assert sell_exec.submitted == []
+    assert mod._load_state()["rebal_pending"] is True
+
+    # Case 2: Unrelated manual open BUY keeps rebal_pending True even if strategy buys are submitted
+    buy_broker = _MockBroker(
+        open_orders=[{
+            "id": "manual-buy-1",
+            "client_order_id": "manual-user-buy-xyz",
+            "symbol": "MANUAL_XYZ",
+            "side": "BUY",
+            "qty": 5,
+            "filled_qty": 0,
+            "filled_avg_price": 0.0,
+            "status": "NEW",
+            "submitted_at": "2026-12-25T15:00:00Z",
+        }]
+    )
+    buy_exec = _MockExecutor(buy_broker)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=buy_broker, executor=buy_exec,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    assert mod._load_state()["rebal_pending"] is True
+    assert all(o["symbol"] != "MANUAL_XYZ" for o in buy_exec.submitted)
+
+
+def test_broker_status_query_failure_submits_zero_orders(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    broker = _MockBroker()
+    broker.fail_status_lookup = True
+    executor = _MockExecutor(broker)
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(RuntimeError, match="503"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+
+
+def test_repeated_execution_after_completed_rebalance_submits_zero_orders(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    mom_ranked, _, _ = mod.compute_qc_long6_rankings(closes, vols, quality_meta=None)
+    selected = mod.select_with_buffer(mom_ranked, [])
+    prices = {s: float(closes[s].dropna().iloc[-1]) for s in selected}
+
+    # Build an already-settled portfolio matching target weights (10% equity per name, minimal cash)
+    equity = 100_000.0
+    target_val = equity * 0.095
+    positions = {s: round(target_val / prices[s], 0) for s in selected}
+    invested = sum(positions[s] * prices[s] for s in selected)
+    cash = equity - invested
+
+    broker = _MockBroker(positions=positions, cash=cash, equity=equity)
+    executor = _MockExecutor(broker)
+
+    # Cycle 1: ranks and sees portfolio already at target -> completes rebalance
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    st1 = mod._load_state()
+    assert st1["rebal_pending"] is False
+    assert executor.submitted == []
+
+    # Cycle 2 (repeated run on same month/rebalance): ZERO orders submitted, stays completed
+    t1 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+    mod.run_cycle(
+        skip_fundamentals=True, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t1,
+    )
+    st2 = mod._load_state()
+    assert st2["rebal_pending"] is False
+    assert executor.submitted == []
+
