@@ -325,14 +325,17 @@ def _next_attempt_number(state: Dict[str, Any], rebalance_id: str, symbol: str, 
 def _fetch_orders_complete(broker: Any, limit: int = 500) -> List[Dict[str, Any]]:
     """
     Retrieve broker order history with explicit completeness proof.
-    Uses paginated get_all_orders_complete() when available; otherwise falls back
-    to get_recent_orders(limit=limit) and fails closed if a full page is returned
-    without proof of exhaustion.
+    Requires `{"orders": [...], "complete": True}` from `get_all_orders_complete()`.
+    For legacy/mock adapters exposing only `get_recent_orders(limit=limit)`, fails
+    closed if a full page is returned without proof of exhaustion.
     """
     if hasattr(broker, "get_all_orders_complete"):
-        orders = broker.get_all_orders_complete(page_size=limit)
+        result = broker.get_all_orders_complete(page_size=limit)
+        if not isinstance(result, dict) or result.get("complete") is not True:
+            raise RuntimeError("Fail-Closed: get_all_orders_complete() did not establish complete=True.")
+        orders = result.get("orders")
         if not isinstance(orders, list):
-            raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-list payload.")
+            raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-list orders payload.")
         return list(orders)
     orders = list(broker.get_recent_orders(limit=limit))
     if len(orders) >= limit:
