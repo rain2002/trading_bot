@@ -30,3 +30,7 @@ plotly==7.1.0
 
 # Testing & Quality
 pytest==9.1.1
+
+# Asymmetric OIDC / JWT Verification (Signal Registry trust boundary)
+PyJWT==2.15.1
+cryptography==51.0.1

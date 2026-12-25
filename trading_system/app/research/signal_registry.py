@@ -283,112 +283,166 @@ def _token_signing_payload(
     return canonical.encode("utf-8")
 
 
+ALLOWED_JWT_ALGORITHMS: Set[str] = {"RS256", "ES256"}
+DEFAULT_MFA_AMR: Set[str] = {"mfa", "hwk", "swk", "otp", "webauthn"}
+
+
 @dataclass(frozen=True)
-class AuthenticatedIdentity:
-    """
-    Externally issued human/service identity assertion (e.g. OIDC/SSO/MFA token).
-    ExternalIdentityVerifier is strictly verify-only and never mints assertions.
-    """
-    subject_id: str
+class VerifiedJWTClaims:
+    """Claims derived strictly from a cryptographically verified asymmetric OIDC/JWT."""
+    subject: str
     issuer: str
-    audience: str
-    auth_method: str
-    authenticated_at: str
-    expires_at: str
-    signature: str
+    audience: Any
+    key_id: str
+    algorithm: str
+    amr: Tuple[str, ...]
+    acr: Optional[str]
+    issued_at: datetime
+    expires_at: datetime
 
 
-def _identity_signing_payload(
-    subject_id: str,
-    issuer: str,
-    audience: str,
-    auth_method: str,
-    authenticated_at: str,
-    expires_at: str,
-) -> bytes:
-    return json.dumps(
-        {
-            "subject_id": str(subject_id).strip(),
-            "issuer": str(issuer).strip(),
-            "audience": str(audience).strip(),
-            "auth_method": str(auth_method).strip(),
-            "authenticated_at": str(authenticated_at).strip(),
-            "expires_at": str(expires_at).strip(),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-
-class ExternalIdentityVerifier:
+class OIDCJWTVerifier:
     """
-    Verify-only external identity verification boundary (no authenticate() or minting method).
-    Production deployment dependency: replace `verification_key` HMAC check with real
-    OIDC/JWT RS256/ES256 JWKS verification sourced from your corporate IdP / KMS.
+    Genuine asymmetric OIDC/JWT verification boundary using JWKS public keys (RS256 / ES256).
+    - Accepts ONLY compact externally issued JWT strings (never caller-constructed objects).
+    - Rejects `none`, HMAC/symmetric algorithms, alg/kty mismatches, unknown/missing `kid`,
+      missing/expired/not-yet-valid claims, missing `sub`, and missing MFA `amr`/`acr`.
+    - Zero symmetric HMAC fallback.
     """
 
     def __init__(
         self,
-        trusted_idp_issuer: str,
+        trusted_issuer: str,
         expected_audience: str,
-        verification_key: bytes,
-        required_auth_methods: Optional[Set[str]] = None,
+        jwks_provider: Any,
+        allowed_algorithms: Tuple[str, ...] = ("RS256", "ES256"),
+        required_amr: Optional[Set[str]] = None,
+        required_acr: Optional[Set[str]] = None,
+        leeway_seconds: int = 30,
     ):
-        if not trusted_idp_issuer or not str(trusted_idp_issuer).strip():
-            raise ValueError("FAIL_CLOSED: trusted_idp_issuer must be non-empty.")
+        if not trusted_issuer or not str(trusted_issuer).strip():
+            raise ValueError("FAIL_CLOSED: trusted_issuer must be non-empty.")
         if not expected_audience or not str(expected_audience).strip():
             raise ValueError("FAIL_CLOSED: expected_audience must be non-empty.")
-        if not isinstance(verification_key, (bytes, bytearray)) or len(verification_key) < 32:
-            raise ValueError("FAIL_CLOSED: verification_key must be at least 32 bytes.")
-        self.trusted_idp_issuer = str(trusted_idp_issuer).strip()
-        self.expected_audience = str(expected_audience).strip()
-        self._verification_key = bytes(verification_key)
-        self.required_auth_methods: Set[str] = {
-            str(m).strip().lower() for m in (required_auth_methods or {"oidc_mfa", "webauthn_mfa", "mfa"})
-        }
-
-    def verify(self, identity: Optional[AuthenticatedIdentity], as_of: Optional[datetime] = None) -> str:
-        if not isinstance(identity, AuthenticatedIdentity):
-            raise PermissionError("FAIL_CLOSED: Valid externally issued AuthenticatedIdentity required.")
-        if not str(identity.subject_id or "").strip():
-            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity.subject_id cannot be empty.")
-        if str(identity.issuer).strip() != self.trusted_idp_issuer:
-            raise PermissionError(f"FAIL_CLOSED: Untrusted IdP issuer {identity.issuer!r}.")
-        if str(identity.audience).strip() != self.expected_audience:
-            raise PermissionError(f"FAIL_CLOSED: Invalid IdP audience {identity.audience!r}.")
-        auth_m = str(identity.auth_method or "").strip().lower()
-        if auth_m not in self.required_auth_methods:
-            raise PermissionError(
-                f"FAIL_CLOSED: Unacceptable auth_method {identity.auth_method!r} (MFA required)."
+        if not callable(jwks_provider):
+            raise ValueError("FAIL_CLOSED: jwks_provider must be callable.")
+        algs = {str(a).strip().upper() for a in allowed_algorithms}
+        if not algs or not algs.issubset(ALLOWED_JWT_ALGORITHMS):
+            raise ValueError(
+                f"FAIL_CLOSED: Only asymmetric algorithms {sorted(ALLOWED_JWT_ALGORITHMS)} permitted (got {sorted(algs)})."
             )
-        expected = hmac.new(
-            self._verification_key,
-            _identity_signing_payload(
-                identity.subject_id,
-                identity.issuer,
-                identity.audience,
-                identity.auth_method,
-                identity.authenticated_at,
-                identity.expires_at,
-            ),
-            hashlib.sha256,
-        ).hexdigest()
-        if not hmac.compare_digest(expected, str(identity.signature or "")):
-            raise PermissionError("FAIL_CLOSED: Forged or tampered AuthenticatedIdentity signature.")
-        now = _normalize_utc_timestamp(as_of or datetime.now(timezone.utc), "as_of").to_pydatetime()
-        auth_dt = _normalize_utc_timestamp(identity.authenticated_at, "authenticated_at").to_pydatetime()
-        exp_dt = _normalize_utc_timestamp(identity.expires_at, "expires_at").to_pydatetime()
-        if (auth_dt - now).total_seconds() > 60.0:
-            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity authenticated_at is in the future.")
-        if exp_dt <= now:
-            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity has expired.")
-        if exp_dt <= auth_dt:
-            raise PermissionError("FAIL_CLOSED: AuthenticatedIdentity expires_at must be after authenticated_at.")
-        return str(identity.subject_id).strip()
+        self.trusted_issuer = str(trusted_issuer).strip()
+        self.expected_audience = str(expected_audience).strip()
+        self._jwks_provider = jwks_provider
+        self.allowed_algorithms = tuple(sorted(algs))
+        self.required_amr = {str(m).strip().lower() for m in (required_amr or DEFAULT_MFA_AMR)}
+        self.required_acr = {str(a).strip() for a in required_acr} if required_acr else None
+        self.leeway_seconds = int(leeway_seconds)
 
+    def verify_jwt(self, compact_jwt: str, as_of: Optional[datetime] = None) -> VerifiedJWTClaims:
+        if not isinstance(compact_jwt, str) or compact_jwt.count(".") != 2:
+            raise PermissionError("FAIL_CLOSED: Malformed or missing compact JWT string.")
 
-# Backwards-compatibility alias (verify-only; authenticate() permanently removed)
-IdentityVerifier = ExternalIdentityVerifier
+        try:
+            import jwt
+            from jwt.algorithms import ECAlgorithm, RSAAlgorithm
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: PyJWT/cryptography unavailable: {exc}") from exc
+
+        try:
+            header = jwt.get_unverified_header(compact_jwt)
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: Invalid JWT header: {exc}") from exc
+
+        alg = str(header.get("alg") or "").strip().upper()
+        if alg not in self.allowed_algorithms:
+            raise PermissionError(f"FAIL_CLOSED: Unsupported or disallowed JWT alg={alg!r}.")
+
+        kid = str(header.get("kid") or "").strip()
+        if not kid:
+            raise PermissionError("FAIL_CLOSED: JWT header missing required 'kid'.")
+
+        try:
+            jwks = self._jwks_provider()
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: JWKS provider unavailable: {exc}") from exc
+        if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+            raise PermissionError("FAIL_CLOSED: Invalid JWKS payload.")
+
+        matching_keys = [k for k in jwks["keys"] if isinstance(k, dict) and str(k.get("kid") or "").strip() == kid]
+        if len(matching_keys) != 1:
+            raise PermissionError(f"FAIL_CLOSED: Unknown or ambiguous JWKS key id {kid!r}.")
+        jwk = matching_keys[0]
+        kty = str(jwk.get("kty") or "").strip().upper()
+
+        if alg == "RS256":
+            if kty != "RSA":
+                raise PermissionError(f"FAIL_CLOSED: JWT alg/kty mismatch (alg=RS256, kty={kty!r}).")
+            pub_key = RSAAlgorithm.from_jwk(json.dumps(jwk))
+        elif alg == "ES256":
+            if kty != "EC" or str(jwk.get("crv") or "") != "P-256":
+                raise PermissionError(f"FAIL_CLOSED: JWT alg/kty mismatch (alg=ES256, kty={kty!r}, crv={jwk.get('crv')!r}).")
+            pub_key = ECAlgorithm.from_jwk(json.dumps(jwk))
+        else:
+            raise PermissionError(f"FAIL_CLOSED: Disallowed JWT algorithm {alg!r}.")
+
+        try:
+            claims = jwt.decode(
+                compact_jwt,
+                pub_key,
+                algorithms=[alg],
+                issuer=self.trusted_issuer,
+                audience=self.expected_audience,
+                leeway=self.leeway_seconds,
+                options={
+                    "require": ["iss", "aud", "sub", "exp", "iat", "nbf"],
+                    "verify_signature": True,
+                    "verify_exp": True,
+                    "verify_iat": True,
+                    "verify_nbf": True,
+                    "verify_iss": True,
+                    "verify_aud": True,
+                },
+            )
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: JWT verification failed: {exc}") from exc
+
+        sub = str(claims.get("sub") or "").strip()
+        if not sub:
+            raise PermissionError("FAIL_CLOSED: JWT missing required non-empty 'sub' claim.")
+
+        if as_of is not None:
+            now_ts = _normalize_utc_timestamp(as_of, "as_of").timestamp()
+            if float(claims["exp"]) <= now_ts - self.leeway_seconds:
+                raise PermissionError("FAIL_CLOSED: JWT expired relative to as_of.")
+            if float(claims["nbf"]) > now_ts + self.leeway_seconds:
+                raise PermissionError("FAIL_CLOSED: JWT not yet valid relative to as_of.")
+
+        raw_amr = claims.get("amr")
+        if not isinstance(raw_amr, list) or not raw_amr:
+            raise PermissionError("FAIL_CLOSED: JWT missing required MFA 'amr' claim.")
+        amr_norm = tuple(str(x).strip().lower() for x in raw_amr if str(x).strip())
+        if not any(m in self.required_amr for m in amr_norm):
+            raise PermissionError(f"FAIL_CLOSED: JWT 'amr'={list(amr_norm)} lacks acceptable MFA strength.")
+
+        acr = str(claims["acr"]).strip() if claims.get("acr") is not None else None
+        if self.required_acr is not None and (acr is None or acr not in self.required_acr):
+            raise PermissionError(f"FAIL_CLOSED: JWT 'acr'={acr!r} not in required allowlist.")
+
+        return VerifiedJWTClaims(
+            subject=sub,
+            issuer=str(claims["iss"]),
+            audience=claims["aud"],
+            key_id=kid,
+            algorithm=alg,
+            amr=amr_norm,
+            acr=acr,
+            issued_at=datetime.fromtimestamp(float(claims["iat"]), tz=timezone.utc),
+            expires_at=datetime.fromtimestamp(float(claims["exp"]), tz=timezone.utc),
+        )
+
+    def verify(self, compact_jwt: str, as_of: Optional[datetime] = None) -> str:
+        return self.verify_jwt(compact_jwt, as_of=as_of).subject
 
 
 class SignalApprovalIssuer:
@@ -402,7 +456,7 @@ class SignalApprovalIssuer:
         self,
         issuer_id: str,
         secret_key: bytes,
-        identity_verifier: Optional[IdentityVerifier] = None,
+        identity_verifier: Optional[OIDCJWTVerifier] = None,
     ):
         if not issuer_id or not str(issuer_id).strip():
             raise ValueError("FAIL_CLOSED: issuer_id must be non-empty.")
@@ -414,7 +468,7 @@ class SignalApprovalIssuer:
 
     def issue(
         self,
-        approver_identity: AuthenticatedIdentity,
+        approver_identity: str,
         requester_id: str,
         signal_id: str,
         version: str,
@@ -423,7 +477,7 @@ class SignalApprovalIssuer:
         as_of: Optional[datetime] = None,
     ) -> ApprovalToken:
         if self._identity_verifier is None:
-            raise PermissionError("FAIL_CLOSED: No trusted IdentityVerifier configured on SignalApprovalIssuer.")
+            raise PermissionError("FAIL_CLOSED: No trusted OIDCJWTVerifier configured on SignalApprovalIssuer.")
         verified_approver = self._identity_verifier.verify(approver_identity, as_of=as_of)
         if int(ttl_seconds) <= 0 or int(ttl_seconds) > 86400:
             raise ValueError("FAIL_CLOSED: ttl_seconds must be in (0, 86400].")
@@ -569,7 +623,7 @@ class SignalRegistry:
         self,
         db_path: str,
         authorization_policy: Optional[SignalAuthorizationPolicy] = None,
-        identity_verifier: Optional[IdentityVerifier] = None,
+        identity_verifier: Optional[OIDCJWTVerifier] = None,
     ):
         self.db_path = os.path.abspath(db_path)
         self._auth_policy = authorization_policy
@@ -821,7 +875,7 @@ class SignalRegistry:
         version: str,
         target_stage: str,
         requested_by: Optional[str] = None,
-        requester_identity: Optional[AuthenticatedIdentity] = None,
+        requester_identity: Optional[str] = None,
         approval_token: Optional[ApprovalToken] = None,
         reason: str = "",
         validation_metrics: Optional[Dict[str, Any]] = None,

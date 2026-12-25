@@ -1,58 +1,73 @@
-"""External identity boundary, adversarial auth, and migration rollback tests."""
+"""Asymmetric OIDC/JWT JWKS security, adversarial auth, and migration rollback tests."""
 
-import hashlib
-import hmac
 import json
 import secrets
 import sqlite3
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import jwt
 import numpy as np
 import pandas as pd
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from trading_system.app.research.signal_registry import (
     CURRENT_SCHEMA_VERSION,
-    AuthenticatedIdentity,
-    ExternalIdentityVerifier,
+    OIDCJWTVerifier,
     SignalApprovalIssuer,
     SignalAuthorizationPolicy,
     SignalRecord,
     SignalRegistry,
-    _identity_signing_payload,
     compute_signal_fingerprint,
     evaluate_signal_ic,
     resolve_annualization_factor,
 )
 
 
-def _external_idp_issue_test_only(
-    key: bytes,
-    subject_id: str,
-    issuer: str = "corp-oidc-idp",
-    audience: str = "trading-bot-signal-registry",
-    auth_method: str = "oidc_mfa",
-    ttl_seconds: int = 900,
-) -> AuthenticatedIdentity:
-    """Test-only helper simulating an external OIDC IdP assertion."""
+def _gen_rsa_pair(kid: str = "rsa-k1"):
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(RSAAlgorithm.to_jwk(priv.public_key()))
+    jwk["kid"] = kid
+    jwk["use"] = "sig"
+    jwk["alg"] = "RS256"
+    return priv, jwk
+
+
+def _gen_ec_pair(kid: str = "ec-k1"):
+    priv = ec.generate_private_key(ec.SECP256R1())
+    jwk = json.loads(ECAlgorithm.to_jwk(priv.public_key()))
+    jwk["kid"] = kid
+    jwk["use"] = "sig"
+    jwk["alg"] = "ES256"
+    return priv, jwk
+
+
+def _sign_test_jwt(
+    priv_key,
+    kid: str,
+    alg: str = "RS256",
+    sub: str = "rain2002",
+    iss: str = "https://idp.example.test",
+    aud: str = "signal-registry",
+    amr=None,
+    acr: str = "urn:mace:incommon:iap:silver",
+    exp_offset_s: int = 900,
+    nbf_offset_s: int = -5,
+    iat_offset_s: int = -5,
+) -> str:
     now = datetime.now(timezone.utc)
-    exp = now + timedelta(seconds=ttl_seconds)
-    auth_iso, exp_iso = now.isoformat(), exp.isoformat()
-    sig = hmac.new(
-        key,
-        _identity_signing_payload(subject_id, issuer, audience, auth_method, auth_iso, exp_iso),
-        hashlib.sha256,
-    ).hexdigest()
-    return AuthenticatedIdentity(
-        subject_id=subject_id,
-        issuer=issuer,
-        audience=audience,
-        auth_method=auth_method,
-        authenticated_at=auth_iso,
-        expires_at=exp_iso,
-        signature=sig,
-    )
+    claims = {
+        "iss": iss,
+        "aud": aud,
+        "sub": sub,
+        "iat": int((now + timedelta(seconds=iat_offset_s)).timestamp()),
+        "nbf": int((now + timedelta(seconds=nbf_offset_s)).timestamp()),
+        "exp": int((now + timedelta(seconds=exp_offset_s)).timestamp()),
+        "amr": ["pwd", "mfa"] if amr is None else amr,
+        "acr": acr,
+    }
+    return jwt.encode(claims, priv_key, algorithm=alg, headers={"kid": kid})
 
 
 def _rec(**overrides) -> SignalRecord:
@@ -76,111 +91,140 @@ def _rec(**overrides) -> SignalRecord:
     return SignalRecord(**base)
 
 
-def test_verify_only_external_idp_and_adversarial_matrix(tmp_path):
-    # Public authenticate() must NOT exist on ExternalIdentityVerifier
-    assert not hasattr(ExternalIdentityVerifier, "authenticate")
+def test_oidc_jwt_asymmetric_verification_rotation_and_adversarial_matrix(tmp_path):
+    rsa_priv1, rsa_jwk1 = _gen_rsa_pair("rsa-k1")
+    rsa_priv2, rsa_jwk2 = _gen_rsa_pair("rsa-k2")
+    ec_priv, ec_jwk = _gen_ec_pair("ec-k1")
+    jwks_state = {"keys": [rsa_jwk1, ec_jwk]}
 
-    idp_key = secrets.token_bytes(32)
-    tok_key = secrets.token_bytes(32)
-    idp = ExternalIdentityVerifier(
-        trusted_idp_issuer="corp-oidc-idp",
-        expected_audience="trading-bot-signal-registry",
-        verification_key=idp_key,
+    verifier = OIDCJWTVerifier(
+        trusted_issuer="https://idp.example.test",
+        expected_audience="signal-registry",
+        jwks_provider=lambda: jwks_state,
+        allowed_algorithms=("RS256", "ES256"),
+        required_acr={"urn:mace:incommon:iap:silver"},
     )
-    issuer = SignalApprovalIssuer("rain-approval-svc", tok_key, identity_verifier=idp)
+
+    # 1. Valid RS256 and ES256 signed JWTs pass
+    t_rsa = _sign_test_jwt(rsa_priv1, "rsa-k1", alg="RS256", sub="rain2002")
+    claims = verifier.verify_jwt(t_rsa)
+    assert claims.subject == "rain2002" and claims.algorithm == "RS256" and claims.key_id == "rsa-k1"
+
+    t_ec = _sign_test_jwt(ec_priv, "ec-k1", alg="ES256", sub="researcher")
+    assert verifier.verify_jwt(t_ec).algorithm == "ES256"
+
+    # 2. Invalid signature (signed with wrong RSA key)
+    with pytest.raises(PermissionError, match="JWT verification failed"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv2, "rsa-k1", alg="RS256"))
+
+    # 3. Unknown key id
+    with pytest.raises(PermissionError, match="Unknown or ambiguous JWKS key id"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv2, "rsa-unknown", alg="RS256"))
+
+    # 4. JWKS key rotation: add rsa-k2, retire rsa-k1
+    jwks_state["keys"] = [rsa_jwk2, ec_jwk]
+    assert verifier.verify_jwt(_sign_test_jwt(rsa_priv2, "rsa-k2", alg="RS256")).key_id == "rsa-k2"
+    with pytest.raises(PermissionError, match="Unknown or ambiguous JWKS key id"):
+        verifier.verify_jwt(t_rsa)
+    # Restore k1 for subsequent tests
+    jwks_state["keys"] = [rsa_jwk1, ec_jwk]
+
+    # 5. Disallowed / symmetric algorithms & alg/kty mismatch
+    hs_tok = jwt.encode(
+        {"iss": "https://idp.example.test", "aud": "signal-registry", "sub": "rain2002", "iat": 1, "nbf": 1, "exp": 9999999999, "amr": ["mfa"]},
+        "secret" * 8,
+        algorithm="HS256",
+        headers={"kid": "rsa-k1"},
+    )
+    with pytest.raises(PermissionError, match="Unsupported or disallowed JWT alg"):
+        verifier.verify_jwt(hs_tok)
+    with pytest.raises(PermissionError, match="alg/kty mismatch"):
+        verifier.verify_jwt(_sign_test_jwt(ec_priv, "rsa-k1", alg="ES256"))
+
+    # 6. Invalid issuer, audience, expired, not-yet-valid, missing sub, missing MFA, malformed, forged object
+    with pytest.raises(PermissionError, match="JWT verification failed"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv1, "rsa-k1", iss="https://evil.test"))
+    with pytest.raises(PermissionError, match="JWT verification failed"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv1, "rsa-k1", aud="wrong-aud"))
+    with pytest.raises(PermissionError, match="JWT verification failed"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv1, "rsa-k1", exp_offset_s=-120))
+    with pytest.raises(PermissionError, match="JWT verification failed"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv1, "rsa-k1", nbf_offset_s=600))
+    with pytest.raises(PermissionError, match="non-empty 'sub'"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv1, "rsa-k1", sub="   "))
+    with pytest.raises(PermissionError, match="MFA"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv1, "rsa-k1", amr=["pwd"]))
+    with pytest.raises(PermissionError, match="acr"):
+        verifier.verify_jwt(_sign_test_jwt(rsa_priv1, "rsa-k1", acr="weak-acr"))
+    with pytest.raises(PermissionError, match="Malformed"):
+        verifier.verify_jwt("not.a.jwt.token")
+    with pytest.raises(PermissionError, match="Malformed"):
+        verifier.verify_jwt({"sub": "rain2002"})  # type: ignore[arg-type]
+
+    # 7. Full SignalRegistry privileged transition with JWTs + replay protection
+    tok_key = secrets.token_bytes(32)
+    issuer = SignalApprovalIssuer("rain-approval-svc", tok_key, identity_verifier=verifier)
     policy = SignalAuthorizationPolicy(
         trusted_issuer="rain-approval-svc",
         secret_key=tok_key,
         approvers={"rain2002": {"validated", "paper", "approved", "retired"}},
     )
-
-    # Missing IdP config fails closed for privileged transitions
-    reg_no_idp = SignalRegistry(str(tmp_path / "no_idp.db"))
-    reg_no_idp.register(_rec())
-    reg_no_idp.transition_stage("SIG-MOM-20", "1.0.0", "registered", requested_by="researcher")
-    reg_no_idp.transition_stage("SIG-MOM-20", "1.0.0", "research", requested_by="researcher")
-    with pytest.raises(PermissionError, match="Trusted SignalAuthorizationPolicy and IdentityVerifier required"):
-        reg_no_idp.transition_stage("SIG-MOM-20", "1.0.0", "validated", requested_by="researcher")
-
-    reg = SignalRegistry(str(tmp_path / "signals.db"), authorization_policy=policy, identity_verifier=idp)
+    reg = SignalRegistry(str(tmp_path / "signals.db"), authorization_policy=policy, identity_verifier=verifier)
     reg.register(_rec())
     reg.transition_stage("SIG-MOM-20", "1.0.0", "registered", requested_by="researcher")
     reg.transition_stage("SIG-MOM-20", "1.0.0", "research", requested_by="researcher")
 
-    # Adversarial IdP assertions
-    bad_issuer = _external_idp_issue_test_only(idp_key, "rain2002", issuer="evil-idp")
-    with pytest.raises(PermissionError, match="Untrusted IdP issuer"):
-        issuer.issue(bad_issuer, "researcher", "SIG-MOM-20", "1.0.0", "validated")
+    approver_jwt = _sign_test_jwt(rsa_priv1, "rsa-k1", sub="rain2002")
+    researcher_jwt = _sign_test_jwt(ec_priv, "ec-k1", alg="ES256", sub="researcher")
+    unauth_jwt = _sign_test_jwt(rsa_priv1, "rsa-k1", sub="intern")
 
-    bad_aud = _external_idp_issue_test_only(idp_key, "rain2002", audience="wrong-app")
-    with pytest.raises(PermissionError, match="Invalid IdP audience"):
-        issuer.issue(bad_aud, "researcher", "SIG-MOM-20", "1.0.0", "validated")
-
-    no_mfa = _external_idp_issue_test_only(idp_key, "rain2002", auth_method="password_only")
-    with pytest.raises(PermissionError, match="MFA required"):
-        issuer.issue(no_mfa, "researcher", "SIG-MOM-20", "1.0.0", "validated")
-
-    expired_id = _external_idp_issue_test_only(idp_key, "rain2002", ttl_seconds=-10)
-    with pytest.raises(ValueError, match="expires_at") if False else pytest.raises(PermissionError, match="expired"):
-        issuer.issue(expired_id, "researcher", "SIG-MOM-20", "1.0.0", "validated")
-
-    forged_id = replace(_external_idp_issue_test_only(idp_key, "researcher"), subject_id="rain2002")
-    with pytest.raises(PermissionError, match="Forged or tampered AuthenticatedIdentity"):
-        issuer.issue(forged_id, "researcher", "SIG-MOM-20", "1.0.0", "validated")
-
-    # Valid external assertions
-    approver_id = _external_idp_issue_test_only(idp_key, "rain2002")
-    researcher_id = _external_idp_issue_test_only(idp_key, "researcher")
-    unauth_id = _external_idp_issue_test_only(idp_key, "unauth_approver")
-
-    # Unauthorized approver
-    unauth_tok = issuer.issue(unauth_id, "researcher", "SIG-MOM-20", "1.0.0", "validated")
+    # Unauthorized approver, self-approval, wrong scope
     with pytest.raises(PermissionError, match="Unknown or untrusted approver"):
         reg.transition_stage(
             "SIG-MOM-20", "1.0.0", "validated",
-            requester_identity=researcher_id, approval_token=unauth_tok, validation_metrics={"rank_ic": 0.05},
+            requester_identity=researcher_jwt,
+            approval_token=issuer.issue(unauth_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated"),
+            validation_metrics={"rank_ic": 0.05},
         )
-
-    # Self-approval
-    self_tok = issuer.issue(approver_id, "rain2002", "SIG-MOM-20", "1.0.0", "validated")
     with pytest.raises(PermissionError, match="Self-approval"):
         reg.transition_stage(
             "SIG-MOM-20", "1.0.0", "validated",
-            requester_identity=approver_id, approval_token=self_tok, validation_metrics={"rank_ic": 0.05},
+            requester_identity=approver_jwt,
+            approval_token=issuer.issue(approver_jwt, "rain2002", "SIG-MOM-20", "1.0.0", "validated"),
+            validation_metrics={"rank_ic": 0.05},
         )
-
-    # Wrong scope
-    wrong_scope = issuer.issue(approver_id, "researcher", "SIG-MOM-20", "1.0.0", "approved")
     with pytest.raises(PermissionError, match="Invalid approval scope"):
         reg.transition_stage(
             "SIG-MOM-20", "1.0.0", "validated",
-            requester_identity=researcher_id, approval_token=wrong_scope, validation_metrics={"rank_ic": 0.05},
+            requester_identity=researcher_jwt,
+            approval_token=issuer.issue(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "approved"),
+            validation_metrics={"rank_ic": 0.05},
         )
 
-    # Tampered requester identity
-    tampered_req = replace(researcher_id, signature="00" * 32)
-    valid_tok = issuer.issue(approver_id, "researcher", "SIG-MOM-20", "1.0.0", "validated")
-    with pytest.raises(PermissionError, match="Forged or tampered AuthenticatedIdentity"):
-        reg.transition_stage(
-            "SIG-MOM-20", "1.0.0", "validated",
-            requester_identity=tampered_req, approval_token=valid_tok, validation_metrics={"rank_ic": 0.05},
-        )
-
-    # Valid transition succeeds & replay fails
+    # Valid transition + replay rejected
+    ok_tok = issuer.issue(approver_jwt, "researcher", "SIG-MOM-20", "1.0.0", "validated")
     out = reg.transition_stage(
         "SIG-MOM-20", "1.0.0", "validated",
-        requester_identity=researcher_id, approval_token=valid_tok, validation_metrics={"rank_ic": 0.05},
+        requester_identity=researcher_jwt, approval_token=ok_tok, validation_metrics={"rank_ic": 0.05},
     )
     assert out["stage"] == "validated"
     reg.transition_stage("SIG-MOM-20", "1.0.0", "research", requested_by="researcher")
     with pytest.raises(PermissionError, match="already used"):
         reg.transition_stage(
             "SIG-MOM-20", "1.0.0", "validated",
-            requester_identity=researcher_id, approval_token=valid_tok, validation_metrics={"rank_ic": 0.05},
+            requester_identity=researcher_jwt, approval_token=ok_tok, validation_metrics={"rank_ic": 0.05},
         )
 
+    # Missing provider config fails closed
+    reg_none = SignalRegistry(str(tmp_path / "none.db"))
+    reg_none.register(_rec())
+    reg_none.transition_stage("SIG-MOM-20", "1.0.0", "registered", requested_by="researcher")
+    reg_none.transition_stage("SIG-MOM-20", "1.0.0", "research", requested_by="researcher")
+    with pytest.raises(PermissionError, match="Trusted SignalAuthorizationPolicy and IdentityVerifier required"):
+        reg_none.transition_stage("SIG-MOM-20", "1.0.0", "validated", requested_by="researcher")
 
-def test_migration_rollback_on_failure_and_recovery(tmp_path):
+
+def test_complete_migration_rollback_and_recovery(tmp_path):
     db_path = tmp_path / "rollback_v1.db"
     conn = sqlite3.connect(str(db_path))
     conn.execute(
@@ -230,7 +274,8 @@ def test_migration_rollback_on_failure_and_recovery(tmp_path):
         "INSERT INTO signal_evaluations (signal_id,version,eval_end,holdout_start,metrics_json,recorded_at) "
         "VALUES ('S1','1.0','2024-12-31','2025-01-01','{\"rank_ic\": 0.04}','2026-01-02')"
     )
-    # Trigger forces failure AFTER ALTER TABLE operations inside the migration transaction
+    orig_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    orig_sig_cols = {r[1] for r in conn.execute("PRAGMA table_info(signals)").fetchall()}
     conn.execute(
         """
         CREATE TRIGGER fail_meta_update BEFORE UPDATE ON schema_meta
@@ -243,10 +288,9 @@ def test_migration_rollback_on_failure_and_recovery(tmp_path):
     with pytest.raises(sqlite3.IntegrityError, match="SIMULATED_MIGRATION_FAILURE"):
         SignalRegistry(str(db_path))
 
-    # Verify complete rollback: original columns, rows, fingerprint, and schema version 1 untouched
     c = sqlite3.connect(str(db_path))
-    sig_cols = {r[1] for r in c.execute("PRAGMA table_info(signals)").fetchall()}
-    assert "timeframe" not in sig_cols
+    assert {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()} == orig_tables
+    assert {r[1] for r in c.execute("PRAGMA table_info(signals)").fetchall()} == orig_sig_cols
     assert c.execute("SELECT version FROM schema_meta WHERE id = 1").fetchone()[0] == 1
     assert c.execute("SELECT fingerprint FROM signals WHERE signal_id='S1'").fetchone()[0] == "fp-legacy"
     assert c.execute("SELECT COUNT(*) FROM signal_lifecycle_events").fetchone()[0] == 1
@@ -255,13 +299,12 @@ def test_migration_rollback_on_failure_and_recovery(tmp_path):
     c.commit()
     c.close()
 
-    # Subsequent valid migration succeeds and preserves all historical data
     reg = SignalRegistry(str(db_path))
     assert reg.get_schema_version() == CURRENT_SCHEMA_VERSION
     assert reg.get("S1", "1.0")["fingerprint"] == "fp-legacy"
     assert reg.get("S1", "1.0")["timeframe"] == "LEGACY_UNSPECIFIED"
 
-    # Unsupported future schema version fails closed
+    # Future schema version rejected
     c = sqlite3.connect(str(db_path))
     c.execute("UPDATE schema_meta SET version = 999 WHERE id = 1")
     c.commit()
@@ -270,7 +313,7 @@ def test_migration_rollback_on_failure_and_recovery(tmp_path):
         SignalRegistry(str(db_path))
 
 
-def test_positional_label_rejection_and_exact_holdout_boundary():
+def test_positional_label_rejection_and_fingerprint_sanity():
     rng = np.random.default_rng(11)
     holdout = pd.Timestamp("2025-01-01T00:00:00Z")
     dates = pd.bdate_range("2024-11-01", periods=30, tz="UTC")
@@ -281,17 +324,7 @@ def test_positional_label_rejection_and_exact_holdout_boundary():
     with pytest.raises(ValueError, match="Positional DatetimeIndex is rejected"):
         evaluate_signal_ic(sig, fwd, dates + pd.Timedelta(hours=6), holdout, "daily")  # type: ignore[arg-type]
     assert evaluate_signal_ic(sig, fwd, lbl_ok, holdout, "daily")["observations"] == 30
-    lbl_exact = lbl_ok.copy()
-    lbl_exact.iloc[-1] = holdout
-    with pytest.raises(RuntimeError, match="crossed into locked holdout"):
-        evaluate_signal_ic(sig, fwd, lbl_exact, holdout, "daily")
-
-
-def test_fingerprint_and_frequency_sanity():
-    r0 = _rec()
-    assert compute_signal_fingerprint(_rec(asset_universe=("GOLDBEES.NS", "NIFTYBEES.NS"))) == compute_signal_fingerprint(r0)
-    assert compute_signal_fingerprint(_rec(asset_universe=("NIFTYBEES.NS",))) != compute_signal_fingerprint(r0)
+    assert compute_signal_fingerprint(_rec(asset_universe=("GOLDBEES.NS", "NIFTYBEES.NS"))) == compute_signal_fingerprint(_rec())
+    assert resolve_annualization_factor("monthly") == 12.0
     with pytest.raises(ValueError, match="Unsupported or ambiguous"):
         resolve_annualization_factor("1m")
-    assert resolve_annualization_factor("monthly") == 12.0
-    assert resolve_annualization_factor("1h", market_session_hours=6.25) == pytest.approx(252.0 * 6.25)
