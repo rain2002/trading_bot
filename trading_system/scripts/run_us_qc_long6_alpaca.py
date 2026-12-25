@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import sys
 import warnings
@@ -406,58 +407,94 @@ def reconcile_order_intents(broker: Any, state: Dict[str, Any]) -> Tuple[set, Li
     return unresolved_pairs, unresolved_cids
 
 
-def _normalize_positions(positions: Dict[str, Any]) -> Dict[str, float]:
+def _validate_finite_non_negative(value: Any, context: str) -> float:
+    """Fail-closed validation for long-only share quantities."""
+    if isinstance(value, bool):
+        raise RuntimeError(f"Fail-Closed: Invalid boolean quantity for {context}: {value!r}.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"Fail-Closed: Invalid numeric quantity for {context}: {value!r}.") from exc
+    if not math.isfinite(num):
+        raise RuntimeError(f"Fail-Closed: Non-finite quantity for {context}: {value!r}.")
+    if num < 0.0:
+        raise RuntimeError(f"Fail-Closed: Negative quantity not allowed for long-only strategy ({context}): {num!r}.")
+    return num
+
+
+def _normalize_positions(positions: Any, label: str = "broker") -> Dict[str, float]:
+    """Validate and normalize a position mapping; fail closed on malformed values."""
+    if not isinstance(positions, dict):
+        raise RuntimeError(f"Fail-Closed: Invalid {label} positions payload (expected dict, got {type(positions).__name__}).")
     out: Dict[str, float] = {}
-    for sym, qty in (positions or {}).items():
+    for sym, qty in positions.items():
         norm = str(sym or "").replace(".", "-").upper()
-        if norm:
-            out[norm] = float(qty or 0.0)
+        if not norm:
+            raise RuntimeError(f"Fail-Closed: Empty symbol key in {label} positions payload.")
+        out[norm] = _validate_finite_non_negative(qty, f"{label} position {norm}")
     return out
 
 
 def reconcile_positions_with_fills(
     state: Dict[str, Any],
     rebalance_id: str,
-    positions: Dict[str, Any],
+    positions: Any,
     eps: float = 1e-6,
-) -> Tuple[Dict[str, float], Dict[str, Dict[str, float]]]:
+) -> Tuple[Dict[str, float], Dict[str, Dict[str, Any]]]:
     """
-    Reconcile broker-reported positions against baseline_positions + cumulative
-    broker-confirmed fills for the active rebalance_id.
+    Cross-rebalance reconciliation of broker-reported positions against the
+    persisted verified baseline plus ALL unreconciled broker-confirmed fills
+    across EVERY rebalance_id (FILLED, PARTIALLY_FILLED, CANCELED/EXPIRED with
+    partial fills).
 
-    Returns (effective_positions, discrepancies) where discrepancies maps each
-    symbol whose broker position snapshot disagrees with cumulative confirmed
-    fills to {"baseline": ..., "net_fill": ..., "expected": ..., "broker": ...}.
-
-    When a discrepancy exists (e.g., stale empty position after FILLED, delayed
-    sell fill removal, or contradictory share count), callers MUST defer new
-    orders and keep rebal_pending=True until broker positions reconcile.
+    Explicit baseline advancement rules:
+    - Never reset or replace rebalance_baseline_positions merely because
+      active_rebalance_id changes (monthly rollover or regime flip).
+    - Validate broker positions, persisted baseline quantities, and intent fill
+      quantities for finiteness and non-negativity (fail closed on NaN, ±inf,
+      negative, bool, or malformed values).
+    - For any symbol with unreconciled confirmed fills, baseline[sym] advances
+      ONLY when abs(broker_qty - expected_qty) <= eps, at which point each
+      contributing intent's reconciled_filled_qty is advanced to filled_qty
+      (preventing double-counting).
+    - For symbols with ZERO unreconciled fills, baseline[sym] tracks the
+      validated broker snapshot so future sells/buys start from verified state.
     """
-    broker_pos = _normalize_positions(positions)
+    _ = rebalance_id  # Reconciliation intentionally spans ALL rebalance IDs.
+    broker_pos = _normalize_positions(positions, label="broker")
     intents = state.get("order_intents", {})
+    if not isinstance(intents, dict):
+        raise RuntimeError("Fail-Closed: Corrupted order_intents payload (expected dict).")
 
-    # Aggregate broker-confirmed cumulative fills for the active rebalance_id
+    # Aggregate ALL unreconciled broker-confirmed cumulative fills across ALL rebalance IDs
     net_fills: Dict[str, float] = {}
-    for rec in intents.values():
-        if rec.get("rebalance_id") != rebalance_id:
-            continue
-        fq = float(rec.get("filled_qty") or 0.0)
-        if fq <= 0:
+    contributing_intents: Dict[str, List[Dict[str, Any]]] = {}
+    for cid, rec in intents.items():
+        if not isinstance(rec, dict):
+            raise RuntimeError(f"Fail-Closed: Corrupted order intent record for {cid!r}.")
+        fq = _validate_finite_non_negative(rec.get("filled_qty", 0.0), f"intent {cid} filled_qty")
+        rq = _validate_finite_non_negative(rec.get("reconciled_filled_qty", 0.0), f"intent {cid} reconciled_filled_qty")
+        if rq > fq + eps:
+            raise RuntimeError(
+                f"Fail-Closed: Corrupted intent {cid!r}: reconciled_filled_qty ({rq}) > filled_qty ({fq})."
+            )
+        pending_fq = fq - rq
+        if pending_fq <= eps:
             continue
         sym = str(rec.get("symbol") or "").replace(".", "-").upper()
         side = str(rec.get("side") or "").upper()
         if not sym or side not in ("BUY", "SELL"):
-            continue
-        delta = fq if side == "BUY" else -fq
+            raise RuntimeError(f"Fail-Closed: Invalid symbol/side on unreconciled intent {cid!r}: {sym!r}/{side!r}.")
+        delta = pending_fq if side == "BUY" else -pending_fq
         net_fills[sym] = net_fills.get(sym, 0.0) + delta
+        contributing_intents.setdefault(sym, []).append(rec)
 
-    baseline_id = state.get("rebalance_baseline_id")
     baseline_raw = state.get("rebalance_baseline_positions")
-    if baseline_id != rebalance_id or not isinstance(baseline_raw, dict):
+    if baseline_raw is None:
         if net_fills:
-            # Confirmed fills already exist for this rebalance_id, but baseline is missing:
-            # fail closed rather than silently treating post-fill snapshot as baseline.
-            discrepancies = {
+            # Confirmed unreconciled fills exist, but no verified baseline exists:
+            # fail closed rather than treating a potentially stale snapshot as baseline.
+            discrepancies: Dict[str, Dict[str, Any]] = {
                 sym: {
                     "baseline": None,
                     "net_fill": net_fills[sym],
@@ -469,13 +506,20 @@ def reconcile_positions_with_fills(
             }
             return broker_pos, discrepancies
         baseline = dict(broker_pos)
-        state["rebalance_baseline_id"] = rebalance_id
         state["rebalance_baseline_positions"] = baseline
+        state["rebalance_baseline_id"] = rebalance_id
     else:
-        baseline = _normalize_positions(baseline_raw)
+        baseline = _normalize_positions(baseline_raw, label="baseline")
 
     effective_pos = dict(broker_pos)
-    discrepancies: Dict[str, Dict[str, float]] = {}
+    discrepancies = {}
+
+    # Advance baseline only for symbols with zero unreconciled fills
+    for sym in set(baseline.keys()) | set(broker_pos.keys()):
+        if sym not in net_fills:
+            baseline[sym] = broker_pos.get(sym, 0.0)
+
+    # Verify every symbol that has unreconciled fills across ANY rebalance_id
     for sym, net_fill in sorted(net_fills.items()):
         base_qty = baseline.get(sym, 0.0)
         expected_qty = max(0.0, base_qty + net_fill)
@@ -487,10 +531,16 @@ def reconcile_positions_with_fills(
                 "expected": expected_qty,
                 "broker": actual_qty,
             }
-            # Surface effective quantity including confirmed fills so any downstream
-            # calculation never double-orders filled exposure.
             effective_pos[sym] = expected_qty
+        else:
+            # Verified broker position snapshot matches baseline + cumulative unreconciled fills.
+            # Advance baseline and mark contributing intents' filled quantities as reconciled.
+            baseline[sym] = actual_qty
+            for rec in contributing_intents.get(sym, []):
+                rec["reconciled_filled_qty"] = float(rec.get("filled_qty") or 0.0)
 
+    state["rebalance_baseline_positions"] = baseline
+    state["rebalance_baseline_id"] = rebalance_id
     return effective_pos, discrepancies
 
 
@@ -575,7 +625,7 @@ def run_cycle(
         acct = broker.get_account_details()
         equity = float(acct["equity"])
         settled_cash = float(acct["cash"])
-        positions = broker.get_positions()
+        positions = _normalize_positions(broker.get_positions(), label="broker")
     else:
         equity = 100000.0
         settled_cash = 100000.0
@@ -704,6 +754,7 @@ def run_cycle(
                     "side": side_up,
                     "intended_qty": int(order["quantity"]),
                     "filled_qty": 0.0,
+                    "reconciled_filled_qty": 0.0,
                     "avg_fill_price": 0.0,
                     "attempt": attempt,
                     "submitted_at": now_utc.isoformat(),
