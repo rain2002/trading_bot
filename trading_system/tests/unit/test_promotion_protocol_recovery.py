@@ -796,13 +796,9 @@ def test_envelope_cryptographic_reverification_defeats_dual_table_tampering(tmp_
         assert ok_case is False and expected in msg_case, f"Case {label} failed: {ok_case}, {msg_case}"
         assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
 
-    # 3. Deterministic expiry recovery: controlled timestamp, then advance clock past expires_at
+    # 3. Valid baseline recovery succeeds when consumed_at (used_at) < expires_at
+    # (Clock-advancing past expires_at is tested in test_deterministic_expiry_recovery_and_expired_at_consumption.)
     _restore_both()
-    t_future = t0 + timedelta(hours=2)
-    assert datetime.fromisoformat(orig["used_at"]) < datetime.fromisoformat(orig["expires_at"])
-    assert t_future > datetime.fromisoformat(orig["expires_at"])
-
-    # Recovery succeeds at wall-clock time past expiry because as_of=used_at < expires_at
     ok_recover, msg_recover = reconcile_promotion(exp_reg, sig_reg, "prom-env-1")
     assert ok_recover is True and "RECONCILED" in msg_recover
     assert exp_reg.get_promotion("prom-env-1")["state"] == "COMPLETED"
@@ -1084,3 +1080,154 @@ def test_trusted_key_behavior_and_legacy_envelope_rejection(tmp_path):
     ok_leg, msg_leg = reconcile_promotion(exp_reg, sig_reg, "prom-keys")
     assert ok_leg is False and "missing signed envelope field" in msg_leg
     assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+
+def test_genuine_v3_to_v4_migration_rejects_reconciliation_without_envelope(tmp_path):
+    exp_reg = ExperimentRegistry(str(tmp_path / "exp_v3.db"))
+    exp_reg.record(
+        ExperimentRecord(
+            experiment_id="EXP-V3",
+            hypothesis="Legacy v3 migration test",
+            strategy_family="macro_asset_allocation",
+            params={"lookback": 20},
+            seed=11,
+            data_vintage_hash="v2026-12-20",
+            train_start="2020-01-01",
+            train_end="2023-12-31",
+            oos_start="2024-01-01",
+            oos_end="2024-12-20",
+            net_cagr=0.22,
+            net_sharpe=1.45,
+            max_drawdown=-0.10,
+            deflated_sharpe=0.92,
+            status="PASSED_WFA",
+            commit_hash="c76e89d",
+        )
+    )
+
+    # Build a genuine legacy v3 SignalRegistry SQLite DB:
+    # includes the 4 v3 claim columns, EXCLUDES the 6 v4 signed-envelope columns.
+    db_path = tmp_path / "legacy_v3.db"
+    now_iso = "2026-12-24T12:00:00+00:00"
+    legacy_fp = "1" * 64
+    legacy_ev = "2" * 64
+    legacy_tok_id = "legacy-v3-tok-1"
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE signals (
+            signal_id TEXT NOT NULL, version TEXT NOT NULL, name TEXT NOT NULL,
+            hypothesis TEXT NOT NULL, formula TEXT NOT NULL, params_json TEXT NOT NULL,
+            asset_class TEXT NOT NULL, asset_universe_json TEXT NOT NULL DEFAULT '[]',
+            timeframe TEXT NOT NULL DEFAULT 'EOD', observation_frequency TEXT NOT NULL DEFAULT 'daily',
+            horizon_bars INTEGER NOT NULL, required_data_json TEXT NOT NULL DEFAULT '[]',
+            data_vintage_hash TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            stage TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+            metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            PRIMARY KEY (signal_id, version)
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE signal_lifecycle_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT NOT NULL, version TEXT NOT NULL,
+            from_stage TEXT, to_stage TEXT NOT NULL, actor TEXT NOT NULL, approver_id TEXT,
+            token_id TEXT, reason TEXT NOT NULL, metrics_json TEXT, timestamp TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE used_approval_tokens (
+            token_id TEXT PRIMARY KEY,
+            approver_id TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            used_at TEXT NOT NULL,
+            requester_id TEXT,
+            signal_fingerprint TEXT,
+            experiment_id TEXT,
+            evidence_hash TEXT
+        );
+        """
+    )
+    conn.execute(
+        "CREATE TABLE signal_evaluations (id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT NOT NULL, version TEXT NOT NULL, eval_end TEXT NOT NULL, holdout_start TEXT NOT NULL, metrics_json TEXT NOT NULL, recorded_at TEXT NOT NULL);"
+    )
+    conn.execute(
+        "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, migrated_at TEXT NOT NULL);"
+    )
+    conn.execute("INSERT INTO schema_meta VALUES (1, 3, ?);", (now_iso,))
+    conn.execute(
+        """
+        INSERT INTO signals VALUES (
+            'SIG-V3', '1.0.0', 'Legacy V3 Sig', 'H', 'F', '{}', 'EQUITY_ETF', '[]',
+            'EOD', 'daily', 1, '[]', 'v2026-12-20', ?, 'paper', '', '{}', ?, ?
+        );
+        """,
+        (legacy_fp, now_iso, now_iso),
+    )
+    conn.execute(
+        """
+        INSERT INTO used_approval_tokens (
+            token_id, approver_id, scope, used_at,
+            requester_id, signal_fingerprint, experiment_id, evidence_hash
+        ) VALUES (?, 'rain2002', 'SIG-V3@1.0.0:paper', ?, 'researcher', ?, 'EXP-V3', ?);
+        """,
+        (legacy_tok_id, now_iso, legacy_fp, legacy_ev),
+    )
+    conn.commit()
+    conn.close()
+
+    # Open through normal SignalRegistry migration path (v3 -> v4)
+    kms_priv = ec.generate_private_key(ec.SECP256R1())
+    kms_jwk = json.loads(ECAlgorithm.to_jwk(kms_priv.public_key()))
+    kms_jwk.update({"kid": "kms-v3", "use": "sig", "alg": "ES256"})
+    policy = SignalAuthorizationPolicy(
+        "rain-approval-svc",
+        {"rain2002": {"validated", "paper"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(lambda: {"keys": [kms_jwk]})),
+    )
+    sig_reg = SignalRegistry(str(db_path), authorization_policy=policy)
+    assert sig_reg.get_schema_version() == 4
+
+    # All 4 v3 claim columns preserved; all 6 v4 envelope columns NULL
+    tok = sig_reg.get_consumed_token(legacy_tok_id)
+    assert tok is not None
+    assert tok["token_id"] == legacy_tok_id
+    assert tok["approver_id"] == "rain2002"
+    assert tok["scope"] == "SIG-V3@1.0.0:paper"
+    assert tok["requester_id"] == "researcher"
+    assert tok["signal_fingerprint"] == legacy_fp
+    assert tok["experiment_id"] == "EXP-V3"
+    assert tok["evidence_hash"] == legacy_ev
+    for col in ("issuer", "issued_at", "expires_at", "algorithm", "key_id", "signature"):
+        assert tok[col] is None
+
+    # Create pending promotion referencing the migrated legacy v3 token
+    ce = sqlite3.connect(exp_reg.db_path)
+    ce.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-legacy-v3', 'EXP-V3', 'SIG-V3', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (legacy_fp, legacy_ev, legacy_tok_id, now_iso, now_iso),
+    )
+    ce.commit()
+    ce.close()
+
+    # Reconcile MUST fail closed due to missing signed envelope; experiment stays PASSED_WFA
+    ok, msg = reconcile_promotion(exp_reg, sig_reg, "prom-legacy-v3")
+    assert ok is False and "missing signed envelope field" in msg
+    assert exp_reg.get_promotion("prom-legacy-v3")["state"] == "FAILED_RECOVERABLE"
+    assert exp_reg.get("EXP-V3")["status"] == "PASSED_WFA"
+
+    # Repeated migration is idempotent and leaves all preserved legacy claims unchanged
+    sig_reg_again = SignalRegistry(str(db_path), authorization_policy=policy)
+    assert sig_reg_again.get_schema_version() == 4
+    tok_after = sig_reg_again.get_consumed_token(legacy_tok_id)
+    assert tok_after == tok
