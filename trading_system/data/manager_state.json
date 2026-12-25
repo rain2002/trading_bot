@@ -18,7 +18,7 @@
     "BOND_AND_CASH": 0.0,
     "CASH_SLEEVE": 0.0
   },
-  "last_update": "2026-12-24T17:20:42.763111+00:00",
+  "last_update": "2026-12-25T17:16:17.968878+00:00",
   "mode": "PAPER",
   "max_duration_scale": 1.0,
   "sleeves": {
@@ -56,7 +56,7 @@
   "last_cycle_status": "OK",
   "is_stale": false,
   "stale_reason": null,
-  "verified_days_incubated": 39,
+  "verified_days_incubated": 40,
   "cro_status": {
     "ladder_level": "NORMAL",
     "exposure_scale_factor": 1.0,
