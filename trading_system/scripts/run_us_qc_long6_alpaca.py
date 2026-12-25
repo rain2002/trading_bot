@@ -324,9 +324,14 @@ def _next_attempt_number(state: Dict[str, Any], rebalance_id: str, symbol: str, 
 
 def _fetch_orders_complete(broker: Any, limit: int = 500) -> List[Dict[str, Any]]:
     """
-    Retrieve broker order history with explicit completeness proof.
-    Rejects unauthenticated/mock AlpacaBrokerAdapter instances and requires
-    `{"orders": [...], "complete": True}` from `get_all_orders_complete()`.
+    Retrieve broker order history with explicit completeness AND positive
+    authentication proof.
+    Rejects unauthenticated/mock AlpacaBrokerAdapter instances and requires:
+    - dict response,
+    - `complete is True`,
+    - `authenticated is True` (positive proof; missing/false/malformed rejected),
+    - no mock marker (`not result.get("mock")`), and
+    - list-valued `orders`.
     For legacy/mock adapters exposing only `get_recent_orders(limit=limit)`, fails
     closed if a full page is returned without proof of exhaustion.
     """
@@ -336,11 +341,17 @@ def _fetch_orders_complete(broker: Any, limit: int = 500) -> List[Dict[str, Any]
         )
     if hasattr(broker, "get_all_orders_complete"):
         result = broker.get_all_orders_complete(page_size=limit)
-        if not isinstance(result, dict) or result.get("complete") is not True:
+        if not isinstance(result, dict):
+            raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-dict payload.")
+        if result.get("complete") is not True:
             raise RuntimeError("Fail-Closed: get_all_orders_complete() did not establish complete=True.")
-        if result.get("mock") is True or result.get("authenticated") is False:
+        if result.get("authenticated") is not True:
             raise RuntimeError(
-                "Fail-Closed: Cannot establish complete broker order history from mock/unauthenticated response."
+                "Fail-Closed: get_all_orders_complete() did not establish positive proof authenticated=True."
+            )
+        if result.get("mock") is True or bool(result.get("mock")):
+            raise RuntimeError(
+                "Fail-Closed: Cannot establish complete broker order history from mock response."
             )
         orders = result.get("orders")
         if not isinstance(orders, list):

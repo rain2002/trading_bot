@@ -2040,6 +2040,7 @@ def test_alpaca_get_all_orders_complete_paginates_over_500_same_timestamp(monkey
     result = adapter.get_all_orders_complete(page_size=500, max_pages=5)
 
     assert result["complete"] is True
+    assert result["authenticated"] is True
     assert len(seen_params) == 2
     assert seen_params[0]["direction"] == "desc"
     assert seen_params[1]["before_order_id"] == "ord-0499"
@@ -2068,7 +2069,7 @@ def test_alpaca_get_all_orders_complete_boundary_ties_mixed_ts_and_dedup(monkeyp
     # 1. Empty history handled safely and explicitly
     monkeypatch.setattr("trading_system.app.broker.alpaca.requests.get", lambda *a, **kw: _FakeResp([]))
     empty_res = adapter.get_all_orders_complete(page_size=500, max_pages=5)
-    assert empty_res == {"orders": [], "complete": True}
+    assert empty_res == {"orders": [], "complete": True, "authenticated": True}
 
     # 2. Boundary timestamp ties + mixed timestamps + overlapping duplicate ID across pages
     page1 = [
@@ -2102,6 +2103,7 @@ def test_alpaca_get_all_orders_complete_boundary_ties_mixed_ts_and_dedup(monkeyp
     monkeypatch.setattr("trading_system.app.broker.alpaca.requests.get", _paged)
     res = adapter.get_all_orders_complete(page_size=2, max_pages=5)
     assert res["complete"] is True
+    assert res["authenticated"] is True
     assert {o["id"] for o in res["orders"]} == {"o-1", "o-2", "o-3", "o-4"}
     assert len(res["orders"]) == 4
     assert all("until" not in c and "after" not in c for c in calls)
@@ -2233,7 +2235,7 @@ def test_legacy_migration_finds_older_order_past_500_via_pagination(tmp_path, mo
                 "status": "FILLED",
                 "submitted_at": "2026-11-01T16:00:00Z",
             })
-            return {"orders": orders, "complete": True}
+            return {"orders": orders, "complete": True, "authenticated": True}
 
     broker = _PaginatingBroker(positions={"STK00": 10.0})
     executor = _MockExecutor(broker)
@@ -2326,7 +2328,7 @@ def test_mock_and_unauthenticated_broker_cannot_establish_complete_history(tmp_p
         with pytest.raises(RuntimeError, match="mock or unauthenticated"):
             mod._fetch_orders_complete(adapter)
 
-    # Response explicitly marked mock=True or authenticated=False MUST also be rejected
+    # Response missing positive authenticated=True proof, or explicitly mock/false/malformed MUST be rejected
     class _MockFlagBroker(_MockBroker):
         def __init__(self, payload):
             super().__init__()
@@ -2336,15 +2338,38 @@ def test_mock_and_unauthenticated_broker_cannot_establish_complete_history(tmp_p
             return self._payload
 
     for bad_resp in (
-        {"orders": [], "complete": True, "mock": True},
+        {"orders": [], "complete": True},  # missing authenticated field
         {"orders": [], "complete": True, "authenticated": False},
-        {"orders": [], "complete": False},
+        {"orders": [], "complete": True, "authenticated": None},
+        {"orders": [], "complete": True, "authenticated": "yes"},
+        {"orders": [], "complete": True, "authenticated": 1},
+        {"orders": [], "complete": True, "authenticated": True, "mock": True},
+        {"orders": [], "complete": True, "mock": True},
+        {"orders": [], "complete": False, "authenticated": True},
+        {"orders": "not-a-list", "complete": True, "authenticated": True},
+        ["not-a-dict"],
     ):
         with pytest.raises(RuntimeError):
             mod._fetch_orders_complete(_MockFlagBroker(bad_resp))
 
-    # Legacy migration using unauthenticated/mock AlpacaBrokerAdapter fails closed with no baseline
+    # Positive proof with both complete=True and authenticated=True (no mock marker) is accepted
+    assert mod._fetch_orders_complete(
+        _MockFlagBroker({"orders": [], "complete": True, "authenticated": True})
+    ) == []
+
+    # Legacy migration refuses unverified {"orders": [], "complete": True} (no authenticated=True)
     _write_legacy_state_and_trades(tmp_path, trade_rows=[])
+    with pytest.raises(RuntimeError, match="authenticated=True"):
+        mod.bootstrap_legacy_state(
+            mod._load_state(),
+            _MockFlagBroker({"orders": [], "complete": True}),
+            {},
+            str(tmp_path / "trades.csv"),
+            datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert mod._load_state()["rebalance_baseline_positions"] is None
+
+    # Legacy migration using unauthenticated/mock AlpacaBrokerAdapter fails closed with no baseline
     unauth_adapter = AlpacaBrokerAdapter(api_key="mock", api_secret="mock")
     with pytest.raises(RuntimeError, match="mock or unauthenticated"):
         mod.bootstrap_legacy_state(

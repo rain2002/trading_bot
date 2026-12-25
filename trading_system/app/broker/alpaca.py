@@ -156,8 +156,9 @@ class AlpacaBrokerAdapter(BrokerAdapter):
         (never combines with `until`/`after` timestamp filters, avoiding silent drops on
         timestamp ties).
 
-        Returns `{"orders": [...], "complete": True}` ONLY when a short page
-        (`len(page) < page_size`, including empty history `[]`) proves no further pages exist.
+        Returns `{"orders": [...], "complete": True, "authenticated": True}` ONLY when
+        authenticated and a short page (`len(page) < page_size`, including empty
+        history `[]`) proves no further pages exist.
 
         Fails closed (raises BrokerConnectionError) on:
         - HTTP/network errors on any page,
@@ -243,7 +244,7 @@ class AlpacaBrokerAdapter(BrokerAdapter):
 
             # Short page (including empty history) proves the entire history is exhausted.
             if len(page) < page_size:
-                return {"orders": list(deduped.values()), "complete": True}
+                return {"orders": list(deduped.values()), "complete": True, "authenticated": True}
 
             if new_unique == 0:
                 raise BrokerConnectionError(
