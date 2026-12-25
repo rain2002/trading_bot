@@ -126,6 +126,11 @@ class _MockBroker:
             raise RuntimeError("Alpaca recent orders 503")
         return list(self.recent_orders)
 
+    def get_all_orders_complete(self, page_size=500, max_pages=20):
+        if self.fail_status_lookup:
+            raise RuntimeError("Alpaca recent orders 503")
+        return {"orders": list(self.recent_orders), "complete": True, "authenticated": True}
+
     def get_order_by_client_order_id(self, client_order_id):
         if self.fail_status_lookup:
             raise RuntimeError("Alpaca order lookup 503")
@@ -2290,22 +2295,48 @@ def test_legacy_migration_fails_closed_when_history_incomplete_or_unpaginated(tm
     assert e_inc.submitted == []
     assert mod._load_state()["rebalance_baseline_positions"] is None
 
-    # 2. Unpaginated full 500-order page -> fail closed
+    # 2. Legacy adapter lacking get_all_orders_complete() (even with empty/short/full get_recent_orders) -> fail closed
+    class _LegacyOnlyBroker:
+        def __init__(self, orders):
+            self.base_url = "https://paper-api.alpaca.markets"
+            self._orders = list(orders)
+
+        def is_connected(self):
+            return True
+
+        def get_account_details(self):
+            return {"equity": 100_000.0, "cash": 100_000.0}
+
+        def get_positions(self):
+            return {"STK00": 10.0}
+
+        def get_open_orders(self):
+            return []
+
+        def get_recent_orders(self, limit=500):
+            return list(self._orders)
+
+    short_list = [{"id": "s-1", "client_order_id": "s-1", "symbol": "STK00", "side": "BUY",
+                   "qty": 10, "filled_qty": 10, "filled_avg_price": 100.0, "status": "FILLED",
+                   "submitted_at": "2026-12-08T01:57:00Z"}]
     full_page = [
         {"id": f"unpag-{i}", "client_order_id": f"unpag-{i}", "symbol": "SPY", "side": "BUY",
          "qty": 1, "filled_qty": 0, "filled_avg_price": 0.0, "status": "CANCELED",
          "submitted_at": "2026-12-20T00:00:00Z"}
         for i in range(500)
     ]
-    broker = _MockBroker(positions={"STK00": 10.0}, recent_orders=full_page)
-    executor = _MockExecutor(broker)
-    with pytest.raises(RuntimeError, match="without pagination completeness proof"):
-        mod.run_cycle(
-            skip_fundamentals=True, broker=broker, executor=executor,
-            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
-        )
-    assert executor.submitted == []
-    assert mod._load_state()["rebalance_baseline_positions"] is None
+    for legacy_orders in ([], short_list, full_page):
+        legacy_broker = _LegacyOnlyBroker(legacy_orders)
+        with pytest.raises(RuntimeError, match="unverified get_recent_orders\\(\\) fallback is disabled"):
+            mod._fetch_orders_complete(legacy_broker)
+        executor = _MockExecutor(legacy_broker)
+        with pytest.raises(RuntimeError, match="unverified get_recent_orders\\(\\) fallback is disabled"):
+            mod.run_cycle(
+                skip_fundamentals=True, broker=legacy_broker, executor=executor,
+                closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+            )
+        assert executor.submitted == []
+        assert mod._load_state()["rebalance_baseline_positions"] is None
 
 
 def test_mock_and_unauthenticated_broker_cannot_establish_complete_history(tmp_path, monkeypatch):

@@ -118,6 +118,8 @@ def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
         def get_positions(self): return {}
         def get_open_orders(self): return []
         def get_recent_orders(self, limit=500): return []
+        def get_all_orders_complete(self, page_size=500, max_pages=20):
+            return {"orders": [], "complete": True, "authenticated": True}
         def cancel_pending_buy_orders(self): return 0
 
     class FakeExec:

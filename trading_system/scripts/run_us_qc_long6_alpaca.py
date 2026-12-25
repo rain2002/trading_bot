@@ -326,44 +326,44 @@ def _fetch_orders_complete(broker: Any, limit: int = 500) -> List[Dict[str, Any]
     """
     Retrieve broker order history with explicit completeness AND positive
     authentication proof.
-    Rejects unauthenticated/mock AlpacaBrokerAdapter instances and requires:
+
+    Requires the broker adapter to implement `get_all_orders_complete(page_size=limit)`
+    and return:
     - dict response,
     - `complete is True`,
     - `authenticated is True` (positive proof; missing/false/malformed rejected),
     - no mock marker (`not result.get("mock")`), and
     - list-valued `orders`.
-    For legacy/mock adapters exposing only `get_recent_orders(limit=limit)`, fails
-    closed if a full page is returned without proof of exhaustion.
+
+    Never infers completeness or authentication from `get_recent_orders()` (even
+    for empty or short lists).
     """
     if hasattr(broker, "api_key") and (not broker.api_key or broker.api_key == "mock"):
         raise RuntimeError(
             "Fail-Closed: Cannot establish complete broker order history in mock or unauthenticated mode."
         )
-    if hasattr(broker, "get_all_orders_complete"):
-        result = broker.get_all_orders_complete(page_size=limit)
-        if not isinstance(result, dict):
-            raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-dict payload.")
-        if result.get("complete") is not True:
-            raise RuntimeError("Fail-Closed: get_all_orders_complete() did not establish complete=True.")
-        if result.get("authenticated") is not True:
-            raise RuntimeError(
-                "Fail-Closed: get_all_orders_complete() did not establish positive proof authenticated=True."
-            )
-        if result.get("mock") is True or bool(result.get("mock")):
-            raise RuntimeError(
-                "Fail-Closed: Cannot establish complete broker order history from mock response."
-            )
-        orders = result.get("orders")
-        if not isinstance(orders, list):
-            raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-list orders payload.")
-        return list(orders)
-    orders = list(broker.get_recent_orders(limit=limit))
-    if len(orders) >= limit:
+    if not hasattr(broker, "get_all_orders_complete"):
         raise RuntimeError(
-            f"Fail-Closed: Broker order history returned a full page ({len(orders)} >= {limit}) "
-            f"without pagination completeness proof."
+            "Fail-Closed: Broker adapter must implement get_all_orders_complete() with explicit "
+            "complete=True and authenticated=True proof; unverified get_recent_orders() fallback is disabled."
         )
-    return orders
+    result = broker.get_all_orders_complete(page_size=limit)
+    if not isinstance(result, dict):
+        raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-dict payload.")
+    if result.get("complete") is not True:
+        raise RuntimeError("Fail-Closed: get_all_orders_complete() did not establish complete=True.")
+    if result.get("authenticated") is not True:
+        raise RuntimeError(
+            "Fail-Closed: get_all_orders_complete() did not establish positive proof authenticated=True."
+        )
+    if result.get("mock") is True or bool(result.get("mock")):
+        raise RuntimeError(
+            "Fail-Closed: Cannot establish complete broker order history from mock response."
+        )
+    orders = result.get("orders")
+    if not isinstance(orders, list):
+        raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-list orders payload.")
+    return list(orders)
 
 
 def reconcile_order_intents(broker: Any, state: Dict[str, Any]) -> Tuple[set, List[str]]:
