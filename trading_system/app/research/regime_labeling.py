@@ -62,14 +62,16 @@ def compute_price_series_sha256(prices: pd.Series) -> str:
     """
     Deterministic full-precision SHA-256 over canonical UTC timestamps and exact
     IEEE-754 float prices (normalizing -0.0 to 0.0, preserving full precision without
-    arbitrary decimal rounding).
+    arbitrary decimal rounding, and encoding NaN / +inf / -inf distinctly).
     """
     px = _validate_price_series(prices, "prices")
     rows = []
     for ts, v in zip(px.index, px.to_numpy()):
         fv = float(v)
-        if not math.isfinite(fv):
-            rows.append([ts.isoformat(), None])
+        if math.isnan(fv):
+            rows.append([ts.isoformat(), "NAN"])
+        elif math.isinf(fv):
+            rows.append([ts.isoformat(), "POS_INF" if fv > 0 else "NEG_INF"])
         else:
             norm = 0.0 if fv == 0.0 else fv
             rows.append([ts.isoformat(), format(norm, ".17g")])
@@ -182,7 +184,14 @@ def build_forward_regime_labels(
     if len(px) <= h:
         raise ValueError(f"FAIL_CLOSED: Insufficient price observations ({len(px)} <= horizon_days={h}).")
 
+    if cfg.vol_mode == "train_quantile" and vol_cutoffs_override is None:
+        raise ValueError(
+            "FAIL_CLOSED: vol_cutoffs_override is required when config.vol_mode == 'train_quantile' "
+            "(never silently fall back to fixed thresholds)."
+        )
     if vol_cutoffs_override is not None:
+        if len(vol_cutoffs_override) != 2:
+            raise ValueError(f"FAIL_CLOSED: vol_cutoffs_override must be a 2-tuple, got {vol_cutoffs_override!r}.")
         v_low, v_high = float(vol_cutoffs_override[0]), float(vol_cutoffs_override[1])
         if not (math.isfinite(v_low) and math.isfinite(v_high) and 0.0 < v_low < v_high):
             raise ValueError(f"FAIL_CLOSED: Invalid vol_cutoffs_override={vol_cutoffs_override!r}.")
@@ -298,9 +307,9 @@ def build_regime_label_manifest(
             raise ValueError(
                 f"FAIL_CLOSED: Invalid effective_vol_cutoffs={effective_vol_cutoffs!r} (require 0 < low < high)."
             )
-        cutoffs_payload: Optional[List[float]] = [round(eff_low, 10), round(eff_high, 10)]
+        cutoffs_payload: Optional[List[str]] = [format(eff_low, ".17g"), format(eff_high, ".17g")]
     else:
-        cutoffs_payload = [round(float(config.vol_low), 10), round(float(config.vol_high), 10)]
+        cutoffs_payload = [format(float(config.vol_low), ".17g"), format(float(config.vol_high), ".17g")]
 
     px = _validate_price_series(prices, "prices")
     ret_ts = _normalize_utc_timestamp(retrieval_timestamp_utc, "retrieval_timestamp_utc")
@@ -563,27 +572,56 @@ def split_purged_train_val(
 # Leak-Free Baselines (Climatology, Hard Persistence, Smoothed Markov)
 # ---------------------------------------------------------------------------
 
+def _validate_classes(classes: Any, label: str = "classes") -> Tuple[Any, ...]:
+    if not isinstance(classes, (tuple, list)) or len(classes) == 0:
+        raise ValueError(f"FAIL_CLOSED: {label} must be a non-empty tuple/list.")
+    if len(set(classes)) != len(classes):
+        raise ValueError(f"FAIL_CLOSED: {label} must contain unique values.")
+    return tuple(classes)
+
+
+def _validate_alpha(alpha: Any) -> float:
+    if isinstance(alpha, bool) or not math.isfinite(float(alpha)) or float(alpha) <= 0.0:
+        raise ValueError(f"FAIL_CLOSED: alpha must be finite and > 0, got {alpha!r}.")
+    return float(alpha)
+
+
+def _validate_loss_arrays(model_losses: Any, baseline_losses: Any) -> Tuple[np.ndarray, np.ndarray]:
+    m = np.asarray(model_losses, dtype=float)
+    b = np.asarray(baseline_losses, dtype=float)
+    if m.ndim != 1 or b.ndim != 1 or len(m) == 0 or len(m) != len(b):
+        raise ValueError("FAIL_CLOSED: model_losses and baseline_losses must be non-empty 1D arrays of equal length.")
+    if not np.all(np.isfinite(m)) or not np.all(np.isfinite(b)):
+        raise ValueError("FAIL_CLOSED: model_losses and baseline_losses must contain only finite values.")
+    if np.any(m < 0.0) or np.any(b < 0.0):
+        raise ValueError("FAIL_CLOSED: model_losses and baseline_losses must be non-negative.")
+    return m, b
+
+
 def fit_climatology_baseline(
     train_labels: pd.Series,
     classes: Tuple[Any, ...],
     alpha: float = 1.0,
 ) -> Dict[Any, float]:
+    cls = _validate_classes(classes)
+    a = _validate_alpha(alpha)
     if len(train_labels) == 0:
         raise ValueError("FAIL_CLOSED: Empty train_labels for climatology baseline.")
-    k = len(classes)
-    counts = {c: 0 for c in classes}
+    k = len(cls)
+    counts = {c: 0 for c in cls}
     for y in train_labels:
         if y not in counts:
             raise ValueError(f"FAIL_CLOSED: Unknown label {y!r} in train_labels.")
         counts[y] += 1
     n = len(train_labels)
-    return {c: (counts[c] + float(alpha)) / (n + k * float(alpha)) for c in classes}
+    return {c: (counts[c] + a) / (n + k * a) for c in cls}
 
 
 def predict_hard_persistence(curr_state: Any, classes: Tuple[Any, ...]) -> Dict[Any, float]:
-    if curr_state not in classes:
+    cls = _validate_classes(classes)
+    if curr_state not in cls:
         raise ValueError(f"FAIL_CLOSED: Unknown or missing trailing state {curr_state!r}.")
-    return {c: (1.0 if c == curr_state else 0.0) for c in classes}
+    return {c: (1.0 if c == curr_state else 0.0) for c in cls}
 
 
 def fit_markov_persistence_baseline(
@@ -599,6 +637,10 @@ def fit_markov_persistence_baseline(
       contribute to the training-only climatology baseline.
     - Any non-null `curr_state` outside `classes` raises ValueError (fail closed).
     """
+    cls = _validate_classes(classes)
+    a = _validate_alpha(alpha)
+    if isinstance(min_state_count, bool) or int(min_state_count) < 1:
+        raise ValueError(f"FAIL_CLOSED: min_state_count must be >= 1, got {min_state_count!r}.")
     if len(train_curr_states) != len(train_fwd_labels) or len(train_fwd_labels) == 0:
         raise ValueError("FAIL_CLOSED: train_curr_states and train_fwd_labels must be non-empty and equal length.")
     if isinstance(train_curr_states, pd.Series) and isinstance(train_fwd_labels, pd.Series):
@@ -607,29 +649,29 @@ def fit_markov_persistence_baseline(
                 "FAIL_CLOSED: train_curr_states and train_fwd_labels Series indexes must match exactly "
                 "(no reordered or mismatched indexes)."
             )
-    clim = fit_climatology_baseline(train_fwd_labels, classes, alpha=alpha)
-    k = len(classes)
-    trans_counts: Dict[Any, Dict[Any, int]] = {s: {c: 0 for c in classes} for s in classes}
+    clim = fit_climatology_baseline(train_fwd_labels, cls, alpha=a)
+    k = len(cls)
+    trans_counts: Dict[Any, Dict[Any, int]] = {s: {c: 0 for c in cls} for s in cls}
     unavailable_curr_count = 0
     for s, y in zip(train_curr_states, train_fwd_labels):
         if s is None or (isinstance(s, float) and math.isnan(s)):
             unavailable_curr_count += 1
             continue
         if s not in trans_counts:
-            raise ValueError(f"FAIL_CLOSED: Invalid current state {s!r} not in declared classes {classes!r}.")
+            raise ValueError(f"FAIL_CLOSED: Invalid current state {s!r} not in declared classes {cls!r}.")
         if y not in trans_counts[s]:
-            raise ValueError(f"FAIL_CLOSED: Invalid forward label {y!r} not in declared classes {classes!r}.")
+            raise ValueError(f"FAIL_CLOSED: Invalid forward label {y!r} not in declared classes {cls!r}.")
         trans_counts[s][y] += 1
 
     trans_probs: Dict[Any, Dict[Any, float]] = {}
     sparse_states: List[Any] = []
-    for s in classes:
+    for s in cls:
         ns = sum(trans_counts[s].values())
         if ns < int(min_state_count):
             trans_probs[s] = dict(clim)
             sparse_states.append(s)
         else:
-            trans_probs[s] = {c: (trans_counts[s][c] + float(alpha)) / (ns + k * float(alpha)) for c in classes}
+            trans_probs[s] = {c: (trans_counts[s][c] + a) / (ns + k * a) for c in cls}
     return {
         "climatology": clim,
         "transition_probs": trans_probs,
@@ -654,22 +696,24 @@ def multiclass_brier_losses(
     realized: List[Any],
     classes: Tuple[Any, ...],
 ) -> np.ndarray:
+    cls = _validate_classes(classes)
     if not predicted or len(predicted) != len(realized):
         raise ValueError("FAIL_CLOSED: predicted and realized must be non-empty and equal length.")
     losses = np.zeros(len(predicted), dtype=float)
     for i, (probs, y_true) in enumerate(zip(predicted, realized)):
-        if y_true not in classes:
+        if y_true not in cls:
             raise ValueError(f"FAIL_CLOSED: Unknown realized class {y_true!r}.")
-        p = _validate_simplex(probs, classes, f"predicted[{i}]")
-        losses[i] = sum((p[c] - (1.0 if c == y_true else 0.0)) ** 2 for c in classes)
+        p = _validate_simplex(probs, cls, f"predicted[{i}]")
+        losses[i] = sum((p[c] - (1.0 if c == y_true else 0.0)) ** 2 for c in cls)
     return losses
 
 
 def brier_skill_score(model_losses: np.ndarray, baseline_losses: np.ndarray) -> float:
-    bm = float(np.mean(baseline_losses))
+    m, b = _validate_loss_arrays(model_losses, baseline_losses)
+    bm = float(np.mean(b))
     if bm <= 1e-12:
         raise ValueError("FAIL_CLOSED: Baseline Brier score is zero; BSS undefined.")
-    return float(1.0 - (np.mean(model_losses) / bm))
+    return float(1.0 - (np.mean(m) / bm))
 
 
 def compute_confusion_matrix(
@@ -677,10 +721,15 @@ def compute_confusion_matrix(
     realized: List[Any],
     classes: Tuple[Any, ...],
 ) -> Dict[Any, Dict[Any, int]]:
-    cm: Dict[Any, Dict[Any, int]] = {a: {p: 0 for p in classes} for a in classes}
+    cls = _validate_classes(classes)
+    if not predicted or len(predicted) != len(realized):
+        raise ValueError("FAIL_CLOSED: predicted and realized must be non-empty and equal length.")
+    cm: Dict[Any, Dict[Any, int]] = {a: {p: 0 for p in cls} for a in cls}
     for probs, y_true in zip(predicted, realized):
-        p = _validate_simplex(probs, classes, "predicted")
-        y_hat = max(classes, key=lambda c: p[c])
+        if y_true not in cls:
+            raise ValueError(f"FAIL_CLOSED: Unknown realized class {y_true!r}.")
+        p = _validate_simplex(probs, cls, "predicted")
+        y_hat = max(cls, key=lambda c: p[c])
         cm[y_true][y_hat] += 1
     return cm
 
@@ -692,13 +741,16 @@ def compute_ece_and_reliability_bins(
     n_bins: int = 10,
 ) -> Dict[str, Any]:
     """Top-label Expected Calibration Error (ECE) and reliability-diagram bins."""
-    if not predicted or len(predicted) != len(realized) or int(n_bins) < 2:
+    cls = _validate_classes(classes)
+    if not predicted or len(predicted) != len(realized) or isinstance(n_bins, bool) or int(n_bins) < 2:
         raise ValueError("FAIL_CLOSED: Invalid inputs for ECE.")
     confs = np.zeros(len(predicted), dtype=float)
     correct = np.zeros(len(predicted), dtype=float)
     for i, (probs, y_true) in enumerate(zip(predicted, realized)):
-        p = _validate_simplex(probs, classes, "predicted")
-        y_hat = max(classes, key=lambda c: p[c])
+        if y_true not in cls:
+            raise ValueError(f"FAIL_CLOSED: Unknown realized class {y_true!r}.")
+        p = _validate_simplex(probs, cls, "predicted")
+        y_hat = max(cls, key=lambda c: p[c])
         confs[i] = p[y_hat]
         correct[i] = 1.0 if y_hat == y_true else 0.0
 
@@ -737,16 +789,20 @@ def paired_moving_block_bootstrap_bss(
 ) -> Dict[str, Any]:
     """
     Deterministic paired moving-block bootstrap CI for Brier Score and BSS.
-    Requires `len(model_losses) >= block_size >= 1` and non-zero baseline Brier score.
+    Requires `len(model_losses) >= block_size >= 1`, `n_bootstrap >= 1`,
+    `0 < ci_level < 1`, finite non-negative losses, and non-zero baseline Brier score.
     The exact same sampled block indices are applied to model and baseline losses.
     """
-    m = np.asarray(model_losses, dtype=float)
-    b = np.asarray(baseline_losses, dtype=float)
-    if len(m) != len(b) or len(m) < 2:
-        raise ValueError("FAIL_CLOSED: model_losses and baseline_losses must match and have len >= 2.")
+    m, b = _validate_loss_arrays(model_losses, baseline_losses)
+    if len(m) < 2:
+        raise ValueError("FAIL_CLOSED: model_losses and baseline_losses must have len >= 2.")
+    if isinstance(block_size, bool) or int(block_size) < 1:
+        raise ValueError(f"FAIL_CLOSED: block_size must be >= 1, got {block_size!r}.")
+    if isinstance(n_bootstrap, bool) or int(n_bootstrap) < 1:
+        raise ValueError(f"FAIL_CLOSED: n_bootstrap must be >= 1, got {n_bootstrap!r}.")
+    if isinstance(ci_level, bool) or not math.isfinite(float(ci_level)) or not (0.0 < float(ci_level) < 1.0):
+        raise ValueError(f"FAIL_CLOSED: ci_level must be in (0, 1), got {ci_level!r}.")
     bs = int(block_size)
-    if bs < 1:
-        raise ValueError(f"FAIL_CLOSED: block_size must be >= 1, got {bs}.")
     if len(m) < bs:
         raise ValueError(
             f"FAIL_CLOSED: Sample size ({len(m)}) is smaller than requested block_size ({bs}); "
@@ -801,10 +857,11 @@ def compute_all_phase_non_overlapping_diagnostics(
     Subsamples rolling losses at stride `horizon_days` across all h phase offsets.
     Raises ValueError if any phase's baseline Brier score is zero (consistent with `brier_skill_score`).
     """
-    m = np.asarray(model_losses, dtype=float)
-    b = np.asarray(baseline_losses, dtype=float)
+    m, b = _validate_loss_arrays(model_losses, baseline_losses)
+    if isinstance(horizon_days, bool) or int(horizon_days) < 2:
+        raise ValueError(f"FAIL_CLOSED: horizon_days must be >= 2, got {horizon_days!r}.")
     h = int(horizon_days)
-    if len(m) != len(b) or len(m) < h or h < 2:
+    if len(m) < h:
         raise ValueError("FAIL_CLOSED: Insufficient observations for all-h-phase diagnostics.")
     phases: List[Dict[str, Any]] = []
     bss_vals: List[float] = []

@@ -287,7 +287,7 @@ def test_d1_to_d6_adversarial_regressions():
         price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
         effective_vol_cutoffs=(0.15, 0.30),
     )
-    assert mq1["effective_vol_cutoffs"] == [0.1, 0.2]
+    assert mq1["effective_vol_cutoffs"] == [format(0.1, ".17g"), format(0.2, ".17g")]
     assert mq1["manifest_sha256"] != mq2["manifest_sha256"]
     with pytest.raises(ValueError, match="Invalid effective_vol_cutoffs"):
         build_regime_label_manifest(
@@ -454,3 +454,76 @@ def test_session_calendar_required_markov_alignment_and_full_precision_hashing()
     p_pos0 = _make_utc_prices([0.0, 100.0])
     p_neg0 = _make_utc_prices([-0.0, 100.0])
     assert compute_price_series_sha256(p_pos0) == compute_price_series_sha256(p_neg0)
+
+
+def test_source_review_findings_1_to_5():
+    from trading_system.app.research.regime_labeling import brier_skill_score
+
+    holdout = pd.Timestamp("2025-01-01T00:00:00Z")
+    rng = np.random.default_rng(31)
+    px = _make_utc_prices(100.0 * np.cumprod(1.0 + rng.normal(0.0002, 0.012, size=100)))
+
+    # Finding 1: train_quantile mode MUST fail closed without explicit fitted cutoffs
+    cfg_q = RegimeLabelConfig(horizon_days=20, vol_mode="train_quantile")
+    with pytest.raises(ValueError, match="vol_cutoffs_override is required"):
+        build_forward_regime_labels(px, holdout, cfg_q)
+    # Fixed mode remains unchanged without override
+    df_fixed, _ = build_forward_regime_labels(px, holdout, RegimeLabelConfig(horizon_days=20, vol_mode="fixed"))
+    assert not df_fixed.empty
+
+    # Finding 2: NaN, +inf, and -inf hash distinctly without collision
+    h_nan = compute_price_series_sha256(_make_utc_prices([100.0, float("nan")]))
+    h_pos = compute_price_series_sha256(_make_utc_prices([100.0, float("inf")]))
+    h_neg = compute_price_series_sha256(_make_utc_prices([100.0, float("-inf")]))
+    assert len({h_nan, h_pos, h_neg}) == 3
+
+    # Finding 3: Hardened evaluation metric validations
+    valid_p = [{"BULL": 0.6, "SIDEWAYS": 0.3, "BEAR": 0.1}] * 10
+    valid_y = ["BULL"] * 10
+    with pytest.raises(ValueError, match="non-empty tuple/list"):
+        multiclass_brier_losses(valid_p, valid_y, ())
+    with pytest.raises(ValueError, match="unique"):
+        multiclass_brier_losses(valid_p, valid_y, ("BULL", "BULL"))
+    with pytest.raises(ValueError, match="Unknown realized class"):
+        compute_confusion_matrix(valid_p, ["UNKNOWN"] * 10, TREND_CLASSES)
+    with pytest.raises(ValueError, match="equal length"):
+        compute_confusion_matrix(valid_p[:2], valid_y, TREND_CLASSES)
+    with pytest.raises(ValueError, match="Unknown realized class"):
+        compute_ece_and_reliability_bins(valid_p, ["UNKNOWN"] * 10, TREND_CLASSES, n_bins=5)
+    with pytest.raises(ValueError, match="finite"):
+        brier_skill_score(np.array([0.1, float("nan")]), np.array([0.5, 0.5]))
+    with pytest.raises(ValueError, match="non-negative"):
+        brier_skill_score(np.array([-0.1, 0.2]), np.array([0.5, 0.5]))
+    with pytest.raises(ValueError, match="n_bootstrap"):
+        paired_moving_block_bootstrap_bss(np.full(10, 0.2), np.full(10, 0.4), block_size=5, n_bootstrap=0)
+    with pytest.raises(ValueError, match="ci_level"):
+        paired_moving_block_bootstrap_bss(np.full(10, 0.2), np.full(10, 0.4), block_size=5, ci_level=1.5)
+    with pytest.raises(ValueError, match="horizon_days"):
+        compute_all_phase_non_overlapping_diagnostics(np.full(10, 0.2), np.full(10, 0.4), horizon_days=1)
+
+    # Finding 4: Manifest stores full-precision effective_vol_cutoffs (no 10-decimal rounding)
+    df_q, dr_q = build_forward_regime_labels(px, holdout, cfg_q, vol_cutoffs_override=(0.123456789012, 0.234567890123))
+    m_a = build_regime_label_manifest(
+        px, df_q, dr_q, symbol="SPY", market="US", exchange_calendar="XNYS",
+        provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+        price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
+        effective_vol_cutoffs=(0.123456789012, 0.234567890123),
+    )
+    m_b = build_regime_label_manifest(
+        px, df_q, dr_q, symbol="SPY", market="US", exchange_calendar="XNYS",
+        provider="yf", provider_version="1", retrieval_timestamp_utc="2026-12-24T00:00:00Z",
+        price_adjustment_method="total_return_adjusted_close", holdout_start=holdout, config=cfg_q,
+        effective_vol_cutoffs=(0.123456789013, 0.234567890123),
+    )
+    assert m_a["effective_vol_cutoffs"] != m_b["effective_vol_cutoffs"]
+    assert m_a["manifest_sha256"] != m_b["manifest_sha256"]
+
+    # Finding 5: Baseline alpha, class, and min_state_count validation
+    with pytest.raises(ValueError, match="alpha must be finite and > 0"):
+        fit_climatology_baseline(pd.Series(["BULL"]), TREND_CLASSES, alpha=0.0)
+    with pytest.raises(ValueError, match="alpha must be finite and > 0"):
+        fit_climatology_baseline(pd.Series(["BULL"]), TREND_CLASSES, alpha=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unique"):
+        predict_hard_persistence("BULL", ("BULL", "BULL"))
+    with pytest.raises(ValueError, match="min_state_count"):
+        fit_markov_persistence_baseline(pd.Series(["BULL"]), pd.Series(["BULL"]), TREND_CLASSES, min_state_count=0)
