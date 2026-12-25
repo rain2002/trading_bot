@@ -633,9 +633,13 @@ class AsymmetricApprovalSignatureVerifier(ApprovalSignatureVerifier):
         if not isinstance(signature, str) or not signature.strip():
             raise PermissionError("FAIL_CLOSED: ApprovalToken signature is missing or malformed.")
 
+        sig_raw = signature.strip()
         try:
-            padded = signature.strip() + ("=" * ((4 - len(signature.strip()) % 4) % 4))
+            padded = sig_raw + ("=" * ((4 - len(sig_raw) % 4) % 4))
             sig_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+            # Reject non-canonical / non-base64url characters silently ignored by b64decode
+            if base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii") != sig_raw.rstrip("="):
+                raise ValueError("non-canonical base64url encoding")
         except Exception as exc:
             raise PermissionError(f"FAIL_CLOSED: Malformed base64url approval signature: {exc}") from exc
         if not sig_bytes:
@@ -655,6 +659,7 @@ class AsymmetricApprovalSignatureVerifier(ApprovalSignatureVerifier):
         try:
             from cryptography.hazmat.primitives import hashes
             from cryptography.hazmat.primitives.asymmetric import ec, padding
+            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
             from jwt.algorithms import ECAlgorithm, RSAAlgorithm
         except Exception as exc:
             raise PermissionError(f"FAIL_CLOSED: cryptography/PyJWT unavailable: {exc}") from exc
@@ -671,8 +676,19 @@ class AsymmetricApprovalSignatureVerifier(ApprovalSignatureVerifier):
                     raise PermissionError(
                         f"FAIL_CLOSED: Approval alg/kty mismatch (alg=ES256, kty={kty!r}, crv={jwk.get('crv')!r})."
                     )
+                # Standard JOSE ES256 (RFC 7515): fixed-width 64-byte raw R || S (never DER).
+                if len(sig_bytes) != 64:
+                    raise PermissionError(
+                        f"FAIL_CLOSED: Invalid JOSE ES256 signature length {len(sig_bytes)} (expected 64-byte raw R||S)."
+                    )
+                r = int.from_bytes(sig_bytes[:32], "big")
+                s = int.from_bytes(sig_bytes[32:], "big")
+                p256_order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+                if not (1 <= r < p256_order and 1 <= s < p256_order):
+                    raise PermissionError("FAIL_CLOSED: Invalid JOSE ES256 R/S scalar value (out of range [1, n-1]).")
+                der_sig = encode_dss_signature(r, s)
                 pub_key = ECAlgorithm.from_jwk(json.dumps(jwk))
-                pub_key.verify(sig_bytes, payload, ec.ECDSA(hashes.SHA256()))
+                pub_key.verify(der_sig, payload, ec.ECDSA(hashes.SHA256()))
             else:
                 raise PermissionError(f"FAIL_CLOSED: Disallowed approval algorithm {alg!r}.")
         except PermissionError:

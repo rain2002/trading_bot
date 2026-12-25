@@ -441,6 +441,7 @@ def test_external_approval_service_and_signing_provider_fail_closed(tmp_path):
 
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec, padding
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
     idp_priv, idp_jwk = _gen_rsa_pair("idp-k1")
     idp_verifier = OIDCJWTVerifier("https://idp.example.test", "signal-registry", lambda: {"keys": [idp_jwk]})
@@ -465,7 +466,9 @@ def test_external_approval_service_and_signing_provider_fail_closed(tmp_path):
             if self.algorithm == "RS256":
                 sig = self._priv.sign(payload, padding.PKCS1v15(), hashes.SHA256())
             elif self.algorithm == "ES256":
-                sig = self._priv.sign(payload, ec.ECDSA(hashes.SHA256()))
+                der_sig = self._priv.sign(payload, ec.ECDSA(hashes.SHA256()))
+                r, s = decode_dss_signature(der_sig)
+                sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
             else:
                 raise ValueError(f"Unsupported test alg {self.algorithm}")
             return base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
@@ -633,3 +636,75 @@ def test_external_approval_service_and_signing_provider_fail_closed(tmp_path):
             "SIG-MOM-20", "1.0.0", "validated",
             requester_identity=researcher_jwt, approval_token=verified_tok, validation_metrics={"rank_ic": 0.05}, as_of=t0,
         )
+
+
+def test_jose_es256_interop_and_adversarial_encoding():
+    import base64
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    ec_priv1, ec_jwk1 = _gen_ec_pair("es-k1")
+    ec_priv2, ec_jwk2 = _gen_ec_pair("es-k2")
+    _, wrong_ec_jwk1 = _gen_ec_pair("es-k1")
+    jwks_state = {"keys": [ec_jwk1], "calls": 0}
+
+    def _fetch_jwks():
+        jwks_state["calls"] += 1
+        return {"keys": list(jwks_state["keys"])}
+
+    verifier = AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(_fetch_jwks, ttl_seconds=300.0))
+    t0 = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Interoperability: PyJWT-generated ES256 signature verified via same JWKS public key
+    pyjwt_tok = _sign_test_jwt(ec_priv1, "es-k1", alg="ES256", sub="rain2002")
+    hdr_b64, pay_b64, sig_b64 = pyjwt_tok.split(".")
+    signing_input = f"{hdr_b64}.{pay_b64}".encode("ascii")
+    verifier.verify(signing_input, sig_b64, "ES256", "es-k1", as_of=t0)
+    assert jwks_state["calls"] == 1
+
+    # 2. Invalid signature (flipped byte) rejected
+    raw_valid = bytearray(base64.urlsafe_b64decode(sig_b64 + "=" * ((4 - len(sig_b64) % 4) % 4)))
+    raw_valid[0] ^= 0xFF
+    bad_sig_b64 = base64.urlsafe_b64encode(bytes(raw_valid)).rstrip(b"=").decode("ascii")
+    with pytest.raises(PermissionError, match="Invalid approval signature"):
+        verifier.verify(signing_input, bad_sig_b64, "ES256", "es-k1", as_of=t0)
+
+    # 3. DER-encoded ECDSA signature MUST be rejected under JOSE ES256
+    der_sig = ec_priv1.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    assert len(der_sig) != 64
+    der_b64 = base64.urlsafe_b64encode(der_sig).rstrip(b"=").decode("ascii")
+    with pytest.raises(PermissionError, match="expected 64-byte raw R\\|\\|S"):
+        verifier.verify(signing_input, der_b64, "ES256", "es-k1", as_of=t0)
+
+    # 4. Incorrect raw signature lengths rejected
+    for bad_len in (0, 32, 63, 65, 96):
+        b64 = base64.urlsafe_b64encode(b"\x01" * bad_len).rstrip(b"=").decode("ascii")
+        expected_msg = "missing or malformed" if bad_len == 0 else "expected 64-byte raw R\\|\\|S"
+        with pytest.raises(PermissionError, match=expected_msg):
+            verifier.verify(signing_input, b64, "ES256", "es-k1", as_of=t0)
+
+    # 5. Invalid R / S scalar values (zero and >= P-256 curve order) rejected
+    p256_n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+    for r_val, s_val in [(0, 1), (1, 0), (p256_n, 1), (1, p256_n)]:
+        raw_rs = r_val.to_bytes(32, "big") + s_val.to_bytes(32, "big")
+        b64_rs = base64.urlsafe_b64encode(raw_rs).rstrip(b"=").decode("ascii")
+        with pytest.raises(PermissionError, match="R/S scalar value"):
+            verifier.verify(signing_input, b64_rs, "ES256", "es-k1", as_of=t0)
+
+    # 6. Wrong public key & unknown key ID rejected
+    wrong_verifier = AsymmetricApprovalSignatureVerifier(lambda: {"keys": [wrong_ec_jwk1]})
+    with pytest.raises(PermissionError, match="Invalid approval signature"):
+        wrong_verifier.verify(signing_input, sig_b64, "ES256", "es-k1", as_of=t0)
+    with pytest.raises(PermissionError, match="Unknown or ambiguous approval key id"):
+        verifier.verify(signing_input, sig_b64, "ES256", "es-unknown", as_of=t0)
+
+    # 7. JWKS cache refresh & key rotation for AsymmetricApprovalSignatureVerifier
+    jwks_state["keys"] = [ec_jwk2]
+    tok2 = _sign_test_jwt(ec_priv2, "es-k2", alg="ES256", sub="rain2002")
+    h2, p2, s2 = tok2.split(".")
+    calls_before = jwks_state["calls"]
+    verifier.verify(f"{h2}.{p2}".encode("ascii"), s2, "ES256", "es-k2", as_of=t0 + timedelta(seconds=30))
+    assert jwks_state["calls"] == calls_before + 1
+    with pytest.raises(PermissionError, match="Unknown or ambiguous approval key id"):
+        verifier.verify(signing_input, sig_b64, "ES256", "es-k1", as_of=t0 + timedelta(seconds=35))
