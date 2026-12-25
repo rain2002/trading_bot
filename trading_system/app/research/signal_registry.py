@@ -630,15 +630,22 @@ class AsymmetricApprovalSignatureVerifier(ApprovalSignatureVerifier):
         kid = str(key_id or "").strip()
         if not kid:
             raise PermissionError("FAIL_CLOSED: ApprovalToken missing required 'key_id'.")
-        if not isinstance(signature, str) or not signature.strip():
+        if not isinstance(signature, str) or not signature:
             raise PermissionError("FAIL_CLOSED: ApprovalToken signature is missing or malformed.")
+        if signature != signature.strip() or any(ch.isspace() for ch in signature):
+            raise PermissionError("FAIL_CLOSED: Malformed base64url approval signature: whitespace is prohibited.")
+        if "=" in signature:
+            raise PermissionError("FAIL_CLOSED: Malformed base64url approval signature: padding '=' is prohibited.")
+        if not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in signature):
+            raise PermissionError("FAIL_CLOSED: Malformed base64url approval signature: invalid alphabet character.")
 
-        sig_raw = signature.strip()
         try:
-            padded = sig_raw + ("=" * ((4 - len(sig_raw) % 4) % 4))
+            if len(signature) % 4 == 1:
+                raise ValueError("invalid unpadded base64url length")
+            padded = signature + ("=" * ((4 - len(signature) % 4) % 4))
             sig_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
-            # Reject non-canonical / non-base64url characters silently ignored by b64decode
-            if base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii") != sig_raw.rstrip("="):
+            # Strict canonical unpadded JOSE base64url round-trip (catches non-zero unused pad bits).
+            if base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii") != signature:
                 raise ValueError("non-canonical base64url encoding")
         except Exception as exc:
             raise PermissionError(f"FAIL_CLOSED: Malformed base64url approval signature: {exc}") from exc

@@ -708,3 +708,34 @@ def test_jose_es256_interop_and_adversarial_encoding():
     assert jwks_state["calls"] == calls_before + 1
     with pytest.raises(PermissionError, match="Unknown or ambiguous approval key id"):
         verifier.verify(signing_input, sig_b64, "ES256", "es-k1", as_of=t0 + timedelta(seconds=35))
+
+    # 8. Strict canonical unpadded JOSE base64url checks (ES256 & RS256)
+    for bad_pad in (s2 + "=", s2 + "==", s2 + "===", s2 + "======"):
+        with pytest.raises(PermissionError, match="padding '=' is prohibited"):
+            verifier.verify(f"{h2}.{p2}".encode("ascii"), bad_pad, "ES256", "es-k2", as_of=t0 + timedelta(seconds=35))
+    for bad_ws in (" " + s2, s2 + " ", s2 + "\n", "\t" + s2, s2[:10] + " " + s2[10:]):
+        with pytest.raises(PermissionError, match="whitespace is prohibited"):
+            verifier.verify(f"{h2}.{p2}".encode("ascii"), bad_ws, "ES256", "es-k2", as_of=t0 + timedelta(seconds=35))
+    for bad_alpha in (s2[:-1] + "+", s2[:-1] + "/", s2[:-1] + "!", s2[:-1] + "."):
+        with pytest.raises(PermissionError, match="invalid alphabet character"):
+            verifier.verify(f"{h2}.{p2}".encode("ascii"), bad_alpha, "ES256", "es-k2", as_of=t0 + timedelta(seconds=35))
+
+    # Non-canonical base64url: flip unused low trailing bits of the final char
+    b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    last_idx = b64_alphabet.index(s2[-1])
+    noncanonical_last = b64_alphabet[last_idx ^ 1]
+    assert noncanonical_last != s2[-1]
+    noncanonical_sig = s2[:-1] + noncanonical_last
+    with pytest.raises(PermissionError, match="non-canonical base64url encoding"):
+        verifier.verify(f"{h2}.{p2}".encode("ascii"), noncanonical_sig, "ES256", "es-k2", as_of=t0 + timedelta(seconds=35))
+
+    # Valid unpadded RS256 signature still verifies, and padded/whitespace RS256 rejected
+    rsa_priv, rsa_jwk = _gen_rsa_pair("rs-k1")
+    rsa_verifier = AsymmetricApprovalSignatureVerifier(lambda: {"keys": [rsa_jwk]})
+    rs_tok = _sign_test_jwt(rsa_priv, "rs-k1", alg="RS256", sub="rain2002")
+    rh, rp, rs = rs_tok.split(".")
+    rsa_verifier.verify(f"{rh}.{rp}".encode("ascii"), rs, "RS256", "rs-k1", as_of=t0)
+    with pytest.raises(PermissionError, match="padding '=' is prohibited"):
+        rsa_verifier.verify(f"{rh}.{rp}".encode("ascii"), rs + "==", "RS256", "rs-k1", as_of=t0)
+    with pytest.raises(PermissionError, match="whitespace is prohibited"):
+        rsa_verifier.verify(f"{rh}.{rp}".encode("ascii"), " " + rs, "RS256", "rs-k1", as_of=t0)
