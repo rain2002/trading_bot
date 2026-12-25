@@ -325,14 +325,23 @@ def _next_attempt_number(state: Dict[str, Any], rebalance_id: str, symbol: str, 
 def _fetch_orders_complete(broker: Any, limit: int = 500) -> List[Dict[str, Any]]:
     """
     Retrieve broker order history with explicit completeness proof.
-    Requires `{"orders": [...], "complete": True}` from `get_all_orders_complete()`.
+    Rejects unauthenticated/mock AlpacaBrokerAdapter instances and requires
+    `{"orders": [...], "complete": True}` from `get_all_orders_complete()`.
     For legacy/mock adapters exposing only `get_recent_orders(limit=limit)`, fails
     closed if a full page is returned without proof of exhaustion.
     """
+    if hasattr(broker, "api_key") and (not broker.api_key or broker.api_key == "mock"):
+        raise RuntimeError(
+            "Fail-Closed: Cannot establish complete broker order history in mock or unauthenticated mode."
+        )
     if hasattr(broker, "get_all_orders_complete"):
         result = broker.get_all_orders_complete(page_size=limit)
         if not isinstance(result, dict) or result.get("complete") is not True:
             raise RuntimeError("Fail-Closed: get_all_orders_complete() did not establish complete=True.")
+        if result.get("mock") is True or result.get("authenticated") is False:
+            raise RuntimeError(
+                "Fail-Closed: Cannot establish complete broker order history from mock/unauthenticated response."
+            )
         orders = result.get("orders")
         if not isinstance(orders, list):
             raise RuntimeError("Fail-Closed: get_all_orders_complete() returned non-list orders payload.")

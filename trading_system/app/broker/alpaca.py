@@ -168,7 +168,9 @@ class AlpacaBrokerAdapter(BrokerAdapter):
         - `max_pages` exhausted before receiving a short page.
         """
         if not self.api_key or self.api_key == "mock":
-            return {"orders": [], "complete": True}
+            raise BrokerConnectionError(
+                "Fail-Closed: Cannot establish complete broker order history in mock or unauthenticated mode."
+            )
         if page_size < 1 or page_size > 500:
             raise ValueError(f"Invalid page_size={page_size} (must be between 1 and 500).")
         if max_pages < 1:

@@ -2306,6 +2306,57 @@ def test_legacy_migration_fails_closed_when_history_incomplete_or_unpaginated(tm
     assert mod._load_state()["rebalance_baseline_positions"] is None
 
 
+def test_mock_and_unauthenticated_broker_cannot_establish_complete_history(tmp_path, monkeypatch):
+    """
+    Missing API key or api_key='mock' MUST NEVER return complete=True or allow
+    _fetch_orders_complete() / legacy migration to establish a baseline.
+    """
+    import pytest
+    from datetime import datetime, timezone
+    from trading_system.app.broker.alpaca import AlpacaBrokerAdapter
+    from trading_system.app.common.interfaces import BrokerConnectionError
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels()
+
+    for bad_key in ("", "mock"):
+        adapter = AlpacaBrokerAdapter(api_key=bad_key, api_secret="secret")
+        with pytest.raises(BrokerConnectionError, match="mock or unauthenticated"):
+            adapter.get_all_orders_complete()
+        with pytest.raises(RuntimeError, match="mock or unauthenticated"):
+            mod._fetch_orders_complete(adapter)
+
+    # Response explicitly marked mock=True or authenticated=False MUST also be rejected
+    class _MockFlagBroker(_MockBroker):
+        def __init__(self, payload):
+            super().__init__()
+            self._payload = payload
+
+        def get_all_orders_complete(self, page_size=500, max_pages=20):
+            return self._payload
+
+    for bad_resp in (
+        {"orders": [], "complete": True, "mock": True},
+        {"orders": [], "complete": True, "authenticated": False},
+        {"orders": [], "complete": False},
+    ):
+        with pytest.raises(RuntimeError):
+            mod._fetch_orders_complete(_MockFlagBroker(bad_resp))
+
+    # Legacy migration using unauthenticated/mock AlpacaBrokerAdapter fails closed with no baseline
+    _write_legacy_state_and_trades(tmp_path, trade_rows=[])
+    unauth_adapter = AlpacaBrokerAdapter(api_key="mock", api_secret="mock")
+    with pytest.raises(RuntimeError, match="mock or unauthenticated"):
+        mod.bootstrap_legacy_state(
+            mod._load_state(),
+            unauth_adapter,
+            {},
+            str(tmp_path / "trades.csv"),
+            datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert mod._load_state()["rebalance_baseline_positions"] is None
+
+
 def test_broker_status_query_failure_submits_zero_orders(tmp_path, monkeypatch):
     from datetime import datetime, timezone
     import pytest
