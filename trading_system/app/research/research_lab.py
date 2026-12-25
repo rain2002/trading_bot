@@ -783,6 +783,17 @@ def _verify_signal_promoted_for_token(
                 f"FAIL_CLOSED: Consumed token {token_id!r} {claim_name} mismatch "
                 f"(consumed={actual_val!r}, promotion={expected_val!r})."
             )
+    # Cryptographically reverify the reconstructed signed approval envelope at as_of=used_at.
+    signal_registry.verify_consumed_token_envelope(
+        token_id=token_id,
+        signal_id=signal_id,
+        version=signal_version,
+        target_stage="paper",
+        requester_id=requester_id,
+        signal_fingerprint=signal_fingerprint,
+        experiment_id=experiment_id,
+        evidence_hash=evidence_hash,
+    )
     sig_row = signal_registry.get(signal_id, signal_version)
     if sig_row is None or str(sig_row.get("stage")) != "paper":
         raise RuntimeError(
@@ -868,27 +879,43 @@ def reconcile_promotion(
         registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
         return False, msg
 
-    if exp.get("status") == "PASSED_WFA":
+    if exp.get("status") in ("PASSED_WFA", "PAPER_SHADOW"):
         try:
             conn = registry._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
-                cur = conn.execute(
-                    "UPDATE experiments SET status = 'PAPER_SHADOW', approved_by = ? WHERE experiment_id = ? AND status = 'PASSED_WFA'",
-                    (approver_id, exp_id),
-                )
-                if cur.rowcount != 1:
+                cur_exp = conn.execute(
+                    "SELECT status, approved_by FROM experiments WHERE experiment_id = ?",
+                    (exp_id,),
+                ).fetchone()
+                if cur_exp is None:
                     conn.execute("ROLLBACK;")
-                    raise RuntimeError(f"FAIL_CLOSED: Experiment update affected {cur.rowcount} rows (expected 1).")
+                    raise RuntimeError(f"FAIL_CLOSED: Experiment {exp_id} missing during reconciliation.")
+                if cur_exp["status"] == "PASSED_WFA":
+                    cur = conn.execute(
+                        "UPDATE experiments SET status = 'PAPER_SHADOW', approved_by = ? WHERE experiment_id = ? AND status = 'PASSED_WFA'",
+                        (approver_id, exp_id),
+                    )
+                    if cur.rowcount != 1:
+                        conn.execute("ROLLBACK;")
+                        raise RuntimeError(f"FAIL_CLOSED: Experiment update affected {cur.rowcount} rows (expected 1).")
+                    did_update = True
+                elif cur_exp["status"] == "PAPER_SHADOW" and str(cur_exp["approved_by"] or "") == approver_id:
+                    did_update = False
+                else:
+                    conn.execute("ROLLBACK;")
+                    raise RuntimeError(
+                        f"FAIL_CLOSED: Conflicting experiment state status={cur_exp['status']!r}, "
+                        f"approved_by={cur_exp['approved_by']!r}."
+                    )
                 conn.execute("COMMIT;")
             finally:
                 conn.close()
-            registry._update_promotion_state(promotion_id, "EXPERIMENT_PROMOTED", None)
+            if did_update:
+                registry._update_promotion_state(promotion_id, "EXPERIMENT_PROMOTED", None)
         except Exception as exc:
             registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
             return False, f"FAIL_CLOSED: Experiment update failed during reconciliation: {exc}"
-    elif exp.get("status") == "PAPER_SHADOW" and str(exp.get("approved_by") or "") == approver_id:
-        pass
     else:
         msg = f"FAIL_CLOSED: Conflicting experiment state status={exp.get('status')!r}, approved_by={exp.get('approved_by')!r}."
         registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)

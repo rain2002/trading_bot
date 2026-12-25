@@ -598,15 +598,21 @@ def test_reconcile_verifies_authoritative_consumed_token_claims(tmp_path):
     assert ok is False and "not consumed" in msg
     assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
 
-    # Restore authoritative consumed token record and run concurrent reconciliations
+    # Restore authoritative consumed token record (full signed envelope) and run concurrent reconciliations
     c = sqlite3.connect(sig_reg.db_path)
     c.execute(
         """
         INSERT INTO used_approval_tokens (
-            token_id, approver_id, scope, used_at, requester_id, signal_fingerprint, experiment_id, evidence_hash
-        ) VALUES (?, 'rain2002', 'SIG-1@1.0.0:paper', ?, 'researcher', ?, 'EXP-1', ?)
+            token_id, approver_id, scope, used_at,
+            requester_id, signal_fingerprint, experiment_id, evidence_hash,
+            issuer, issued_at, expires_at, algorithm, key_id, signature
+        ) VALUES (?, 'rain2002', 'SIG-1@1.0.0:paper', ?, 'researcher', ?, 'EXP-1', ?, ?, ?, ?, ?, ?, ?)
         """,
-        (paper_tok.token_id, now_iso, fp, ev_hash),
+        (
+            paper_tok.token_id, now_iso, fp, ev_hash,
+            paper_tok.issuer, paper_tok.issued_at, paper_tok.expires_at,
+            paper_tok.algorithm, paper_tok.key_id, paper_tok.signature,
+        ),
     )
     c.commit()
     c.close()
@@ -677,8 +683,11 @@ def test_signal_registry_v2_to_v3_migration_preserves_legacy_consumed_tokens(tmp
     conn.close()
 
     reg = SignalRegistry(str(db_path))
-    assert reg.get_schema_version() == 3
-    tok = reg.get_consumed_token("legacy-tok-1")
+    assert reg.get_schema_version() == 4
+    # Repeated migration is idempotent
+    reg_again = SignalRegistry(str(db_path))
+    assert reg_again.get_schema_version() == 4
+    tok = reg_again.get_consumed_token("legacy-tok-1")
     assert tok is not None
     assert tok["token_id"] == "legacy-tok-1"
     assert tok["approver_id"] == "rain2002"
@@ -687,3 +696,112 @@ def test_signal_registry_v2_to_v3_migration_preserves_legacy_consumed_tokens(tmp
     assert tok["signal_fingerprint"] is None
     assert tok["experiment_id"] is None
     assert tok["evidence_hash"] is None
+    assert tok["signature"] is None
+    assert tok["issuer"] is None
+
+
+def test_envelope_cryptographic_reverification_defeats_dual_table_tampering(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, ev, ev_hash, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Consume token while valid (used_at == t0 < expires_at == t0 + 900s)
+    sig_reg.transition_stage(
+        "SIG-1", "1.0.0", "paper",
+        requester_identity=res_jwt, approval_token=paper_tok,
+        validation_metrics=ev, experiment_id="EXP-1", require_evidence_binding=True, as_of=t0,
+    )
+    orig = sig_reg.get_consumed_token(paper_tok.token_id)
+    assert orig is not None and orig["signature"] == paper_tok.signature
+
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-env-1', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, paper_tok.token_id, t0.isoformat(), t0.isoformat()),
+    )
+    c.commit()
+    c.close()
+
+    def _restore_both():
+        cs = sqlite3.connect(sig_reg.db_path)
+        cs.execute(
+            """
+            UPDATE used_approval_tokens SET
+                issuer=?, approver_id=?, requester_id=?, scope=?, issued_at=?, expires_at=?,
+                algorithm=?, key_id=?, signature=?, signal_fingerprint=?, experiment_id=?,
+                evidence_hash=?, used_at=?
+            WHERE token_id=?
+            """,
+            (
+                orig["issuer"], orig["approver_id"], orig["requester_id"], orig["scope"],
+                orig["issued_at"], orig["expires_at"], orig["algorithm"], orig["key_id"],
+                orig["signature"], orig["signal_fingerprint"], orig["experiment_id"],
+                orig["evidence_hash"], orig["used_at"], paper_tok.token_id,
+            ),
+        )
+        cs.commit()
+        cs.close()
+        ce = sqlite3.connect(exp_reg.db_path)
+        ce.execute(
+            """
+            UPDATE promotions SET
+                experiment_id='EXP-1', signal_id='SIG-1', signal_version='1.0.0',
+                signal_fingerprint=?, evidence_hash=?, approver_id='rain2002', requester_id='researcher',
+                state='PENDING', last_error=NULL
+            WHERE promotion_id='prom-env-1'
+            """,
+            (fp, ev_hash),
+        )
+        ce.commit()
+        ce.close()
+
+    # 1. CRITICAL: Tampering with BOTH used_approval_tokens AND promotions consistently MUST FAIL signature check
+    fake_ev = "f" * 64
+    cs = sqlite3.connect(sig_reg.db_path)
+    cs.execute("UPDATE used_approval_tokens SET evidence_hash = ? WHERE token_id = ?", (fake_ev, paper_tok.token_id))
+    cs.commit()
+    cs.close()
+    ce = sqlite3.connect(exp_reg.db_path)
+    ce.execute("UPDATE promotions SET evidence_hash = ? WHERE promotion_id = 'prom-env-1'", (fake_ev,))
+    ce.commit()
+    ce.close()
+    ok_dual, msg_dual = reconcile_promotion(exp_reg, sig_reg, "prom-env-1")
+    assert ok_dual is False and "Invalid approval signature" in msg_dual
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # 2. Tampered signature, issuer, key_id, missing signature, invalid used_at
+    import base64 as _b64
+
+    _sig_raw = bytearray(_b64.urlsafe_b64decode(paper_tok.signature + "=" * ((4 - len(paper_tok.signature) % 4) % 4)))
+    _sig_raw[0] ^= 0xFF
+    bad_sig = _b64.urlsafe_b64encode(bytes(_sig_raw)).rstrip(b"=").decode("ascii")
+    for label, sql, params, expected in [
+        ("bad_sig", "UPDATE used_approval_tokens SET signature = ? WHERE token_id = ?", (bad_sig, paper_tok.token_id), "Invalid approval signature"),
+        ("bad_issuer", "UPDATE used_approval_tokens SET issuer = 'evil-issuer' WHERE token_id = ?", (paper_tok.token_id,), "Untrusted token issuer"),
+        ("bad_kid", "UPDATE used_approval_tokens SET key_id = 'unknown-kid' WHERE token_id = ?", (paper_tok.token_id,), "Unknown or ambiguous"),
+        ("missing_sig", "UPDATE used_approval_tokens SET signature = NULL WHERE token_id = ?", (paper_tok.token_id,), "missing signed envelope field"),
+        ("bad_used_at", "UPDATE used_approval_tokens SET used_at = 'not-a-timestamp' WHERE token_id = ?", (paper_tok.token_id,), "Invalid consumed token timestamp"),
+    ]:
+        _restore_both()
+        cs = sqlite3.connect(sig_reg.db_path)
+        cs.execute(sql, params)
+        cs.commit()
+        cs.close()
+        ok_case, msg_case = reconcile_promotion(exp_reg, sig_reg, "prom-env-1")
+        assert ok_case is False and expected in msg_case, f"Case {label} failed: {ok_case}, {msg_case}"
+        assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # 3. Recovery AFTER token expiry succeeds because consumed_at (used_at) was BEFORE expires_at
+    _restore_both()
+    # Set expires_at to t0+1s? No, changing expires_at would break signature — simply verify used_at is before expires_at
+    # and call reconcile_promotion (which uses as_of=used_at, not wall-clock now).
+    ok_recover, msg_recover = reconcile_promotion(exp_reg, sig_reg, "prom-env-1")
+    assert ok_recover is True and "RECONCILED" in msg_recover
+    assert exp_reg.get_promotion("prom-env-1")["state"] == "COMPLETED"
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"

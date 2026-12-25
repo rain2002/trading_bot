@@ -36,7 +36,7 @@ import pandas as pd
 from scipy.stats import spearmanr
 
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 SIGNAL_LIFECYCLE_STAGES: Tuple[str, ...] = (
     "discovered",
@@ -1175,7 +1175,13 @@ class SignalRegistry:
                         requester_id TEXT,
                         signal_fingerprint TEXT,
                         experiment_id TEXT,
-                        evidence_hash TEXT
+                        evidence_hash TEXT,
+                        issuer TEXT,
+                        issued_at TEXT,
+                        expires_at TEXT,
+                        algorithm TEXT,
+                        key_id TEXT,
+                        signature TEXT
                     );
                     """
                 )
@@ -1229,13 +1235,19 @@ class SignalRegistry:
                     if col_name not in ev_cols:
                         conn.execute(f"ALTER TABLE signal_lifecycle_events ADD COLUMN {col_name} {col_ddl};")
 
-                # Idempotent v2 -> v3 migration: persist immutable approval claims on consumed tokens
+                # Idempotent v2 -> v3 -> v4 migration: persist full signed approval envelope on consumed tokens
                 tok_cols = {r["name"] for r in conn.execute("PRAGMA table_info(used_approval_tokens);").fetchall()}
                 for col_name, col_ddl in [
                     ("requester_id", "TEXT"),
                     ("signal_fingerprint", "TEXT"),
                     ("experiment_id", "TEXT"),
                     ("evidence_hash", "TEXT"),
+                    ("issuer", "TEXT"),
+                    ("issued_at", "TEXT"),
+                    ("expires_at", "TEXT"),
+                    ("algorithm", "TEXT"),
+                    ("key_id", "TEXT"),
+                    ("signature", "TEXT"),
                 ]:
                     if col_name not in tok_cols:
                         conn.execute(f"ALTER TABLE used_approval_tokens ADD COLUMN {col_name} {col_ddl};")
@@ -1352,11 +1364,12 @@ class SignalRegistry:
         return d
 
     def get_consumed_token(self, token_id: str) -> Optional[Dict[str, Any]]:
-        """Read-only lookup of a consumed single-use approval token record."""
+        """Read-only lookup of a consumed single-use approval token and its signed envelope."""
         with self._conn_ctx() as conn:
             row = conn.execute(
                 """
-                SELECT token_id, approver_id, requester_id, scope,
+                SELECT token_id, issuer, approver_id, requester_id, scope,
+                       issued_at, expires_at, algorithm, key_id, signature,
                        signal_fingerprint, experiment_id, evidence_hash, used_at
                 FROM used_approval_tokens
                 WHERE token_id = ?
@@ -1364,6 +1377,76 @@ class SignalRegistry:
                 (str(token_id),),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def verify_consumed_token_envelope(
+        self,
+        token_id: str,
+        signal_id: str,
+        version: str,
+        target_stage: str,
+        requester_id: str,
+        signal_fingerprint: str,
+        experiment_id: str,
+        evidence_hash: str,
+    ) -> Dict[str, Any]:
+        """
+        Independently reconstructs the original signed ApprovalToken from persisted
+        envelope columns and cryptographically reverifies its signature and claims
+        against the configured trusted authorization policy at `as_of=used_at`.
+        """
+        if self._auth_policy is None:
+            raise PermissionError(
+                "FAIL_CLOSED: Trusted SignalAuthorizationPolicy required to reverify consumed approval envelope."
+            )
+        consumed = self.get_consumed_token(token_id)
+        if consumed is None:
+            raise PermissionError(f"FAIL_CLOSED: Consumed approval token {token_id!r} not found.")
+
+        required_fields = (
+            "token_id", "issuer", "approver_id", "requester_id", "scope",
+            "issued_at", "expires_at", "algorithm", "signature",
+            "signal_fingerprint", "experiment_id", "evidence_hash", "used_at",
+        )
+        for field_name in required_fields:
+            val = consumed.get(field_name)
+            if val is None or not str(val).strip():
+                raise PermissionError(
+                    f"FAIL_CLOSED: Consumed token {token_id!r} missing signed envelope field {field_name!r}."
+                )
+
+        try:
+            consumed_at = _normalize_utc_timestamp(consumed["used_at"], "used_at").to_pydatetime()
+        except Exception as exc:
+            raise PermissionError(f"FAIL_CLOSED: Invalid consumed token timestamp used_at: {exc}") from exc
+
+        reconstructed = ApprovalToken(
+            token_id=str(consumed["token_id"]),
+            issuer=str(consumed["issuer"]),
+            approver_id=str(consumed["approver_id"]),
+            requester_id=str(consumed["requester_id"]),
+            scope=str(consumed["scope"]),
+            issued_at=str(consumed["issued_at"]),
+            expires_at=str(consumed["expires_at"]),
+            signature=str(consumed["signature"]),
+            algorithm=str(consumed["algorithm"]),
+            key_id=str(consumed["key_id"]) if consumed.get("key_id") is not None else None,
+            signal_fingerprint=str(consumed["signal_fingerprint"]),
+            experiment_id=str(consumed["experiment_id"]),
+            evidence_hash=str(consumed["evidence_hash"]),
+        )
+        self._auth_policy.verify_token(
+            token=reconstructed,
+            signal_id=signal_id,
+            version=version,
+            target_stage=target_stage,
+            requested_by=requester_id,
+            as_of=consumed_at,
+            expected_signal_fingerprint=signal_fingerprint,
+            expected_experiment_id=experiment_id,
+            expected_evidence_hash=evidence_hash,
+            require_evidence_binding=True,
+        )
+        return consumed
 
     def get_lifecycle_history(self, signal_id: str, version: str) -> List[Dict[str, Any]]:
         with self._conn_ctx() as conn:
@@ -1485,8 +1568,9 @@ class SignalRegistry:
                     """
                     INSERT INTO used_approval_tokens (
                         token_id, approver_id, scope, used_at,
-                        requester_id, signal_fingerprint, experiment_id, evidence_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                        requester_id, signal_fingerprint, experiment_id, evidence_hash,
+                        issuer, issued_at, expires_at, algorithm, key_id, signature
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         token_id,
@@ -1497,6 +1581,12 @@ class SignalRegistry:
                         tok_obj.signal_fingerprint,
                         tok_obj.experiment_id,
                         tok_obj.evidence_hash,
+                        tok_obj.issuer,
+                        tok_obj.issued_at,
+                        tok_obj.expires_at,
+                        tok_obj.algorithm,
+                        tok_obj.key_id,
+                        tok_obj.signature,
                     ),
                 )
 
