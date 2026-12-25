@@ -406,12 +406,102 @@ def reconcile_order_intents(broker: Any, state: Dict[str, Any]) -> Tuple[set, Li
     return unresolved_pairs, unresolved_cids
 
 
+def _normalize_positions(positions: Dict[str, Any]) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    for sym, qty in (positions or {}).items():
+        norm = str(sym or "").replace(".", "-").upper()
+        if norm:
+            out[norm] = float(qty or 0.0)
+    return out
+
+
+def reconcile_positions_with_fills(
+    state: Dict[str, Any],
+    rebalance_id: str,
+    positions: Dict[str, Any],
+    eps: float = 1e-6,
+) -> Tuple[Dict[str, float], Dict[str, Dict[str, float]]]:
+    """
+    Reconcile broker-reported positions against baseline_positions + cumulative
+    broker-confirmed fills for the active rebalance_id.
+
+    Returns (effective_positions, discrepancies) where discrepancies maps each
+    symbol whose broker position snapshot disagrees with cumulative confirmed
+    fills to {"baseline": ..., "net_fill": ..., "expected": ..., "broker": ...}.
+
+    When a discrepancy exists (e.g., stale empty position after FILLED, delayed
+    sell fill removal, or contradictory share count), callers MUST defer new
+    orders and keep rebal_pending=True until broker positions reconcile.
+    """
+    broker_pos = _normalize_positions(positions)
+    intents = state.get("order_intents", {})
+
+    # Aggregate broker-confirmed cumulative fills for the active rebalance_id
+    net_fills: Dict[str, float] = {}
+    for rec in intents.values():
+        if rec.get("rebalance_id") != rebalance_id:
+            continue
+        fq = float(rec.get("filled_qty") or 0.0)
+        if fq <= 0:
+            continue
+        sym = str(rec.get("symbol") or "").replace(".", "-").upper()
+        side = str(rec.get("side") or "").upper()
+        if not sym or side not in ("BUY", "SELL"):
+            continue
+        delta = fq if side == "BUY" else -fq
+        net_fills[sym] = net_fills.get(sym, 0.0) + delta
+
+    baseline_id = state.get("rebalance_baseline_id")
+    baseline_raw = state.get("rebalance_baseline_positions")
+    if baseline_id != rebalance_id or not isinstance(baseline_raw, dict):
+        if net_fills:
+            # Confirmed fills already exist for this rebalance_id, but baseline is missing:
+            # fail closed rather than silently treating post-fill snapshot as baseline.
+            discrepancies = {
+                sym: {
+                    "baseline": None,
+                    "net_fill": net_fills[sym],
+                    "expected": None,
+                    "broker": broker_pos.get(sym, 0.0),
+                    "reason": "MISSING_BASELINE_WITH_CONFIRMED_FILLS",
+                }
+                for sym in sorted(net_fills)
+            }
+            return broker_pos, discrepancies
+        baseline = dict(broker_pos)
+        state["rebalance_baseline_id"] = rebalance_id
+        state["rebalance_baseline_positions"] = baseline
+    else:
+        baseline = _normalize_positions(baseline_raw)
+
+    effective_pos = dict(broker_pos)
+    discrepancies: Dict[str, Dict[str, float]] = {}
+    for sym, net_fill in sorted(net_fills.items()):
+        base_qty = baseline.get(sym, 0.0)
+        expected_qty = max(0.0, base_qty + net_fill)
+        actual_qty = broker_pos.get(sym, 0.0)
+        if abs(actual_qty - expected_qty) > eps:
+            discrepancies[sym] = {
+                "baseline": base_qty,
+                "net_fill": net_fill,
+                "expected": expected_qty,
+                "broker": actual_qty,
+            }
+            # Surface effective quantity including confirmed fills so any downstream
+            # calculation never double-orders filled exposure.
+            effective_pos[sym] = expected_qty
+
+    return effective_pos, discrepancies
+
+
 def _load_state() -> Dict[str, Any]:
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             st = json.load(f)
             st.setdefault("active_rebalance_id", None)
             st.setdefault("order_intents", {})
+            st.setdefault("rebalance_baseline_id", None)
+            st.setdefault("rebalance_baseline_positions", None)
             return st
     return {
         "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
@@ -421,6 +511,8 @@ def _load_state() -> Dict[str, Any]:
         "rebal_pending": False,
         "active_rebalance_id": None,
         "order_intents": {},
+        "rebalance_baseline_id": None,
+        "rebalance_baseline_positions": None,
         "mom_ranked": [],
         "lowvol_ranked": [],
         "fundamentals_ym": None,
@@ -548,14 +640,24 @@ def run_cycle(
     mode = "LOWVOL" if state.get("risk_off") else "MOM"
     rebal_id = state.get("active_rebalance_id") or f"{cur_ym}-{mode}"
     state["active_rebalance_id"] = rebal_id
+
+    # Reconcile cumulative broker-confirmed fills against the broker position snapshot.
+    # If any confirmed fill disagrees with broker positions (stale snapshot lag or
+    # contradictory share count), defer ALL new orders and keep rebal_pending=True.
+    effective_positions, position_discrepancies = (
+        reconcile_positions_with_fills(state, rebal_id, positions) if connected else (_normalize_positions(positions), {})
+    )
+    if connected and not dry_run:
+        _save_state(state)
+
     ranked = state["lowvol_ranked"] if (state.get("risk_off") and state.get("lowvol_ranked")) else state["mom_ranked"]
-    held = [s for s, q in positions.items() if q > 0 and s != "SPY"]
+    held = [s for s, q in effective_positions.items() if q > 0 and s != "SPY"]
     selected = select_with_buffer(ranked, held)
     if selected and not held:
         state["rebal_pending"] = True
 
     prices = {sym: float(closes[sym].dropna().iloc[-1]) for sym in set(selected + held) if sym in closes.columns and not closes[sym].dropna().empty}
-    sells, buys = compute_rebalance_orders(selected, positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
+    sells, buys = compute_rebalance_orders(selected, effective_positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
 
     # Never submit a duplicate order for any (symbol, side) that already has an unresolved order!
     planned_sells = [o for o in sells if (o["symbol"].replace(".", "-").upper(), "SELL") not in unresolved_pairs]
@@ -563,6 +665,10 @@ def run_cycle(
     # Also do not start buys while ANY sell order remains unresolved
     has_unresolved_sell = any(side == "SELL" for _, side in unresolved_pairs)
     if has_unresolved_sell:
+        planned_buys = []
+    # Fail closed / defer ALL new orders while broker positions disagree with confirmed fills
+    if position_discrepancies:
+        planned_sells = []
         planned_buys = []
 
     executed_orders = []
@@ -657,9 +763,13 @@ def run_cycle(
             # Persist immediately after each order so crash mid-loop never loses order IDs
             _save_state(state)
 
-    # Clear rebal_pending ONLY when zero unresolved orders remain AND broker positions satisfy target
+    # Clear rebal_pending ONLY when:
+    # 1. zero unresolved broker/local orders remain,
+    # 2. zero position-vs-fill discrepancies exist,
+    # 3. target portfolio verified against confirmed broker positions (no sells/buys), and
+    # 4. zero failed orders in this cycle.
     if not dry_run:
-        if unresolved_cids or sells or buys or failed_orders:
+        if unresolved_cids or position_discrepancies or sells or buys or failed_orders:
             state["rebal_pending"] = True
         else:
             state["rebal_pending"] = False
