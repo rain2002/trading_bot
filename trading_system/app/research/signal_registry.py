@@ -1336,6 +1336,15 @@ class SignalRegistry:
         d["metadata"] = json.loads(d.pop("metadata_json"))
         return d
 
+    def get_consumed_token(self, token_id: str) -> Optional[Dict[str, Any]]:
+        """Read-only lookup of a consumed single-use approval token record."""
+        with self._conn_ctx() as conn:
+            row = conn.execute(
+                "SELECT token_id, approver_id, scope, used_at FROM used_approval_tokens WHERE token_id = ?",
+                (str(token_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def get_lifecycle_history(self, signal_id: str, version: str) -> List[Dict[str, Any]]:
         with self._conn_ctx() as conn:
             rows = conn.execute(
@@ -1343,6 +1352,51 @@ class SignalRegistry:
                 (signal_id, version),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def verify_transition_authorization(
+        self,
+        signal_id: str,
+        version: str,
+        target_stage: str,
+        requester_identity: Optional[str],
+        approval_token: Optional[ApprovalToken],
+        validation_metrics: Optional[Dict[str, Any]] = None,
+        as_of: Optional[datetime] = None,
+        experiment_id: Optional[str] = None,
+        require_evidence_binding: bool = False,
+    ) -> Tuple[str, str]:
+        """Verifies identity, signature, scope, and evidence binding without consuming the token."""
+        if self._auth_policy is None or self._identity_verifier is None:
+            raise PermissionError(
+                "FAIL_CLOSED: Trusted SignalAuthorizationPolicy and IdentityVerifier required."
+            )
+        requester = self._identity_verifier.verify(requester_identity, as_of=as_of)
+        persisted_fp: Optional[str] = None
+        with self._conn_ctx() as conn:
+            fp_row = conn.execute(
+                "SELECT fingerprint FROM signals WHERE signal_id = ? AND version = ?",
+                (signal_id, version),
+            ).fetchone()
+            if fp_row is not None:
+                persisted_fp = str(fp_row["fingerprint"])
+        ev_hash: Optional[str] = (
+            compute_evidence_hash(validation_metrics)
+            if isinstance(validation_metrics, dict) and validation_metrics
+            else None
+        )
+        self._auth_policy.verify_token(
+            token=approval_token,
+            signal_id=signal_id,
+            version=version,
+            target_stage=target_stage,
+            requested_by=requester,
+            as_of=as_of,
+            expected_signal_fingerprint=persisted_fp,
+            expected_experiment_id=experiment_id,
+            expected_evidence_hash=ev_hash,
+            require_evidence_binding=require_evidence_binding,
+        )
+        return requester, str(persisted_fp or "")
 
     def transition_stage(
         self,
@@ -1364,34 +1418,15 @@ class SignalRegistry:
         approver_id: Optional[str] = None
         token_id: Optional[str] = None
         if target_stage in APPROVAL_REQUIRED_STAGES:
-            if self._auth_policy is None or self._identity_verifier is None:
-                raise PermissionError(
-                    "FAIL_CLOSED: Trusted SignalAuthorizationPolicy and IdentityVerifier required."
-                )
-            requester = self._identity_verifier.verify(requester_identity, as_of=as_of)
-            persisted_fp: Optional[str] = None
-            with self._conn_ctx() as conn:
-                fp_row = conn.execute(
-                    "SELECT fingerprint FROM signals WHERE signal_id = ? AND version = ?",
-                    (signal_id, version),
-                ).fetchone()
-                if fp_row is not None:
-                    persisted_fp = str(fp_row["fingerprint"])
-            ev_hash: Optional[str] = (
-                compute_evidence_hash(validation_metrics)
-                if isinstance(validation_metrics, dict) and validation_metrics
-                else None
-            )
-            self._auth_policy.verify_token(
-                token=approval_token,
+            requester, _ = self.verify_transition_authorization(
                 signal_id=signal_id,
                 version=version,
                 target_stage=target_stage,
-                requested_by=requester,
+                requester_identity=requester_identity,
+                approval_token=approval_token,
+                validation_metrics=validation_metrics,
                 as_of=as_of,
-                expected_signal_fingerprint=persisted_fp,
-                expected_experiment_id=experiment_id,
-                expected_evidence_hash=ev_hash,
+                experiment_id=experiment_id,
                 require_evidence_binding=require_evidence_binding,
             )
             approver_id = approval_token.approver_id  # type: ignore[union-attr]

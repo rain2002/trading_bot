@@ -1,0 +1,377 @@
+"""Failure-injection, concurrency, recovery, and evidence-schema tests for the durable promotion protocol."""
+
+import base64
+import json
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from jwt.algorithms import ECAlgorithm
+
+from trading_system.app.research.research_lab import (
+    PROMOTION_EVIDENCE_SCHEMA_VERSION,
+    ExperimentRecord,
+    ExperimentRegistry,
+    RobustnessReport,
+    build_promotion_evidence,
+    promote_candidate_to_paper_shadow,
+    reconcile_promotion,
+)
+from trading_system.app.research.signal_registry import (
+    ApprovalSigningProvider,
+    AsymmetricApprovalSignatureVerifier,
+    CachingJWKSProvider,
+    OIDCJWTVerifier,
+    SignalApprovalIssuer,
+    SignalAuthorizationPolicy,
+    SignalRecord,
+    SignalRegistry,
+    compute_evidence_hash,
+)
+
+
+def _setup_env(tmp_path):
+    idp_priv = ec.generate_private_key(ec.SECP256R1())
+    idp_jwk = json.loads(ECAlgorithm.to_jwk(idp_priv.public_key()))
+    idp_jwk.update({"kid": "idp-1", "use": "sig", "alg": "ES256"})
+    kms_priv = ec.generate_private_key(ec.SECP256R1())
+    kms_jwk = json.loads(ECAlgorithm.to_jwk(kms_priv.public_key()))
+    kms_jwk.update({"kid": "kms-1", "use": "sig", "alg": "ES256"})
+
+    class _Signer(ApprovalSigningProvider):
+        algorithm = "ES256"
+        key_id = "kms-1"
+
+        def sign(self, payload: bytes) -> str:
+            r, s = decode_dss_signature(kms_priv.sign(payload, ec.ECDSA(hashes.SHA256())))
+            return base64.urlsafe_b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).rstrip(b"=").decode("ascii")
+
+    t0 = datetime.now(timezone.utc)
+    idp_v = OIDCJWTVerifier("https://idp.example.test", "signal-registry", CachingJWKSProvider(lambda: {"keys": [idp_jwk]}), ("ES256",))
+    pol = SignalAuthorizationPolicy(
+        "rain-approval-svc",
+        {"rain2002": {"validated", "paper"}},
+        signature_verifier=AsymmetricApprovalSignatureVerifier(CachingJWKSProvider(lambda: {"keys": [kms_jwk]})),
+    )
+    issuer = SignalApprovalIssuer("rain-approval-svc", identity_verifier=idp_v, signing_provider=_Signer())
+    exp_reg = ExperimentRegistry(str(tmp_path / "exp.db"))
+    sig_reg = SignalRegistry(str(tmp_path / "sig.db"), authorization_policy=pol, identity_verifier=idp_v)
+
+    def _mint_jwt(sub: str) -> str:
+        return jwt.encode(
+            {
+                "iss": "https://idp.example.test",
+                "aud": "signal-registry",
+                "sub": sub,
+                "iat": int(t0.timestamp()),
+                "nbf": int(t0.timestamp()),
+                "exp": int((t0 + timedelta(seconds=900)).timestamp()),
+                "amr": ["pwd", "mfa"],
+            },
+            idp_priv,
+            algorithm="ES256",
+            headers={"kid": "idp-1"},
+        )
+
+    rep = RobustnessReport(
+        net_cagr=0.22,
+        net_sharpe=1.45,
+        net_sortino=2.10,
+        max_drawdown=-0.10,
+        stressed_cagr=0.14,
+        mc_5th_pct_dd=-0.18,
+        deflated_sharpe=0.92,
+        passed=True,
+        reasons=[],
+        mc_block_sensitivity={5: -0.15, 10: -0.18},
+    )
+    return exp_reg, sig_reg, issuer, _mint_jwt, rep, t0
+
+
+def _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0, exp_id="EXP-1", sig_id="SIG-1"):
+    exp_reg.record(
+        ExperimentRecord(
+            experiment_id=exp_id,
+            hypothesis="Durable protocol test",
+            strategy_family="macro_asset_allocation",
+            params={"lookback": 20},
+            seed=42,
+            data_vintage_hash="v2026-12-01",
+            train_start="2020-01-01",
+            train_end="2023-12-31",
+            oos_start="2024-01-01",
+            oos_end="2024-12-20",
+            net_cagr=rep.net_cagr,
+            net_sharpe=rep.net_sharpe,
+            max_drawdown=rep.max_drawdown,
+            deflated_sharpe=rep.deflated_sharpe,
+            status="PASSED_WFA",
+            commit_hash="abc1234",
+        )
+    )
+    fp = sig_reg.register(
+        SignalRecord(
+            signal_id=sig_id,
+            version="1.0.0",
+            name="Durable Sig",
+            hypothesis="Durable protocol test",
+            formula="close/close.shift(20)-1",
+            params={"lookback": 20},
+            asset_class="EQUITY_ETF",
+            timeframe="EOD",
+            observation_frequency="daily",
+            horizon_bars=1,
+            required_data=("close",),
+            data_vintage_hash="v2026-12-01",
+        )
+    )
+    sig_reg.transition_stage(sig_id, "1.0.0", "registered", requested_by="researcher", as_of=t0)
+    sig_reg.transition_stage(sig_id, "1.0.0", "research", requested_by="researcher", as_of=t0)
+    app_jwt, res_jwt = mint_jwt("rain2002"), mint_jwt("researcher")
+    ev = build_promotion_evidence(exp_reg.get(exp_id), rep, "ETF_AND_GOLD")
+    ev_hash = compute_evidence_hash(ev)
+    val_tok = issuer.issue(
+        app_jwt, "researcher", sig_id, "1.0.0", "validated",
+        as_of=t0, signal_fingerprint=fp, experiment_id=exp_id, evidence_hash=ev_hash,
+    )
+    sig_reg.transition_stage(
+        sig_id, "1.0.0", "validated",
+        requester_identity=res_jwt, approval_token=val_tok,
+        validation_metrics=ev, experiment_id=exp_id, require_evidence_binding=True, as_of=t0,
+    )
+    paper_tok = issuer.issue(
+        app_jwt, "researcher", sig_id, "1.0.0", "paper",
+        as_of=t0, signal_fingerprint=fp, experiment_id=exp_id, evidence_hash=ev_hash,
+    )
+    return fp, ev, ev_hash, app_jwt, res_jwt, paper_tok
+
+
+def test_signal_succeeds_experiment_update_fails_then_reconciles(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    _, _, _, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Inject DB failure on experiments UPDATE
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        CREATE TRIGGER fail_exp_promote BEFORE UPDATE ON experiments
+        BEGIN SELECT RAISE(ABORT, 'SIMULATED_EXP_UPDATE_FAILURE'); END;
+        """
+    )
+    c.commit()
+    c.close()
+
+    ok, msg = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok is False and "SIMULATED_EXP_UPDATE_FAILURE" in msg
+    prom = exp_reg.get_promotion_by_token(paper_tok.token_id)
+    assert prom is not None and prom["state"] == "FAILED_RECOVERABLE"
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    # Remove fault and reconcile WITHOUT needing a second approval token
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("DROP TRIGGER fail_exp_promote;")
+    c.commit()
+    c.close()
+
+    ok_rec, rec_msg = reconcile_promotion(exp_reg, sig_reg, prom["promotion_id"])
+    assert ok_rec is True and "RECONCILED" in rec_msg
+    assert exp_reg.get_promotion(prom["promotion_id"])["state"] == "COMPLETED"
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+    assert exp_reg.get("EXP-1")["approved_by"] == "rain2002"
+
+    # Duplicate retry after completion is idempotent
+    ok_idem, idem_msg = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_idem is True and "IDEMPOTENT_ALREADY_COMPLETED" in idem_msg
+
+
+def test_experiment_succeeds_finalization_fails_then_recovers(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    _, _, _, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        CREATE TRIGGER fail_finalize BEFORE UPDATE OF state ON promotions
+        WHEN NEW.state = 'COMPLETED'
+        BEGIN SELECT RAISE(ABORT, 'SIMULATED_FINALIZE_CRASH'); END;
+        """
+    )
+    c.commit()
+    c.close()
+
+    ok, msg = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok is False and "SIMULATED_FINALIZE_CRASH" in msg
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+    prom = exp_reg.get_promotion_by_token(paper_tok.token_id)
+    assert prom["state"] == "EXPERIMENT_PROMOTED"
+
+    # Remove trigger and retry promotion -> converges cleanly to COMPLETED
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute("DROP TRIGGER fail_finalize;")
+    c.commit()
+    c.close()
+
+    ok_retry, retry_msg = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_retry is True and "RECONCILED" in retry_msg
+    assert exp_reg.get_promotion(prom["promotion_id"])["state"] == "COMPLETED"
+
+
+def test_crash_after_signal_commit_before_state_update_recovers(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, ev, ev_hash, _, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Simulate persisted PENDING intent + SignalRegistry committed + crash before promotions updated
+    now_iso = t0.isoformat()
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-crash-1', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, paper_tok.token_id, now_iso, now_iso),
+    )
+    c.commit()
+    c.close()
+
+    sig_reg.transition_stage(
+        "SIG-1", "1.0.0", "paper",
+        requester_identity=res_jwt, approval_token=paper_tok,
+        validation_metrics=ev, experiment_id="EXP-1", require_evidence_binding=True, as_of=t0,
+    )
+    assert exp_reg.get("EXP-1")["status"] == "PASSED_WFA"
+
+    ok_rec, _ = reconcile_promotion(exp_reg, sig_reg, "prom-crash-1")
+    assert ok_rec is True
+    assert exp_reg.get_promotion("prom-crash-1")["state"] == "COMPLETED"
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+
+
+def test_missing_entities_replay_and_versioned_evidence_binding(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, ev, ev_hash, app_jwt, res_jwt, paper_tok = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+
+    # Versioned canonical evidence schema v1 binds provenance & all robustness metrics
+    assert ev["schema_version"] == PROMOTION_EVIDENCE_SCHEMA_VERSION
+    for key in ("experiment_fingerprint", "strategy_family", "seed", "data_vintage_hash", "commit_hash",
+                "benchmark_baseline_sharpe", "net_sortino", "mc_block_sensitivity"):
+        assert key in ev
+
+    # Altering any material field changes evidence_hash
+    tampered = dict(ev, net_sortino=ev["net_sortino"] + 0.01)
+    assert compute_evidence_hash(tampered) != ev_hash
+    tampered_commit = dict(ev, commit_hash="deadbeef")
+    assert compute_evidence_hash(tampered_commit) != ev_hash
+
+    # Missing experiment or missing signal fail closed without consuming token
+    ok_miss_exp, _ = promote_candidate_to_paper_shadow(
+        exp_reg, "MISSING-EXP", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_miss_exp is False
+    assert sig_reg.get_consumed_token(paper_tok.token_id) is None
+
+    ok_miss_sig, _ = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="MISSING-SIG", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_miss_sig is False
+    assert sig_reg.get_consumed_token(paper_tok.token_id) is None
+
+    # Complete valid promotion, then verify token replay against different scope/evidence fails closed
+    ok_valid, _ = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_valid is True
+
+    # Altered evidence cannot reuse consumed token
+    altered_rep = RobustnessReport(**{**rep.__dict__, "net_sortino": rep.net_sortino + 0.5})
+    ok_altered, _ = promote_candidate_to_paper_shadow(
+        exp_reg, "EXP-1", altered_rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_altered is False
+
+    # Reconciling an unconsumed token fails closed
+    unused_tok = issuer.issue(
+        app_jwt, "researcher", "SIG-1", "1.0.0", "paper",
+        as_of=t0, signal_fingerprint=fp, experiment_id="EXP-1", evidence_hash=ev_hash,
+    )
+    c = sqlite3.connect(exp_reg.db_path)
+    c.execute(
+        """
+        INSERT INTO promotions (
+            promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+            evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+            state, last_error, created_at, updated_at
+        ) VALUES ('prom-unconsumed', 'EXP-1', 'SIG-1', '1.0.0', ?, ?, ?, 'rain2002', 'researcher', 'ETF_AND_GOLD', 'PENDING', NULL, ?, ?)
+        """,
+        (fp, ev_hash, unused_tok.token_id, t0.isoformat(), t0.isoformat()),
+    )
+    c.commit()
+    c.close()
+    ok_unc, _ = reconcile_promotion(exp_reg, sig_reg, "prom-unconsumed")
+    assert ok_unc is False
+    assert exp_reg.get_promotion("prom-unconsumed")["state"] == "FAILED_RECOVERABLE"
+
+
+def test_concurrent_promotion_attempts_only_one_wins(tmp_path):
+    exp_reg, sig_reg, issuer, mint_jwt, rep, t0 = _setup_env(tmp_path)
+    fp, _, ev_hash, app_jwt, res_jwt, tok1 = _seed_pair(exp_reg, sig_reg, issuer, mint_jwt, rep, t0)
+    tok2 = issuer.issue(
+        app_jwt, "researcher", "SIG-1", "1.0.0", "paper",
+        as_of=t0, signal_fingerprint=fp, experiment_id="EXP-1", evidence_hash=ev_hash,
+    )
+
+    results = []
+    barrier = threading.Barrier(2)
+
+    def _run(tok):
+        barrier.wait()
+        ok, msg = promote_candidate_to_paper_shadow(
+            exp_reg, "EXP-1", rep, "ETF_AND_GOLD",
+            signal_registry=sig_reg, signal_id="SIG-1", version="1.0.0",
+            requester_identity=res_jwt, approval_token=tok, as_of=t0,
+        )
+        results.append((ok, msg))
+
+    t1 = threading.Thread(target=_run, args=(tok1,))
+    t2 = threading.Thread(target=_run, args=(tok2,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    # Exactly one distinct token succeeds; both registries remain consistent
+    assert sum(1 for ok, _ in results if ok) == 1
+    assert sum(1 for ok, _ in results if not ok) == 1
+    assert exp_reg.get("EXP-1")["status"] == "PAPER_SHADOW"
+    assert sig_reg.get("SIG-1", "1.0.0")["stage"] == "paper"

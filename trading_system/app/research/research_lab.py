@@ -90,6 +90,26 @@ class ExperimentRegistry:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS promotions (
+                    promotion_id TEXT PRIMARY KEY,
+                    experiment_id TEXT NOT NULL,
+                    signal_id TEXT NOT NULL,
+                    signal_version TEXT NOT NULL,
+                    signal_fingerprint TEXT NOT NULL,
+                    evidence_hash TEXT NOT NULL,
+                    token_id TEXT NOT NULL UNIQUE,
+                    approver_id TEXT NOT NULL,
+                    requester_id TEXT NOT NULL,
+                    benchmark_name TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
             conn.execute("COMMIT;")
         finally:
             conn.close()
@@ -166,6 +186,40 @@ class ExperimentRegistry:
         try:
             row = conn.execute("SELECT * FROM experiments WHERE experiment_id = ?", (experiment_id,)).fetchone()
             return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_promotion(self, promotion_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM promotions WHERE promotion_id = ?", (promotion_id,)).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_promotion_by_token(self, token_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM promotions WHERE token_id = ?", (token_id,)).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def _update_promotion_state(
+        self,
+        promotion_id: str,
+        state: str,
+        last_error: Optional[str] = None,
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "UPDATE promotions SET state = ?, last_error = ?, updated_at = ? WHERE promotion_id = ?",
+                (state, last_error, now_iso, promotion_id),
+            )
+            conn.execute("COMMIT;")
         finally:
             conn.close()
 
@@ -642,24 +696,162 @@ def evaluate_net_robustness(
 # Task 12: Paper-Test Candidate Promotion Pipeline
 # ---------------------------------------------------------------------------
 
+PROMOTION_EVIDENCE_SCHEMA_VERSION = 1
+
+
 def build_promotion_evidence(
     exp: Dict[str, Any],
     robustness: RobustnessReport,
     benchmark_name: str,
 ) -> Dict[str, Any]:
-    """Canonical validation evidence dict bound into approval tokens for PAPER_SHADOW promotion."""
+    """
+    Versioned canonical validation evidence schema (v1) bound into approval tokens.
+    Covers experiment provenance, all material robustness metrics, and benchmark inputs.
+    """
+    if benchmark_name not in BENCHMARK_SUITE:
+        raise ValueError(f"FAIL_CLOSED: Unknown benchmark_name={benchmark_name!r}.")
+    bm = BENCHMARK_SUITE[benchmark_name]
+    mc_sens = {
+        str(k): round(float(v), 6)
+        for k, v in sorted((robustness.mc_block_sensitivity or {}).items(), key=lambda kv: int(kv[0]))
+    }
     return {
+        "schema_version": PROMOTION_EVIDENCE_SCHEMA_VERSION,
         "experiment_id": str(exp["experiment_id"]),
         "experiment_fingerprint": str(exp["fingerprint"]),
+        "strategy_family": str(exp["strategy_family"]),
+        "seed": int(exp["seed"]),
         "data_vintage_hash": str(exp["data_vintage_hash"]),
-        "benchmark_name": str(benchmark_name),
+        "commit_hash": str(exp["commit_hash"]),
+        "train_start": str(exp["train_start"]),
+        "train_end": str(exp["train_end"]),
+        "oos_start": str(exp["oos_start"]),
+        "oos_end": str(exp["oos_end"]),
+        "benchmark_name": str(bm.name),
+        "benchmark_baseline_cagr": round(float(bm.baseline_cagr), 6),
+        "benchmark_baseline_sharpe": round(float(bm.baseline_sharpe), 6),
+        "benchmark_baseline_max_dd": round(float(bm.baseline_max_dd), 6),
         "net_cagr": round(float(robustness.net_cagr), 6),
         "net_sharpe": round(float(robustness.net_sharpe), 6),
+        "net_sortino": round(float(robustness.net_sortino), 6),
         "max_drawdown": round(float(robustness.max_drawdown), 6),
         "deflated_sharpe": round(float(robustness.deflated_sharpe), 6),
         "stressed_cagr": round(float(robustness.stressed_cagr), 6),
         "mc_5th_pct_dd": round(float(robustness.mc_5th_pct_dd), 6),
+        "mc_block_sensitivity": mc_sens,
     }
+
+
+def _verify_signal_promoted_for_token(
+    signal_registry: Any,
+    signal_id: str,
+    signal_version: str,
+    token_id: str,
+    approver_id: str,
+) -> bool:
+    expected_scope = f"{signal_id}@{signal_version}:paper"
+    consumed = signal_registry.get_consumed_token(token_id)
+    if consumed is None:
+        return False
+    if str(consumed.get("approver_id") or "").strip() != approver_id:
+        raise PermissionError(
+            f"FAIL_CLOSED: Consumed token {token_id!r} approver mismatch."
+        )
+    if str(consumed.get("scope") or "").strip() != expected_scope:
+        raise PermissionError(
+            f"FAIL_CLOSED: Consumed token {token_id!r} scope mismatch (got {consumed.get('scope')!r})."
+        )
+    sig_row = signal_registry.get(signal_id, signal_version)
+    if sig_row is None or str(sig_row.get("stage")) != "paper":
+        raise RuntimeError(
+            f"FAIL_CLOSED: Token {token_id!r} consumed but signal {signal_id}@{signal_version} is not in 'paper' stage."
+        )
+    return True
+
+
+def reconcile_promotion(
+    registry: ExperimentRegistry,
+    signal_registry: Any,
+    promotion_id: str,
+) -> Tuple[bool, str]:
+    """
+    Idempotently reconciles an interrupted or FAILED_RECOVERABLE promotion using
+    persisted intent and SignalRegistry's authoritative consumed-token state.
+    Never consumes a second approval token.
+    """
+    prom = registry.get_promotion(promotion_id)
+    if prom is None:
+        return False, f"FAIL_CLOSED: Unknown promotion_id={promotion_id}"
+
+    exp_id = str(prom["experiment_id"])
+    sig_id = str(prom["signal_id"])
+    sig_ver = str(prom["signal_version"])
+    token_id = str(prom["token_id"])
+    approver_id = str(prom["approver_id"])
+    state = str(prom["state"])
+
+    try:
+        sig_done = _verify_signal_promoted_for_token(signal_registry, sig_id, sig_ver, token_id, approver_id)
+    except Exception as exc:
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
+        return False, f"FAIL_CLOSED: Reconciliation failed: {exc}"
+
+    if not sig_done:
+        msg = "FAIL_CLOSED: Approval token was not consumed in SignalRegistry; retry with authorized promotion request."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
+
+    if state in ("PENDING", "FAILED_RECOVERABLE"):
+        registry._update_promotion_state(promotion_id, "SIGNAL_PROMOTED", None)
+
+    exp = registry.get(exp_id)
+    if exp is None:
+        msg = f"FAIL_CLOSED: Experiment {exp_id} missing during reconciliation."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
+
+    if exp.get("status") == "PASSED_WFA":
+        try:
+            conn = registry._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    "UPDATE experiments SET status = 'PAPER_SHADOW', approved_by = ? WHERE experiment_id = ? AND status = 'PASSED_WFA'",
+                    (approver_id, exp_id),
+                )
+                conn.execute("COMMIT;")
+            finally:
+                conn.close()
+            registry._update_promotion_state(promotion_id, "EXPERIMENT_PROMOTED", None)
+        except Exception as exc:
+            registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
+            return False, f"FAIL_CLOSED: Experiment update failed during reconciliation: {exc}"
+    elif exp.get("status") == "PAPER_SHADOW" and str(exp.get("approved_by") or "") == approver_id:
+        pass
+    else:
+        msg = f"FAIL_CLOSED: Conflicting experiment state status={exp.get('status')!r}, approved_by={exp.get('approved_by')!r}."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
+
+    # Final consistency verification before reporting COMPLETED
+    exp_final = registry.get(exp_id)
+    sig_final = signal_registry.get(sig_id, sig_ver)
+    if (
+        exp_final is None
+        or sig_final is None
+        or exp_final.get("status") != "PAPER_SHADOW"
+        or str(exp_final.get("approved_by") or "") != approver_id
+        or sig_final.get("stage") != "paper"
+    ):
+        msg = "FAIL_CLOSED: Final cross-registry consistency check failed."
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", msg)
+        return False, msg
+
+    try:
+        registry._update_promotion_state(promotion_id, "COMPLETED", None)
+    except Exception as exc:
+        return False, f"FAIL_CLOSED: Finalization failed (promotion_id={promotion_id}): {exc}"
+    return True, f"PROMOTED_TO_PAPER_SHADOW (RECONCILED, promotion_id={promotion_id}, approved_by={approver_id})"
 
 
 def promote_candidate_to_paper_shadow(
@@ -678,17 +870,15 @@ def promote_candidate_to_paper_shadow(
     as_of: Optional[datetime] = None,
 ) -> Tuple[bool, str]:
     """
-    Promotes a validated research candidate to PAPER_SHADOW only when:
-    1. Robustness gate passed.
-    2. Candidate beats the benchmark Sharpe & drawdown.
-    3. Experiment exists with status == 'PASSED_WFA' and finite stored metrics.
-    4. SignalRegistry transition to 'paper' succeeds using a cryptographically
-       verified, single-use, MFA-backed ApprovalToken bound to the exact
-       signal fingerprint, experiment_id, and canonical validation evidence hash.
+    Durable, recoverable, idempotent promotion protocol:
+      PENDING -> SIGNAL_PROMOTED -> EXPERIMENT_PROMOTED -> COMPLETED
+      (with FAILED_RECOVERABLE on any mid-flight interruption).
 
     Bare-string `approved_by` / `authorized_approvers` arguments are NOT accepted
     as authentication and always fail closed.
     """
+    from trading_system.app.research.signal_registry import compute_evidence_hash
+
     if signal_registry is None or not signal_id or not version or not requester_identity or approval_token is None:
         return (
             False,
@@ -707,39 +897,131 @@ def promote_candidate_to_paper_shadow(
     exp = registry.get(experiment_id)
     if exp is None:
         return False, f"FAIL_CLOSED: Unknown experiment_id={experiment_id}"
-    if exp.get("status") != "PASSED_WFA":
-        return False, f"FAIL_CLOSED: Experiment {experiment_id} status={exp.get('status')} is not PASSED_WFA."
     for k in ("net_cagr", "net_sharpe", "max_drawdown"):
         val = exp.get(k)
         if val is None or not math.isfinite(float(val)):
             return False, f"FAIL_CLOSED: Experiment {experiment_id} has invalid stored metric {k}={val}."
 
+    sig_existing = signal_registry.get(signal_id, version)
+    if sig_existing is None:
+        return False, f"FAIL_CLOSED: Unknown signal {signal_id}@{version}."
+
     evidence = build_promotion_evidence(exp, robustness, benchmark_name)
+    ev_hash = compute_evidence_hash(evidence)
+
+    # Pre-verify identity, signature, scope, and evidence binding without consuming the token yet.
     try:
-        signal_registry.transition_stage(
+        requester, persisted_fp = signal_registry.verify_transition_authorization(
             signal_id=signal_id,
             version=version,
             target_stage="paper",
             requester_identity=requester_identity,
             approval_token=approval_token,
             validation_metrics=evidence,
+            as_of=as_of,
             experiment_id=experiment_id,
             require_evidence_binding=True,
-            reason=f"PROMOTE_TO_PAPER_SHADOW:{experiment_id}",
-            as_of=as_of,
         )
     except Exception as exc:
         return False, f"FAIL_CLOSED: SignalRegistry promotion denied: {exc}"
 
+    token_id = str(approval_token.token_id).strip()
     approver = str(approval_token.approver_id).strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Check/create durable write-ahead promotion intent inside BEGIN IMMEDIATE.
+    existing_prom = registry.get_promotion_by_token(token_id)
+    if existing_prom is not None:
+        # Enforce strict intent identity on retry; reject token reuse against different parameters.
+        for field_name, expected_val in (
+            ("experiment_id", experiment_id),
+            ("signal_id", signal_id),
+            ("signal_version", version),
+            ("signal_fingerprint", persisted_fp),
+            ("evidence_hash", ev_hash),
+            ("approver_id", approver),
+            ("requester_id", requester),
+        ):
+            if str(existing_prom.get(field_name) or "") != str(expected_val):
+                return False, f"FAIL_CLOSED: Approval token replay/mismatch on {field_name}."
+        promotion_id = str(existing_prom["promotion_id"])
+        if existing_prom["state"] == "COMPLETED":
+            sig_check = signal_registry.get(signal_id, version)
+            if (
+                exp.get("status") == "PAPER_SHADOW"
+                and str(exp.get("approved_by") or "") == approver
+                and sig_check is not None
+                and sig_check.get("stage") == "paper"
+            ):
+                return True, f"PROMOTED_TO_PAPER_SHADOW (IDEMPOTENT_ALREADY_COMPLETED, promotion_id={promotion_id})"
+            return reconcile_promotion(registry, signal_registry, promotion_id)
+        # Resume partial/interrupted promotion without consuming another token.
+        return reconcile_promotion(registry, signal_registry, promotion_id)
+
+    if exp.get("status") != "PASSED_WFA":
+        return False, f"FAIL_CLOSED: Experiment {experiment_id} status={exp.get('status')} is not PASSED_WFA."
+
+    promotion_id = hashlib.sha256(f"{experiment_id}:{signal_id}:{version}:{token_id}".encode("utf-8")).hexdigest()[:24]
     conn = registry._connect()
     try:
         conn.execute("BEGIN IMMEDIATE;")
+        conflict = conn.execute(
+            "SELECT promotion_id, state FROM promotions WHERE experiment_id = ? AND state != 'COMPLETED'",
+            (experiment_id,),
+        ).fetchone()
+        if conflict is not None:
+            conn.execute("ROLLBACK;")
+            return (
+                False,
+                f"FAIL_CLOSED: Conflicting active promotion {conflict['promotion_id']} (state={conflict['state']}) "
+                f"exists for experiment {experiment_id}.",
+            )
         conn.execute(
-            "UPDATE experiments SET status = 'PAPER_SHADOW', approved_by = ? WHERE experiment_id = ?",
-            (approver, experiment_id),
+            """
+            INSERT INTO promotions (
+                promotion_id, experiment_id, signal_id, signal_version, signal_fingerprint,
+                evidence_hash, token_id, approver_id, requester_id, benchmark_name,
+                state, last_error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?);
+            """,
+            (
+                promotion_id, experiment_id, signal_id, version, persisted_fp,
+                ev_hash, token_id, approver, requester, benchmark_name, now_iso, now_iso,
+            ),
         )
         conn.execute("COMMIT;")
+    except sqlite3.IntegrityError as exc:
+        try:
+            conn.execute("ROLLBACK;")
+        except Exception:
+            pass
+        return False, f"FAIL_CLOSED: Concurrent promotion conflict: {exc}"
     finally:
         conn.close()
-    return True, f"PROMOTED_TO_PAPER_SHADOW ({bm_msg}, approved_by={approver}, signal={signal_id}@{version})"
+
+    # Step A: Commit SignalRegistry transition (consumes single-use token atomically).
+    try:
+        sig_already = _verify_signal_promoted_for_token(signal_registry, signal_id, version, token_id, approver)
+        if not sig_already:
+            signal_registry.transition_stage(
+                signal_id=signal_id,
+                version=version,
+                target_stage="paper",
+                requester_identity=requester_identity,
+                approval_token=approval_token,
+                validation_metrics=evidence,
+                experiment_id=experiment_id,
+                require_evidence_binding=True,
+                reason=f"PROMOTE_TO_PAPER_SHADOW:{experiment_id}",
+                as_of=as_of,
+            )
+        registry._update_promotion_state(promotion_id, "SIGNAL_PROMOTED", None)
+    except Exception as exc:
+        registry._update_promotion_state(promotion_id, "FAILED_RECOVERABLE", str(exc))
+        return False, f"FAIL_CLOSED: SignalRegistry transition failed (promotion_id={promotion_id}): {exc}"
+
+    # Step B & C: Update ExperimentRegistry and verify final cross-registry consistency.
+    ok_rec, rec_msg = reconcile_promotion(registry, signal_registry, promotion_id)
+    if not ok_rec:
+        return False, rec_msg
+    return True, f"PROMOTED_TO_PAPER_SHADOW ({bm_msg}, approved_by={approver}, signal={signal_id}@{version}, promotion_id={promotion_id})"

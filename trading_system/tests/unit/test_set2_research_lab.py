@@ -233,13 +233,21 @@ def test_task11_and_task12_robustness_and_human_approved_promotion(tmp_path):
     assert reg.get("EXP-PROMOTE-1")["approved_by"] == "rain2002"
     assert sreg.get("SIG-SET2-1", "1.0.0")["stage"] == "paper"
 
-    # Non-PASSED_WFA status / replay must fail closed
+    # Duplicate retry of the exact same completed token is idempotent; a fresh token fails closed
     ok_empty, _ = promote_candidate_to_paper_shadow(reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD", "rain2002", None)
     assert ok_empty is False
-    ok_already, _ = promote_candidate_to_paper_shadow(
+    ok_idem, idem_msg = promote_candidate_to_paper_shadow(
         reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD",
         signal_registry=sreg, signal_id="SIG-SET2-1", version="1.0.0",
         requester_identity=res_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_idem is True and "IDEMPOTENT_ALREADY_COMPLETED" in idem_msg
+    fresh_tok = issuer.issue(app_jwt, "researcher", "SIG-SET2-1", "1.0.0", "paper", as_of=t0,
+                             signal_fingerprint=fp, experiment_id="EXP-PROMOTE-1", evidence_hash=ev_hash)
+    ok_already, _ = promote_candidate_to_paper_shadow(
+        reg, "EXP-PROMOTE-1", rep_good, "ETF_AND_GOLD",
+        signal_registry=sreg, signal_id="SIG-SET2-1", version="1.0.0",
+        requester_identity=res_jwt, approval_token=fresh_tok, as_of=t0,
     )
     assert ok_already is False  # Already PAPER_SHADOW, not PASSED_WFA
 

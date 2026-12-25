@@ -213,13 +213,21 @@ def test_connected_decision_chain_from_research_to_paper_execution(tmp_path):
     assert reg.get("CHAIN-EXP-1")["status"] == "PAPER_SHADOW"
     assert reg.get("CHAIN-EXP-1")["approved_by"] == "rain2002"
 
-    # Replaying the exact same approval token fails closed
-    ok_replay, _ = promote_candidate_to_paper_shadow(
+    # Idempotent retry of the exact same completed promotion returns success without mutating state
+    ok_idem, idem_msg = promote_candidate_to_paper_shadow(
         reg, "CHAIN-EXP-1", rep, "ETF_AND_GOLD",
         signal_registry=sig_reg, signal_id="SIG-CHAIN-1", version="1.0.0",
         requester_identity=researcher_jwt, approval_token=paper_tok, as_of=t0,
     )
-    assert ok_replay is False
+    assert ok_idem is True and "IDEMPOTENT_ALREADY_COMPLETED" in idem_msg
+
+    # Replaying the exact same approval token for a different experiment or altered evidence fails closed
+    ok_replay_bad, replay_msg = promote_candidate_to_paper_shadow(
+        reg, "CHAIN-EXP-OTHER", rep, "ETF_AND_GOLD",
+        signal_registry=sig_reg, signal_id="SIG-CHAIN-1", version="1.0.0",
+        requester_identity=researcher_jwt, approval_token=paper_tok, as_of=t0,
+    )
+    assert ok_replay_bad is False and "FAIL_CLOSED" in replay_msg
 
     # 2. Set 3: Market Intelligence -> Regime -> Allocator -> CRO & Liquidity Overlay
     px = pd.Series(100.0 * np.cumprod(1.0 + strat_rets.iloc[-80:].to_numpy()))
