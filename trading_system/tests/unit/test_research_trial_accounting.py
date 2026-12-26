@@ -868,3 +868,53 @@ def test_legacy_migration_fails_atomically_on_conflicting_association(tmp_path):
     conn.close()
     assert rows == [("a" * 64, "EXP-LEG-MIG-1")]
     assert ev_count == 0
+
+
+def test_experiments_table_populated_fingerprint_without_research_trial_blocks_alias(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    db_path = str(tmp_path / "exp_orphan_fp.db")
+    reg = ExperimentRegistry(db_path, repo_dir=repo_dir)
+
+    exp_orig = _make_exp(sha1, "EXP-ORPHAN-ORIG", params={"lookback": 42})
+    tfp, lfp, commit, params_json, eval_cfg_json = reg._validate_and_fingerprint_exp(
+        exp_orig, require_evaluation_config=True, require_full_commit_sha=True, verify_git_commit=True
+    )
+
+    # Seed an experiments row with populated trial_fingerprint and NO matching research_trials row
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        INSERT INTO experiments (
+            experiment_id, fingerprint, trial_fingerprint, hypothesis, strategy_family,
+            params_json, seed, data_vintage_hash, train_start, train_end, oos_start,
+            oos_end, net_cagr, net_sharpe, max_drawdown, deflated_sharpe, status,
+            commit_hash, approved_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "EXP-ORPHAN-ORIG", lfp, tfp, exp_orig.hypothesis.strip(), exp_orig.strategy_family.strip(),
+            params_json, int(exp_orig.seed), exp_orig.data_vintage_hash.strip(),
+            exp_orig.train_start.strip(), exp_orig.train_end.strip(),
+            exp_orig.oos_start.strip(), exp_orig.oos_end.strip(),
+            0.1, 0.8, -0.15, 0.5, "PASSED_WFA", commit, None, exp_orig.created_at,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    # Same fingerprint under a DIFFERENT experiment_id must fail closed on all 3 write paths
+    exp_alias = _make_exp(sha1, "EXP-ORPHAN-ALIAS", params={"lookback": 42})
+    for fn in (reg.register_trial, reg.record_trial, reg.record):
+        with pytest.raises(ValueError, match="already bound in experiments under a different experiment_id"):
+            fn(exp_alias)
+
+    # Original experiments row and counts remain unchanged
+    assert reg.unique_trial_count() == 0
+    assert reg.get("EXP-ORPHAN-ALIAS") is None
+    assert reg.get("EXP-ORPHAN-ORIG")["trial_fingerprint"] == tfp
+
+    # Same experiment_id and same fingerprint still succeeds (and repeating is idempotent)
+    assert reg.register_trial(exp_orig) == tfp
+    assert reg.register_trial(exp_orig) == tfp
+    assert reg.unique_trial_count() == 1
+    assert len(reg.list_trial_events(tfp)) == 1

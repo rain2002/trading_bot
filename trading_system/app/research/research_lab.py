@@ -620,6 +620,18 @@ class ExperimentRegistry:
                 f"trial_fingerprint (existing={exp_row['trial_fingerprint']}, new={trial_fp})."
             )
 
+        if trial_fp:
+            exp_by_fp = conn.execute(
+                "SELECT experiment_id FROM experiments WHERE trial_fingerprint = ?",
+                (trial_fp,),
+            ).fetchall()
+            for row in exp_by_fp:
+                if row["experiment_id"] != experiment_id:
+                    raise ValueError(
+                        f"FAIL_CLOSED: trial_fingerprint={trial_fp} is already bound in experiments under a "
+                        f"different experiment_id (existing={row['experiment_id']!r}, new={experiment_id!r})."
+                    )
+
         existing_trial = conn.execute(
             "SELECT * FROM research_trials WHERE trial_fingerprint = ?",
             (trial_fp,),
