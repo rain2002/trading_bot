@@ -40,9 +40,10 @@ def main() -> None:
     load_dotenv()
     api_key = os.getenv("PAPER_API_KEY") or os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_KEY") or ""
     api_secret = os.getenv("PAPER_API_SECRET") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_SECRET") or ""
-    if not api_key or api_key == "mock" or not api_secret:
-        raise RuntimeError("Fail-Closed: Authenticated PAPER_API_KEY/PAPER_API_SECRET required for manual recovery.")
 
+    # Construct adapter even if credentials are missing/mock/invalid so all
+    # credential, endpoint, and connectivity failures are audited inside
+    # authorize_manual_recovery().
     broker = AlpacaBrokerAdapter(api_key=api_key, api_secret=api_secret, base_url=PAPER_BASE_URL)
     state = _load_state()
     authorize_manual_recovery(

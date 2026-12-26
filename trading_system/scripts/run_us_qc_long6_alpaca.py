@@ -1204,6 +1204,8 @@ def authorize_manual_recovery(
             )
         if hasattr(broker, "api_key") and (not broker.api_key or broker.api_key == "mock"):
             raise RuntimeError("Fail-Closed: Manual recovery rejects unauthenticated or mock broker credentials.")
+        if hasattr(broker, "api_secret") and (not broker.api_secret or broker.api_secret == "mock"):
+            raise RuntimeError("Fail-Closed: Manual recovery rejects missing or mock broker secret.")
         if not hasattr(broker, "is_connected") or broker.is_connected() is not True:
             raise RuntimeError("Fail-Closed: Manual recovery requires authenticated connected Alpaca Paper broker.")
 

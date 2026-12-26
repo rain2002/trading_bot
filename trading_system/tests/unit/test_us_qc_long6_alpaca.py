@@ -3736,3 +3736,95 @@ def test_read_legacy_trades_csv_strict_validation(tmp_path):
     rows = mod._read_legacy_trades_csv(str(ok))
     assert len(rows) == 1 and rows[0]["order_id"] == "oid-1"
 
+
+def test_recover_cli_audits_missing_mock_invalid_creds_and_connectivity_failure(tmp_path, monkeypatch):
+    import sys
+    import pytest
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+    import trading_system.scripts.recover_us_qc_long6_state as cli
+
+    _patch_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "TRADES_CSV", str(tmp_path / "trades.csv"))
+    monkeypatch.setattr(cli, "_load_state", mod._load_state)
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **kw: False)
+    monkeypatch.setenv("QC_LONG6_RECOVERY_OPERATORS", "op1")
+
+    oid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        state_override={"migration_status": "PENDING_MANUAL_REVIEW", "migration_evidence": {"reason": "PRIOR"}},
+        trade_rows=[{
+            "timestamp": "2026-12-08 01:57:00",
+            "session_date": "2026-12-08",
+            "mode": "MOM",
+            "symbol": "STK00",
+            "side": "buy",
+            "quantity": "10",
+            "price_hint": "100.0",
+            "status": "SUBMITTED",
+            "order_id": oid,
+        }],
+    )
+
+    class _FakeAdapter:
+        def __init__(self, api_key="", api_secret="", base_url=""):
+            self.api_key = api_key
+            self.api_secret = api_secret
+            self.base_url = base_url
+
+        def is_connected(self):
+            return self.api_key == "VALID_KEY" and self.api_secret == "VALID_SECRET"
+
+        def get_positions(self):
+            return {"STK00": 10.0}
+
+        def get_open_orders(self):
+            return []
+
+        def get_all_orders_complete(self, page_size=500, max_pages=20):
+            return {
+                "orders": [{
+                    "id": oid, "client_order_id": "cid-1", "symbol": "STK00", "side": "BUY",
+                    "qty": 10, "filled_qty": 10, "filled_avg_price": 100.0, "status": "FILLED",
+                    "submitted_at": "2026-12-08T01:57:00Z",
+                }],
+                "complete": True,
+                "authenticated": True,
+            }
+
+    monkeypatch.setattr(cli, "AlpacaBrokerAdapter", _FakeAdapter)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["recover_us_qc_long6_state.py", "--authorized-by", "op1", "--approval-ref", "INC-2026-999", "--confirm"],
+    )
+
+    for key, secret, expected_msg in (
+        ("", "", "unauthenticated or mock"),
+        ("mock", "mock", "unauthenticated or mock"),
+        ("REAL_KEY", "", "missing or mock broker secret"),
+        ("BAD_KEY", "BAD_SECRET", "connected Alpaca Paper broker"),
+    ):
+        monkeypatch.setenv("PAPER_API_KEY", key)
+        monkeypatch.setenv("PAPER_API_SECRET", secret)
+        monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+        monkeypatch.delenv("ALPACA_KEY", raising=False)
+        monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
+        monkeypatch.delenv("ALPACA_SECRET", raising=False)
+        with pytest.raises(RuntimeError, match=expected_msg):
+            cli.main()
+        st = mod._load_state()
+        assert st["migration_status"] == "PENDING_MANUAL_REVIEW"
+        assert st["migration_evidence"] == {"reason": "PRIOR"}
+        assert st["recovery_authorization_history"][-1]["outcome"] == "FAILED_PENDING_MANUAL_REVIEW"
+
+    assert len(mod._load_state()["recovery_authorization_history"]) == 4
+
+    # Valid authenticated PAPER recovery succeeds and preserves prior history
+    monkeypatch.setenv("PAPER_API_KEY", "VALID_KEY")
+    monkeypatch.setenv("PAPER_API_SECRET", "VALID_SECRET")
+    cli.main()
+    st_ok = mod._load_state()
+    assert st_ok["migration_status"] == "MIGRATED"
+    assert st_ok["recovery_authorization_history"][-1]["outcome"] == "MIGRATED"
+    assert len(st_ok["recovery_authorization_history"]) == 5
+
