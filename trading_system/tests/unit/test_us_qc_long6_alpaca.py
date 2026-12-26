@@ -1487,7 +1487,7 @@ def test_position_reflects_sell_fill_before_order_endpoint_freezes_baseline(tmp_
     closes["OLD_EXIT"] = pd.Series(50.0, index=closes.index)
     vols["OLD_EXIT"] = pd.Series(1_000_000.0, index=vols.index)
 
-    broker = _MockBroker(positions={"OLD_EXIT": 100.0}, cash=5_000.0, equity=10_000.0)
+    broker = _MockBroker(positions={"OLD_EXIT": 100.0}, cash=95_000.0, equity=100_000.0)
     executor = _MockExecutor(broker)
     t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
 
@@ -1500,7 +1500,7 @@ def test_position_reflects_sell_fill_before_order_endpoint_freezes_baseline(tmp_
 
     # Race: positions endpoint ALREADY removed OLD_EXIT, order endpoint STILL reports NEW / filled_qty=0
     broker.positions = {}
-    broker.cash = 10_000.0
+    broker.cash = 100_000.0
     executor.submitted.clear()
     mod.run_cycle(
         skip_fundamentals=True, broker=broker, executor=executor,
@@ -1884,11 +1884,12 @@ def test_unresolved_buy_blocks_new_sell_and_unrelated_orders(tmp_path, monkeypat
     closes["OLD_EXIT"] = pd.Series(50.0, index=closes.index)
     vols["OLD_EXIT"] = pd.Series(1_000_000.0, index=vols.index)
 
-    # Holding OLD_EXIT would normally trigger a SELL order; open BUY on unrelated symbol MUST block it.
+    # Holding OLD_EXIT (5% weight, below 15% ceiling) would normally trigger a SELL;
+    # open BUY on unrelated symbol MUST block it under account-wide unresolved-order policy.
     broker = _MockBroker(
         positions={"OLD_EXIT": 100.0},
-        cash=5_000.0,
-        equity=10_000.0,
+        cash=95_000.0,
+        equity=100_000.0,
         open_orders=[{
             "id": "open-buy-1",
             "client_order_id": "qc6-2026-12-MOM-OTHER-buy-a1",
@@ -2971,16 +2972,16 @@ def test_price_freshness_gate_fresh_stale_weekend_and_invalid_values():
     from datetime import datetime, timezone
     import trading_system.scripts.run_us_qc_long6_alpaca as mod
 
-    # Friday 2026-12-25 bar is fresh on Friday, Saturday, Sunday, and Monday (1 trading session),
+    # Normal Friday 2026-12-18 bar is fresh on Friday, Saturday, Sunday, and Monday (1 trading session),
     # and STALE on Tuesday (2 trading sessions).
-    dates = pd.bdate_range(end="2026-12-25", periods=5, tz="UTC")
+    dates = pd.bdate_range(end="2026-12-18", periods=5, tz="UTC")
     closes = pd.DataFrame({"AAPL": [100.0, 101.0, 102.0, 103.0, 104.0]}, index=dates)
 
     for dt in (
-        datetime(2026, 12, 25, 22, 0, tzinfo=timezone.utc),  # Fri (age 0)
-        datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc),  # Sat (age 0)
-        datetime(2026, 12, 27, 16, 0, tzinfo=timezone.utc),  # Sun (age 0)
-        datetime(2026, 12, 28, 14, 0, tzinfo=timezone.utc),  # Mon (age 1)
+        datetime(2026, 12, 18, 22, 0, tzinfo=timezone.utc),  # Fri (age 0)
+        datetime(2026, 12, 19, 16, 0, tzinfo=timezone.utc),  # Sat (age 0)
+        datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc),  # Sun (age 0)
+        datetime(2026, 12, 21, 14, 0, tzinfo=timezone.utc),  # Mon (age 1)
     ):
         px, fails = mod.validate_fresh_prices(["AAPL"], closes, dt, max_staleness_sessions=1)
         assert fails == {}
@@ -2988,7 +2989,7 @@ def test_price_freshness_gate_fresh_stale_weekend_and_invalid_values():
 
     # Tuesday (age 2 > 1) -> STALE
     px_stale, fails_stale = mod.validate_fresh_prices(
-        ["AAPL"], closes, datetime(2026, 12, 29, 14, 0, tzinfo=timezone.utc), max_staleness_sessions=1
+        ["AAPL"], closes, datetime(2026, 12, 22, 14, 0, tzinfo=timezone.utc), max_staleness_sessions=1
     )
     assert "AAPL" in fails_stale and "STALE_PRICE_DATE" in fails_stale["AAPL"]
     assert "AAPL" not in px_stale
@@ -3000,7 +3001,7 @@ def test_price_freshness_gate_fresh_stale_weekend_and_invalid_values():
         "ZERO_SYM": [100.0, 101.0, 102.0, 103.0, 0.0],
         "NEG_SYM": [100.0, 101.0, 102.0, 103.0, -5.0],
     }, index=dates)
-    now_ok = datetime(2026, 12, 25, 22, 0, tzinfo=timezone.utc)
+    now_ok = datetime(2026, 12, 18, 22, 0, tzinfo=timezone.utc)
     _, bad_fails = mod.validate_fresh_prices(
         ["MISSING_SYM", "NAN_SYM", "INF_SYM", "ZERO_SYM", "NEG_SYM"], bad_df, now_ok
     )
@@ -3138,4 +3139,138 @@ def test_concentration_gate_existing_breach_projected_buy_breach_and_reducing_se
     st = mod._load_state()
     assert st["rebal_pending"] is True
     assert st["last_concentration_gate_failure"] is not None
+
+
+def test_xnys_holidays_non_session_dates_and_session_boundaries():
+    from datetime import date, datetime, timezone
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    # Major 2026 XNYS holidays
+    assert mod.is_xnys_session(date(2026, 12, 25)) is False  # Christmas (Fri)
+    assert mod.is_xnys_session(date(2026, 11, 26)) is False  # Thanksgiving (Thu)
+    assert mod.is_xnys_session(date(2026, 7, 3)) is False    # July 4 observed (Fri; July 4 is Sat)
+    assert mod.is_xnys_session(date(2026, 7, 4)) is False    # Saturday
+    assert mod.is_xnys_session(date(2026, 12, 26)) is False  # Saturday
+    assert mod.is_xnys_session(date(2026, 12, 24)) is True   # Normal session (Thu)
+    assert mod.is_xnys_session(date(2026, 12, 28)) is True   # Normal session (Mon)
+
+    # Christmas: Thu Dec 24 bar is fresh on Fri Dec 25, Sat Dec 26, Sun Dec 27, Mon Dec 28 (age=1); stale Tue Dec 29 (age=2)
+    xmas_df = pd.DataFrame({"AAPL": [100.0]}, index=pd.DatetimeIndex(["2026-12-24"], tz="UTC"))
+    for dt in (
+        datetime(2026, 12, 24, 22, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 25, 16, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 28, 14, 0, tzinfo=timezone.utc),
+    ):
+        _, fails = mod.validate_fresh_prices(["AAPL"], xmas_df, dt, max_staleness_sessions=1)
+        assert fails == {}
+    _, xmas_stale = mod.validate_fresh_prices(
+        ["AAPL"], xmas_df, datetime(2026, 12, 29, 14, 0, tzinfo=timezone.utc), max_staleness_sessions=1
+    )
+    assert "STALE_PRICE_DATE" in xmas_stale["AAPL"]
+
+    # Thanksgiving: Wed Nov 25 bar is fresh on Fri Nov 27 (age=1; Thu Nov 26 skipped); stale Mon Nov 30 (age=2)
+    tg_df = pd.DataFrame({"AAPL": [100.0]}, index=pd.DatetimeIndex(["2026-11-25"], tz="UTC"))
+    assert mod.validate_fresh_prices(["AAPL"], tg_df, datetime(2026, 11, 27, 16, 0, tzinfo=timezone.utc))[1] == {}
+    assert "STALE_PRICE_DATE" in mod.validate_fresh_prices(
+        ["AAPL"], tg_df, datetime(2026, 11, 30, 16, 0, tzinfo=timezone.utc)
+    )[1]["AAPL"]
+
+    # July 4th (observed Fri Jul 3, 2026): Thu Jul 2 bar is fresh on Mon Jul 6 (age=1); stale Tue Jul 7 (age=2)
+    j4_df = pd.DataFrame({"AAPL": [100.0]}, index=pd.DatetimeIndex(["2026-07-02"], tz="UTC"))
+    assert mod.validate_fresh_prices(["AAPL"], j4_df, datetime(2026, 7, 6, 16, 0, tzinfo=timezone.utc))[1] == {}
+    assert "STALE_PRICE_DATE" in mod.validate_fresh_prices(
+        ["AAPL"], j4_df, datetime(2026, 7, 7, 16, 0, tzinfo=timezone.utc)
+    )[1]["AAPL"]
+
+    # Non-session bar dates (holiday / weekend) MUST be rejected
+    for non_session_str in ("2026-12-25", "2026-11-26", "2026-07-03", "2026-12-26"):
+        ns_df = pd.DataFrame({"AAPL": [100.0]}, index=pd.DatetimeIndex([non_session_str], tz="UTC"))
+        _, ns_fails = mod.validate_fresh_prices(["AAPL"], ns_df, datetime(2026, 12, 28, 16, 0, tzinfo=timezone.utc))
+        assert "NON_SESSION_PRICE_DATE" in ns_fails["AAPL"]
+
+
+def test_concentration_strict_breach_blocking_invalid_quantities_and_spy(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    # 1. Existing breach with NO planned orders -> fail closed
+    r_idle = mod.check_concentration_limits(
+        positions={"AAPL": 200.0},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=[],
+        max_weight_pct=0.15,
+    )
+    assert r_idle["ok"] is False
+    assert "ACTIVE_CONCENTRATION_BREACH" in r_idle["reason"]
+
+    # 2. Existing breach + BUY in a DIFFERENT symbol -> fail closed
+    r_diff_buy = mod.check_concentration_limits(
+        positions={"AAPL": 200.0},
+        prices={"AAPL": 100.0, "MSFT": 100.0},
+        equity=100_000.0,
+        planned_orders=[{"symbol": "MSFT", "side": "buy", "quantity": 10}],
+        max_weight_pct=0.15,
+    )
+    assert r_diff_buy["ok"] is False
+    assert "BUY_BLOCKED_BY_ACTIVE_CONCENTRATION_BREACH" in r_diff_buy["reason"]
+
+    # 3. Existing breach + SELL reducing a NON-breached symbol -> fail closed
+    r_wrong_sell = mod.check_concentration_limits(
+        positions={"AAPL": 200.0, "MSFT": 50.0},
+        prices={"AAPL": 100.0, "MSFT": 100.0},
+        equity=100_000.0,
+        planned_orders=[{"symbol": "MSFT", "side": "sell", "quantity": 10}],
+        max_weight_pct=0.15,
+    )
+    assert r_wrong_sell["ok"] is False
+    assert "SELL_DOES_NOT_REDUCE_ACTIVE_BREACH" in r_wrong_sell["reason"]
+
+    # 4. Existing breach + SELL strictly reducing breached position -> PERMITTED
+    r_ok_sell = mod.check_concentration_limits(
+        positions={"AAPL": 200.0},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=[{"symbol": "AAPL", "side": "sell", "quantity": 50}],
+        max_weight_pct=0.15,
+    )
+    assert r_ok_sell["ok"] is True
+
+    # 5. NaN, ±inf, negative/short, bool, and malformed broker quantities -> fail closed
+    for bad_q in (float("nan"), float("inf"), float("-inf"), -10.0, True, "bad"):
+        r_bad = mod.check_concentration_limits(
+            positions={"AAPL": bad_q},
+            prices={"AAPL": 100.0},
+            equity=100_000.0,
+            planned_orders=[],
+            max_weight_pct=0.15,
+        )
+        assert r_bad["ok"] is False
+
+    # 6. Nonzero SPY position -> explicitly rejected (both in helper and end-to-end run_cycle + restart)
+    r_spy = mod.check_concentration_limits(
+        positions={"SPY": 5.0},
+        prices={"SPY": 500.0},
+        equity=100_000.0,
+        planned_orders=[],
+        max_weight_pct=0.15,
+    )
+    assert r_spy["ok"] is False
+    assert "UNEXPECTED_SPY_POSITION" in r_spy["reason"]
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-24")
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+    for dt in (t0, datetime(2026, 12, 25, 17, 0, 0, tzinfo=timezone.utc)):
+        spy_broker = _MockBroker(positions={"SPY": 5.0}, cash=97_500.0, equity=100_000.0)
+        spy_exec = _MockExecutor(spy_broker)
+        with pytest.raises(RuntimeError, match="UNEXPECTED_SPY_POSITION"):
+            mod.run_cycle(
+                skip_fundamentals=True, broker=spy_broker, executor=spy_exec,
+                closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=dt,
+            )
+        assert spy_exec.submitted == []
+        assert mod._load_state()["rebal_pending"] is True
 

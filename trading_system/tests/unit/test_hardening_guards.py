@@ -79,8 +79,11 @@ def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(us_runner, "TRADES_CSV", str(tmp_path / "us_trades.csv"))
     monkeypatch.setattr(us_runner, "EQUITY_LOG_CSV", str(tmp_path / "us_eq.csv"))
 
-    # 1. Coverage < 85% raises Fail-Closed
-    dates = pd.bdate_range(end=datetime.now(timezone.utc).date(), periods=260)
+    # 1. Coverage < 85% raises Fail-Closed (end on latest real XNYS session)
+    last_sess = datetime.now(timezone.utc).date()
+    while not us_runner.is_xnys_session(last_sess):
+        last_sess -= timedelta(days=1)
+    dates = pd.bdate_range(end=last_sess, periods=260)
     small_close = pd.DataFrame({"SPY": np.linspace(400, 500, 260), "AAPL": np.linspace(150, 200, 260)}, index=dates)
     small_vol = pd.DataFrame({"SPY": np.full(260, 1e6), "AAPL": np.full(260, 1e6)}, index=dates)
     with patch.object(us_runner, "load_active_us_universe", return_value=["AAPL", "MSFT", "NVDA", "GOOG"]), \

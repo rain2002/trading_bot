@@ -22,7 +22,7 @@ import math
 import os
 import sys
 import warnings
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -107,6 +107,101 @@ MAX_PRICE_STALENESS_SESSIONS = 1
 MAX_POSITION_WEIGHT_PCT = 0.15
 
 
+def _easter_sunday(year: int) -> date:
+    """Anonymous Gregorian algorithm for Easter Sunday (used for Good Friday)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    next_month = date(year + (month // 12), (month % 12) + 1, 1)
+    last = next_month - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def _observed_nyse_holiday(d: date, allow_prior_friday: bool = True) -> Optional[date]:
+    if d.weekday() == 5:  # Saturday
+        return d - timedelta(days=1) if allow_prior_friday else None
+    if d.weekday() == 6:  # Sunday
+        return d + timedelta(days=1)
+    return d
+
+
+def _xnys_holidays_for_year(year: int) -> set:
+    """Standard full-day NYSE (XNYS) holidays per NYSE Rule 7.2."""
+    holidays: set = set()
+    # New Year's Day (Jan 1; Saturday Jan 1 is NOT observed on prior Dec 31)
+    ny = _observed_nyse_holiday(date(year, 1, 1), allow_prior_friday=False)
+    if ny is not None:
+        holidays.add(ny)
+    # MLK Day (3rd Monday in January)
+    holidays.add(_nth_weekday_of_month(year, 1, 0, 3))
+    # Presidents' Day (3rd Monday in February)
+    holidays.add(_nth_weekday_of_month(year, 2, 0, 3))
+    # Good Friday
+    holidays.add(_easter_sunday(year) - timedelta(days=2))
+    # Memorial Day (last Monday in May)
+    holidays.add(_last_weekday_of_month(year, 5, 0))
+    # Juneteenth (June 19, observed; NYSE holiday starting 2022)
+    if year >= 2022:
+        jt = _observed_nyse_holiday(date(year, 6, 19))
+        if jt is not None:
+            holidays.add(jt)
+    # Independence Day (July 4, observed)
+    ind = _observed_nyse_holiday(date(year, 7, 4))
+    if ind is not None:
+        holidays.add(ind)
+    # Labor Day (1st Monday in September)
+    holidays.add(_nth_weekday_of_month(year, 9, 0, 1))
+    # Thanksgiving Day (4th Thursday in November)
+    holidays.add(_nth_weekday_of_month(year, 11, 3, 4))
+    # Christmas Day (December 25, observed)
+    xmas = _observed_nyse_holiday(date(year, 12, 25))
+    if xmas is not None:
+        holidays.add(xmas)
+    return holidays
+
+
+def is_xnys_session(d: date) -> bool:
+    """Return True iff calendar date `d` is a scheduled full-day XNYS trading session."""
+    if d.weekday() >= 5:
+        return False
+    return d not in _xnys_holidays_for_year(d.year)
+
+
+def count_xnys_sessions_between(bar_date: date, ref_date: date) -> int:
+    """Count XNYS trading sessions strictly after `bar_date` up to and including `ref_date`."""
+    if ref_date <= bar_date:
+        return 0
+    count = 0
+    cur = bar_date + timedelta(days=1)
+    while cur <= ref_date:
+        if is_xnys_session(cur):
+            count += 1
+        cur += timedelta(days=1)
+    return count
+
+
 def validate_fresh_prices(
     required_symbols: List[str],
     closes: pd.DataFrame,
@@ -115,14 +210,13 @@ def validate_fresh_prices(
 ) -> Tuple[Dict[str, float], Dict[str, str]]:
     """
     Validate latest price and bar-date freshness for every required symbol
-    (both selected and held).
+    (both selected and held) using an explicit XNYS trading-session calendar.
 
-    Uses trading-session (business-day) age rather than raw calendar days so
-    weekends do not trigger false staleness alerts:
-        age_sessions = len(pd.bdate_range(bar_date, ref_date)) - 1
-
-    Returns (valid_prices, failures) where failures maps symbol -> reason.
-    Never silently skips a held or selected ticker.
+    - Rejects missing, empty, non-numeric, boolean, non-finite, zero, or negative prices.
+    - Rejects invalid, future, or non-XNYS-session bar dates (weekends & holidays).
+    - Computes age as actual XNYS trading sessions strictly after `bar_date`
+      through `ref_date` (inclusive).
+    - Never silently skips a held or selected ticker.
     """
     if max_staleness_sessions < 0:
         raise ValueError(f"max_staleness_sessions must be >= 0 (got {max_staleness_sessions}).")
@@ -131,7 +225,7 @@ def validate_fresh_prices(
         ref_ts = ref_ts.tz_localize("UTC")
     else:
         ref_ts = ref_ts.tz_convert("UTC")
-    ref_date = ref_ts.normalize().tz_localize(None)
+    ref_date = ref_ts.date()
 
     valid_prices: Dict[str, float] = {}
     failures: Dict[str, str] = {}
@@ -167,19 +261,22 @@ def validate_fresh_prices(
                 continue
             if bar_ts.tzinfo is not None:
                 bar_ts = bar_ts.tz_convert("UTC")
-            bar_date = bar_ts.normalize().tz_localize(None)
+            bar_date = bar_ts.date()
         except Exception as exc:
             failures[sym] = f"INVALID_PRICE_DATE:{exc}"
             continue
 
         if bar_date > ref_date:
-            failures[sym] = f"FUTURE_PRICE_DATE:{bar_date.date().isoformat()}>{ref_date.date().isoformat()}"
+            failures[sym] = f"FUTURE_PRICE_DATE:{bar_date.isoformat()}>{ref_date.isoformat()}"
+            continue
+        if not is_xnys_session(bar_date):
+            failures[sym] = f"NON_SESSION_PRICE_DATE:{bar_date.isoformat()}"
             continue
 
-        age_sessions = max(0, len(pd.bdate_range(bar_date, ref_date)) - 1)
+        age_sessions = count_xnys_sessions_between(bar_date, ref_date)
         if age_sessions > max_staleness_sessions:
             failures[sym] = (
-                f"STALE_PRICE_DATE:{bar_date.date().isoformat()}"
+                f"STALE_PRICE_DATE:{bar_date.isoformat()}"
                 f"(age_sessions={age_sessions}>{max_staleness_sessions})"
             )
             continue
@@ -189,7 +286,7 @@ def validate_fresh_prices(
 
 
 def check_concentration_limits(
-    positions: Dict[str, float],
+    positions: Dict[str, Any],
     prices: Dict[str, float],
     equity: float,
     planned_orders: List[Dict[str, Any]],
@@ -197,32 +294,98 @@ def check_concentration_limits(
     eps: float = 1e-9,
 ) -> Dict[str, Any]:
     """
-    Enforce hard per-symbol concentration ceiling independently of equal-weight
+    Fail-closed hard per-symbol concentration ceiling, independent of equal-weight
     targets and rebalance tolerances.
 
-    - Fails closed if equity is non-finite or <= 0, or if any held or ordered
-      symbol lacks a finite positive price.
-    - Reports existing breaches (`cur_weight > max_weight_pct`).
-    - Rejects any BUY whose projected post-order weight exceeds `max_weight_pct`.
-    - Permits SELL orders that strictly reduce an existing position's exposure
-      (even when that position is currently above `max_weight_pct`), while
-      rejecting sells that would produce negative share quantities.
+    - Validates every broker position quantity as finite and non-negative (rejects
+      NaN, ±inf, bool, non-numeric, and unexpected short/negative positions).
+    - Never silently excludes SPY: any nonzero SPY position is rejected.
+    - Treats any existing position with weight > max_weight_pct as an active breach.
+    - While an active breach exists:
+      * No planned orders -> fail closed (`ACTIVE_CONCENTRATION_BREACH`).
+      * Any BUY (even on a different symbol) -> fail closed.
+      * Any SELL on a non-breached symbol -> fail closed.
+      * Only SELL orders that strictly reduce breached positions are permitted.
+    - Preserves projected post-BUY concentration check (`proj_w > max_weight_pct`).
     """
-    if isinstance(equity, bool) or not math.isfinite(float(equity)) or float(equity) <= 0.0:
+    if isinstance(equity, bool):
         return {
             "ok": False,
             "reason": f"INVALID_EQUITY_FOR_CONCENTRATION:{equity!r}",
             "existing_breaches": {},
             "projected_breaches": {},
         }
-    eq = float(equity)
+    try:
+        eq = float(equity)
+    except (TypeError, ValueError):
+        return {
+            "ok": False,
+            "reason": f"INVALID_EQUITY_FOR_CONCENTRATION:{equity!r}",
+            "existing_breaches": {},
+            "projected_breaches": {},
+        }
+    if not math.isfinite(eq) or eq <= 0.0:
+        return {
+            "ok": False,
+            "reason": f"INVALID_EQUITY_FOR_CONCENTRATION:{equity!r}",
+            "existing_breaches": {},
+            "projected_breaches": {},
+        }
+
+    if not isinstance(positions, dict):
+        return {
+            "ok": False,
+            "reason": f"INVALID_POSITIONS_PAYLOAD_FOR_CONCENTRATION:{type(positions).__name__}",
+            "existing_breaches": {},
+            "projected_breaches": {},
+        }
+
+    norm_positions: Dict[str, float] = {}
     existing_breaches: Dict[str, float] = {}
     projected_breaches: Dict[str, Dict[str, float]] = {}
 
-    for sym, qty in sorted(positions.items()):
-        q = float(qty or 0.0)
-        if sym == "SPY" or q <= 0.0:
+    for raw_sym, raw_qty in sorted(positions.items()):
+        sym = str(raw_sym or "").replace(".", "-").upper()
+        if not sym:
+            return {
+                "ok": False,
+                "reason": "EMPTY_SYMBOL_IN_POSITIONS_FOR_CONCENTRATION",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        if isinstance(raw_qty, bool):
+            return {
+                "ok": False,
+                "reason": f"INVALID_POSITION_QTY_FOR_CONCENTRATION:{sym}:{raw_qty!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        try:
+            q = float(raw_qty)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "reason": f"INVALID_POSITION_QTY_FOR_CONCENTRATION:{sym}:{raw_qty!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        if not math.isfinite(q) or q < 0.0:
+            return {
+                "ok": False,
+                "reason": f"INVALID_OR_SHORT_POSITION_FOR_CONCENTRATION:{sym}:{raw_qty!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        norm_positions[sym] = q
+        if q == 0.0:
             continue
+        if sym == "SPY":
+            return {
+                "ok": False,
+                "reason": f"UNEXPECTED_SPY_POSITION:{q}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
         px = prices.get(sym)
         if px is None or not math.isfinite(px) or px <= 0.0:
             return {
@@ -235,18 +398,42 @@ def check_concentration_limits(
         if w > max_weight_pct + eps:
             existing_breaches[sym] = round(w, 6)
 
+    # While an active breach exists, block all activity except reducing sells on breached symbols.
+    if existing_breaches and not planned_orders:
+        return {
+            "ok": False,
+            "reason": f"ACTIVE_CONCENTRATION_BREACH:{sorted(existing_breaches.keys())}",
+            "existing_breaches": existing_breaches,
+            "projected_breaches": projected_breaches,
+        }
+
     for order in planned_orders:
         sym = str(order.get("symbol") or "").replace(".", "-").upper()
         side = str(order.get("side") or "").upper()
         raw_qty = order.get("quantity", 0)
-        if isinstance(raw_qty, bool) or not math.isfinite(float(raw_qty)) or float(raw_qty) <= 0.0:
+        if isinstance(raw_qty, bool):
             return {
                 "ok": False,
                 "reason": f"INVALID_ORDER_QTY_FOR_CONCENTRATION:{sym}:{raw_qty!r}",
                 "existing_breaches": existing_breaches,
                 "projected_breaches": projected_breaches,
             }
-        ord_qty = float(raw_qty)
+        try:
+            ord_qty = float(raw_qty)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "reason": f"INVALID_ORDER_QTY_FOR_CONCENTRATION:{sym}:{raw_qty!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        if not math.isfinite(ord_qty) or ord_qty <= 0.0:
+            return {
+                "ok": False,
+                "reason": f"INVALID_ORDER_QTY_FOR_CONCENTRATION:{sym}:{raw_qty!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
         px = prices.get(sym)
         if px is None or not math.isfinite(px) or px <= 0.0:
             return {
@@ -255,8 +442,18 @@ def check_concentration_limits(
                 "existing_breaches": existing_breaches,
                 "projected_breaches": projected_breaches,
             }
-        cur_qty = float(positions.get(sym, 0.0))
+        cur_qty = norm_positions.get(sym, 0.0)
         if side == "BUY":
+            if existing_breaches:
+                return {
+                    "ok": False,
+                    "reason": (
+                        f"BUY_BLOCKED_BY_ACTIVE_CONCENTRATION_BREACH:"
+                        f"buy={sym},breaches={sorted(existing_breaches.keys())}"
+                    ),
+                    "existing_breaches": existing_breaches,
+                    "projected_breaches": projected_breaches,
+                }
             proj_qty = cur_qty + ord_qty
             proj_w = (proj_qty * px) / eq
             if proj_w > max_weight_pct + eps:
@@ -275,7 +472,16 @@ def check_concentration_limits(
                     "existing_breaches": existing_breaches,
                     "projected_breaches": projected_breaches,
                 }
-            # Reducing sells are explicitly permitted even when cur_weight > max_weight_pct.
+            if existing_breaches and sym not in existing_breaches:
+                return {
+                    "ok": False,
+                    "reason": (
+                        f"SELL_DOES_NOT_REDUCE_ACTIVE_BREACH:"
+                        f"sell={sym},breaches={sorted(existing_breaches.keys())}"
+                    ),
+                    "existing_breaches": existing_breaches,
+                    "projected_breaches": projected_breaches,
+                }
         else:
             return {
                 "ok": False,
@@ -1358,7 +1564,22 @@ def run_cycle(
         if not dry_run:
             _save_state(state)
         raise RuntimeError(f"Fail-Closed: {reason}. Order planning and submission blocked.")
-    held = [s for s, q in effective_positions.items() if q > 0 and s != "SPY"]
+    # Never silently exclude SPY holdings: reject any nonzero SPY position explicitly.
+    if float(effective_positions.get("SPY", 0.0) or 0.0) > 0.0:
+        reason = f"CONCENTRATION_GATE_FAILED: UNEXPECTED_SPY_POSITION:{effective_positions['SPY']}"
+        state["last_concentration_gate_failure"] = {
+            "timestamp": now_utc.isoformat(),
+            "session_date": session_date,
+            "max_weight_pct": MAX_POSITION_WEIGHT_PCT,
+            "existing_breaches": {},
+            "projected_breaches": {},
+            "reason": reason,
+        }
+        state["rebal_pending"] = True
+        if not dry_run:
+            _save_state(state)
+        raise RuntimeError(f"Fail-Closed: {reason}. Order planning and submission blocked.")
+    held = [s for s, q in effective_positions.items() if q > 0]
     selected = select_with_buffer(ranked, held)
     if selected and not held:
         state["rebal_pending"] = True
