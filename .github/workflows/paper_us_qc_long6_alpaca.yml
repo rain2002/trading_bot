@@ -86,7 +86,8 @@ jobs:
               fi
             done
             python - <<'PY'
-          import json, math, os, re, sys
+          import csv, json, math, os, re, sys
+          from pathlib import Path
           path = "trading_system/data/us_qc_long6_state.json"
           if not os.path.isfile(path) or os.path.getsize(path) == 0:
               sys.exit(f"Fail-Closed: Core state file missing or empty: {path}")
@@ -123,7 +124,46 @@ jobs:
                   sys.exit("Fail-Closed: State is PENDING_MANUAL_REVIEW; explicit human-authorized recovery required.")
               if ms not in ("NOT_REQUIRED", "MIGRATED"):
                   sys.exit(f"Fail-Closed: Invalid migration_status: {ms!r}")
-          print("Core state validation passed.")
+
+          def check_us_trades_csv(csv_path):
+              p = Path(csv_path)
+              if not p.is_file() or p.stat().st_size == 0:
+                  sys.exit(f"Fail-Closed: Required trade CSV missing or empty: {p}")
+              try:
+                  with p.open("r", encoding="utf-8", newline="") as fh:
+                      rows = list(csv.reader(fh))
+              except Exception as exc:
+                  sys.exit(f"Fail-Closed: Malformed trade CSV ({p}): {exc}")
+              if not rows or not rows[0]:
+                  sys.exit(f"Fail-Closed: Trade CSV has empty header: {p}")
+              header = rows[0]
+              req = ("timestamp", "session_date", "mode", "symbol", "side", "quantity", "price_hint", "status", "order_id")
+              miss = sorted(set(req) - set(header))
+              if miss:
+                  sys.exit(f"Fail-Closed: {p.name} missing required CSV columns: {miss}")
+              idx = {c: i for i, c in enumerate(header)}
+              for line_no, row in enumerate(rows[1:], start=2):
+                  if len(row) != len(header):
+                      sys.exit(f"Fail-Closed: {p.name}:{line_no}: expected {len(header)} columns, got {len(row)}")
+                  for col in ("timestamp", "session_date", "symbol", "side", "status"):
+                      if not row[idx[col]].strip():
+                          sys.exit(f"Fail-Closed: {p.name}:{line_no}: empty required field '{col}'")
+                  side_val = row[idx["side"]].strip().lower()
+                  if side_val not in ("buy", "sell"):
+                      sys.exit(f"Fail-Closed: {p.name}:{line_no}: invalid side {row[idx['side']]!r}")
+                  for num_col in ("quantity", "price_hint"):
+                      raw = row[idx[num_col]].strip()
+                      if raw == "":
+                          sys.exit(f"Fail-Closed: {p.name}:{line_no}: empty numeric field '{num_col}'")
+                      try:
+                          val = float(raw)
+                      except ValueError:
+                          sys.exit(f"Fail-Closed: {p.name}:{line_no}: non-numeric '{num_col}'={raw!r}")
+                      if not math.isfinite(val) or val < 0.0:
+                          sys.exit(f"Fail-Closed: {p.name}:{line_no}: invalid '{num_col}'={raw!r} (must be finite >= 0)")
+
+          check_us_trades_csv("trading_system/data/us_qc_long6_trades.csv")
+          print("Core state and trade CSV validation passed.")
           PY
           fi
 
@@ -198,7 +238,7 @@ jobs:
           if "order_intents" in st and not isinstance(st["order_intents"], (list, dict)):
               fail(f"order_intents must be list or dict (got {type(st['order_intents']).__name__})")
 
-          def check_csv(name, required_file, required_cols):
+          def check_csv(name, required_file, required_cols, validate_trades_semantics=False):
               path = DATA / name
               if not path.is_file():
                   if required_file:
@@ -217,14 +257,33 @@ jobs:
               missing_cols = sorted(set(required_cols) - set(header))
               if missing_cols:
                   fail(f"{name}: missing required CSV columns: {missing_cols}")
+              idx = {c: i for i, c in enumerate(header)}
               for line_no, row in enumerate(rows[1:], start=2):
                   if len(row) != len(header):
                       fail(f"{name}:{line_no}: expected {len(header)} columns, got {len(row)}")
+                  if validate_trades_semantics:
+                      for col in ("timestamp", "session_date", "symbol", "side", "status"):
+                          if not row[idx[col]].strip():
+                              fail(f"{name}:{line_no}: empty required field '{col}'")
+                      side_val = row[idx["side"]].strip().lower()
+                      if side_val not in ("buy", "sell"):
+                          fail(f"{name}:{line_no}: invalid side {row[idx['side']]!r}")
+                      for num_col in ("quantity", "price_hint"):
+                          raw = row[idx[num_col]].strip()
+                          if raw == "":
+                              fail(f"{name}:{line_no}: empty numeric field '{num_col}'")
+                          try:
+                              val = float(raw)
+                          except ValueError:
+                              fail(f"{name}:{line_no}: non-numeric '{num_col}'={raw!r}")
+                          if not math.isfinite(val) or val < 0.0:
+                              fail(f"{name}:{line_no}: invalid '{num_col}'={raw!r} (must be finite >= 0)")
 
           check_csv(
               "us_qc_long6_trades.csv",
               True,
               ("timestamp", "session_date", "mode", "symbol", "side", "quantity", "price_hint", "status", "order_id"),
+              validate_trades_semantics=True,
           )
           check_csv(
               "us_qc_long6_equity_log.csv",

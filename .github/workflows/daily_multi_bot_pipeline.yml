@@ -301,7 +301,7 @@ jobs:
 
           TRADE_REQ_COLS = (
               "timestamp", "bot", "symbol", "side", "shares",
-              "price", "trade_value", "fees_paid", "net_cash_impact",
+              "price", "trade_value", "fees_paid", "net_cash_impact", "fill_id",
           )
           TRADE_NUM_COLS = ("shares", "price", "trade_value", "fees_paid", "tax_paid", "net_cash_impact")
           check_csv("etf_gold_trades.csv", True, TRADE_REQ_COLS, TRADE_NUM_COLS, check_unique_fill_id=True)
@@ -635,7 +635,7 @@ jobs:
 
           TRADE_REQ_COLS = (
               "timestamp", "bot", "symbol", "side", "shares",
-              "price", "trade_value", "fees_paid", "net_cash_impact",
+              "price", "trade_value", "fees_paid", "net_cash_impact", "fill_id",
           )
           TRADE_NUM_COLS = ("shares", "price", "trade_value", "fees_paid", "tax_paid", "net_cash_impact")
           check_csv("etf_gold_trades.csv", True, TRADE_REQ_COLS, TRADE_NUM_COLS, check_unique_fill_id=True)

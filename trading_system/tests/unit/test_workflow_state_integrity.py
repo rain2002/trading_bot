@@ -304,6 +304,7 @@ def test_india_validator_accepts_valid_and_legacy_states(tmp_path):
         "missing_trades_header_col",
         "bad_trades_row_width",
         "non_numeric_trade_price",
+        "missing_fill_id_column",
         "duplicate_fill_id",
         "bad_optional_equity_header",
         "bad_optional_equity_row_width",
@@ -364,6 +365,12 @@ def test_india_validator_rejects_corrupt_or_incompatible_state(tmp_path, mutator
         (data / "etf_gold_trades.csv").write_text(
             "timestamp,bot,symbol,side,shares,price,trade_value,fees_paid,tax_paid,net_cash_impact,fill_id\n"
             "2026-12-24,ETF,GOLDBEES.NS,BUY,1,nan,100.0,0.0,0.0,100.0,F1\n",
+            encoding="utf-8",
+        )
+    elif mutator == "missing_fill_id_column":
+        (data / "etf_gold_trades.csv").write_text(
+            "timestamp,bot,symbol,side,shares,price,trade_value,fees_paid,tax_paid,net_cash_impact\n"
+            "2026-12-24,ETF,GOLDBEES.NS,BUY,1,100.0,100.0,0.0,0.0,100.0\n",
             encoding="utf-8",
         )
     elif mutator == "duplicate_fill_id":
@@ -767,7 +774,7 @@ def test_persist_fresh_init_rejects_incomplete_core_artifacts(tmp_path, workflow
 
 @pytest.mark.parametrize(
     "bad_case",
-    ["malformed_json", "corrupt_sqlite", "invalid_trades_csv", "missing_trades_csv", "duplicate_fill_id"],
+    ["malformed_json", "corrupt_sqlite", "invalid_trades_csv", "missing_trades_csv", "missing_fill_id_column", "duplicate_fill_id"],
 )
 def test_persist_rejects_invalid_india_artifacts(tmp_path, bad_case):
     _, _, persist_sec = _daily_sections()
@@ -781,6 +788,12 @@ def test_persist_rejects_invalid_india_artifacts(tmp_path, bad_case):
         (data / "etf_gold_trades.csv").write_text("wrong,header\n1,2\n", encoding="utf-8")
     elif bad_case == "missing_trades_csv":
         (data / "bond_cash_trades.csv").unlink()
+    elif bad_case == "missing_fill_id_column":
+        (data / "bond_cash_trades.csv").write_text(
+            "timestamp,bot,symbol,side,shares,price,trade_value,fees_paid,tax_paid,net_cash_impact\n"
+            "2026-12-24,BOND,LIQUIDBEES.NS,BUY,1,1000.0,1000.0,0.0,0.0,1000.0\n",
+            encoding="utf-8",
+        )
     elif bad_case == "duplicate_fill_id":
         hdr = "timestamp,bot,symbol,side,shares,price,trade_value,fees_paid,tax_paid,net_cash_impact,fill_id\n"
         row = "2026-12-24,ETF,GOLDBEES.NS,BUY,1,100.0,100.0,0.0,0.0,100.0,DUP-1\n"
@@ -797,12 +810,23 @@ def test_persist_rejects_invalid_india_artifacts(tmp_path, bad_case):
 
 @pytest.mark.parametrize(
     "bad_case",
-    ["malformed_json", "missing_trades_csv", "invalid_trades_header", "bad_trades_row_width"],
+    [
+        "malformed_json",
+        "missing_trades_csv",
+        "invalid_trades_header",
+        "bad_trades_row_width",
+        "non_numeric_quantity",
+        "inf_price_hint",
+        "negative_quantity",
+        "empty_status",
+        "invalid_side",
+    ],
 )
 def test_persist_rejects_invalid_us_artifacts(tmp_path, bad_case):
     _, _, persist_sec = _us_sections()
     ws = tmp_path / f"ws_bad_us_{bad_case}"
     data = _write_valid_us_fixture(ws, header_only=True)
+    hdr = "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n"
     if bad_case == "malformed_json":
         (data / "us_qc_long6_state.json").write_text("{bad-json", encoding="utf-8")
     elif bad_case == "missing_trades_csv":
@@ -810,10 +834,26 @@ def test_persist_rejects_invalid_us_artifacts(tmp_path, bad_case):
     elif bad_case == "invalid_trades_header":
         (data / "us_qc_long6_trades.csv").write_text("bad,header\n", encoding="utf-8")
     elif bad_case == "bad_trades_row_width":
+        (data / "us_qc_long6_trades.csv").write_text(hdr + "2026-12-24,2026-12-24,MOM\n", encoding="utf-8")
+    elif bad_case == "non_numeric_quantity":
         (data / "us_qc_long6_trades.csv").write_text(
-            "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n"
-            "2026-12-24,2026-12-24,MOM\n",
-            encoding="utf-8",
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,buy,abc,500.0,SUBMITTED,o1\n", encoding="utf-8"
+        )
+    elif bad_case == "inf_price_hint":
+        (data / "us_qc_long6_trades.csv").write_text(
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,buy,1,inf,SUBMITTED,o1\n", encoding="utf-8"
+        )
+    elif bad_case == "negative_quantity":
+        (data / "us_qc_long6_trades.csv").write_text(
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,buy,-1,500.0,SUBMITTED,o1\n", encoding="utf-8"
+        )
+    elif bad_case == "empty_status":
+        (data / "us_qc_long6_trades.csv").write_text(
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,buy,1,500.0,,o1\n", encoding="utf-8"
+        )
+    elif bad_case == "invalid_side":
+        (data / "us_qc_long6_trades.csv").write_text(
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,short,1,500.0,SUBMITTED,o1\n", encoding="utf-8"
         )
 
     bare, seed_sha = _init_bare_state_repo(tmp_path / "repo_bad_us", "state-shadow-us", initial_files=None)
@@ -1114,12 +1154,26 @@ def test_daily_restore_failure_blocks_bot_execution(tmp_path, failure_mode, expe
     assert not bot_ran, f"Bot must NOT execute after restore failure ({failure_mode})"
 
 
-@pytest.mark.parametrize("failure_mode", ["missing_required_state", "invalid_json", "missing_trades_csv"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        "missing_required_state",
+        "invalid_json",
+        "missing_trades_csv",
+        "corrupt_trades_header",
+        "bad_trades_row_width",
+        "non_numeric_quantity",
+        "nan_price_hint",
+        "empty_required_symbol",
+        "invalid_side",
+    ],
+)
 def test_us_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
     restore_sec, run_sec, _ = _us_sections()
     assert "continue-on-error" not in restore_sec
     assert "continue-on-error" not in run_sec
 
+    hdr = "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n"
     files = {
         "trading_system/data/us_qc_long6_state.json": json.dumps(
             {
@@ -1132,7 +1186,7 @@ def test_us_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
                 "hwm": 100000.0,
             }
         ),
-        "trading_system/data/us_qc_long6_trades.csv": "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n",
+        "trading_system/data/us_qc_long6_trades.csv": hdr,
     }
     if failure_mode == "missing_required_state":
         del files["trading_system/data/us_qc_long6_state.json"]
@@ -1140,6 +1194,26 @@ def test_us_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
         files["trading_system/data/us_qc_long6_state.json"] = "{not-json"
     elif failure_mode == "missing_trades_csv":
         del files["trading_system/data/us_qc_long6_trades.csv"]
+    elif failure_mode == "corrupt_trades_header":
+        files["trading_system/data/us_qc_long6_trades.csv"] = "wrong,header\n"
+    elif failure_mode == "bad_trades_row_width":
+        files["trading_system/data/us_qc_long6_trades.csv"] = hdr + "2026-12-24,2026-12-24,MOM\n"
+    elif failure_mode == "non_numeric_quantity":
+        files["trading_system/data/us_qc_long6_trades.csv"] = (
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,buy,abc,500.0,SUBMITTED,o1\n"
+        )
+    elif failure_mode == "nan_price_hint":
+        files["trading_system/data/us_qc_long6_trades.csv"] = (
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,buy,1,nan,SUBMITTED,o1\n"
+        )
+    elif failure_mode == "empty_required_symbol":
+        files["trading_system/data/us_qc_long6_trades.csv"] = (
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,,buy,1,500.0,SUBMITTED,o1\n"
+        )
+    elif failure_mode == "invalid_side":
+        files["trading_system/data/us_qc_long6_trades.csv"] = (
+            hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,hold,1,500.0,SUBMITTED,o1\n"
+        )
 
     bare, _ = _init_bare_state_repo(tmp_path / "us_restore_repo", "state-shadow-us", files)
     ws = tmp_path / "us_ws_restore"
@@ -1213,6 +1287,10 @@ def test_us_alpaca_workflow_state_integrity_validator_and_stale_guard(tmp_path):
     def _run_val(payload):
         data_dir = tmp_path / "val" / "trading_system" / "data"
         data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "us_qc_long6_trades.csv").write_text(
+            "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n",
+            encoding="utf-8",
+        )
         sf = data_dir / "us_qc_long6_state.json"
         if payload is None:
             if sf.exists():
