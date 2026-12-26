@@ -28,6 +28,10 @@ def _validate_symbol_datetime_index(sym: str, df: pd.DataFrame) -> tuple:
         )
     if df.index.isna().any():
         raise ValueError(f"FAIL_CLOSED: {sym} index contains missing/NaT timestamps")
+    if not df.index.is_monotonic_increasing:
+        raise ValueError(
+            f"FAIL_CLOSED: {sym} index must be sorted in non-decreasing chronological order"
+        )
     tz = df.index.tz
     if tz is None:
         return ("naive", None)

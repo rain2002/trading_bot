@@ -311,3 +311,41 @@ def test_mixed_and_inconsistent_timezones_fail_closed():
     with pytest.raises(ValueError, match="FAIL_CLOSED: Inconsistent timezone convention across symbol indexes"):
         bt.run(["SYM_A", "SYM_B"], d0_utc, d1_utc, experiment_id="EXP-UTC-VS-NY")
     assert portfolio.cash == pytest.approx(100.0)
+
+
+def test_unsorted_datetime_index_fails_closed_without_portfolio_mutation():
+    d0 = pd.Timestamp("2026-12-01", tz="UTC")
+    d1 = pd.Timestamp("2026-12-02", tz="UTC")
+    d2 = pd.Timestamp("2026-12-03", tz="UTC")
+
+    df_unsorted = _make_df([d0, d2, d1], [100.0, 50.0, 50.0], splits=[0.0, 2.0, 0.0], dividends=[0.0, 1.0, 0.0])
+    bt, portfolio = _build_hold_backtester(
+        {"SYM_A": df_unsorted},
+        initial_cash=500.0,
+        initial_positions={"SYM_A": 10.0},
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SYM_A index must be sorted in non-decreasing chronological order"):
+        bt.run(["SYM_A"], d0, d2, experiment_id="EXP-UNSORTED")
+    assert portfolio.positions["SYM_A"] == pytest.approx(10.0)
+    assert portfolio.cash == pytest.approx(500.0)
+
+
+def test_non_decreasing_ordered_index_with_identical_duplicates_passes():
+    d0 = pd.Timestamp("2026-12-01", tz="UTC")
+    d1 = pd.Timestamp("2026-12-02", tz="UTC")
+    d2 = pd.Timestamp("2026-12-03", tz="UTC")
+
+    df_ordered_dup = _make_df(
+        [d0, d1, d1, d2],
+        [100.0, 50.0, 50.0, 51.0],
+        splits=[0.0, 2.0, 2.0, 0.0],
+        dividends=[0.0, 1.5, 1.5, 0.0],
+    )
+    bt, portfolio = _build_hold_backtester(
+        {"SYM_A": df_ordered_dup},
+        initial_cash=200.0,
+        initial_positions={"SYM_A": 5.0},
+    )
+    bt.run(["SYM_A"], d0, d2, experiment_id="EXP-ORDERED-DUP")
+    assert portfolio.positions["SYM_A"] == pytest.approx(10.0)
+    assert portfolio.cash == pytest.approx(215.0)
