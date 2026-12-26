@@ -2613,3 +2613,165 @@ def test_fundamentals_yahoo_failure_and_cached_recovery_retry(tmp_path, monkeypa
     assert res["status"] == "EXECUTED"
     assert exec2.submitted
 
+
+def test_fundamentals_unrelated_cached_tickers_rejected(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    unrelated = {
+        f"UNREL_{i:02d}": {"roe": 0.25, "gm": 0.50, "de": 0.40, "mcap": 50e9}
+        for i in range(25)
+    }
+    # 1. fetch_yfinance_quality excludes unrelated cached tickers
+    class _EmptyTicker:
+        def __init__(self, sym):
+            self.sym = sym
+        @property
+        def info(self):
+            return {}
+
+    monkeypatch.setattr(mod.yf, "Ticker", _EmptyTicker)
+    assert mod.fetch_yfinance_quality(tickers, unrelated) == {}
+
+    # 2. Even if fetch_yfinance_quality is monkeypatched to return 20 unrelated tickers, run_cycle rejects
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: unrelated)
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="INSUFFICIENT_VALID_FUNDAMENTALS"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+    assert mod._load_state()["fundamentals_cache"] == {}
+    assert mod._load_state()["rebal_pending"] is True
+
+
+def test_fundamentals_mixed_cached_and_newly_fetched_records(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    cached_10 = _make_valid_fundamentals(tickers, 10)
+    fetched_syms = []
+
+    class _GoodTicker:
+        def __init__(self, sym):
+            self.sym = sym
+        @property
+        def info(self):
+            fetched_syms.append(self.sym)
+            return {
+                "returnOnEquity": 0.25,
+                "grossMargins": 0.50,
+                "debtToEquity": 40.0,
+                "marketCap": 50_000_000_000.0,
+            }
+
+    monkeypatch.setattr(mod.yf, "Ticker", _GoodTicker)
+    st = {
+        "schema_version": 2,
+        "migration_status": "NOT_REQUIRED",
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-11",
+        "last_session_date": "2026-11-30",
+        "risk_off": False,
+        "rebal_pending": False,
+        "active_rebalance_id": None,
+        "order_intents": {},
+        "rebalance_baseline_id": None,
+        "rebalance_baseline_positions": {},
+        "mom_ranked": [],
+        "lowvol_ranked": [],
+        "fundamentals_ym": "2026-12",
+        "fundamentals_cache": cached_10,
+        "hwm": 100_000.0,
+    }
+    mod._save_state(st)
+
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    res = mod.run_cycle(
+        skip_fundamentals=False, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    assert res["status"] == "EXECUTED"
+    assert executor.submitted
+    # Cached 10 tickers must NOT have been re-fetched
+    for sym in cached_10:
+        assert sym not in fetched_syms
+    assert len(mod._load_state()["fundamentals_cache"]) >= 20
+
+
+def test_fundamentals_failed_fresh_gate_clears_stale_rankings_and_blocks_restart(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+
+    # Seed state with stale prior-month rankings
+    stale_state = {
+        "schema_version": 2,
+        "migration_status": "NOT_REQUIRED",
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-11",
+        "last_session_date": "2026-11-30",
+        "risk_off": False,
+        "rebal_pending": False,
+        "active_rebalance_id": "2026-11-MOM",
+        "order_intents": {},
+        "rebalance_baseline_id": "2026-11-MOM",
+        "rebalance_baseline_positions": {},
+        "mom_ranked": tickers[:15],
+        "lowvol_ranked": tickers[:15],
+        "fundamentals_ym": "2026-11",
+        "fundamentals_cache": {},
+        "hwm": 100_000.0,
+    }
+    mod._save_state(stale_state)
+
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: _make_valid_fundamentals(tickers, 5))
+    b1 = _MockBroker()
+    e1 = _MockExecutor(b1)
+    with pytest.raises(RuntimeError, match="INSUFFICIENT_VALID_FUNDAMENTALS"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=b1, executor=e1,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert e1.submitted == []
+    st_failed = mod._load_state()
+    assert st_failed["mom_ranked"] == []
+    assert st_failed["lowvol_ranked"] == []
+    assert st_failed["rebal_pending"] is True
+
+    # Simulate restart with fresh broker/executor while fundamentals are still insufficient
+    b2 = _MockBroker()
+    e2 = _MockExecutor(b2)
+    with pytest.raises(RuntimeError, match="INSUFFICIENT_VALID_FUNDAMENTALS"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=b2, executor=e2,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 26, 17, 0, 0, tzinfo=timezone.utc),
+        )
+    assert e2.submitted == []
+    assert mod._load_state()["mom_ranked"] == []
+
+
+def test_cli_cannot_bypass_fundamentals_gate(monkeypatch):
+    import sys
+    import pytest
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    monkeypatch.setattr(sys, "argv", ["run_us_qc_long6_alpaca.py", "--skip-fundamentals"])
+    with pytest.raises(SystemExit) as exc:
+        mod.main()
+    assert exc.value.code == 2
+

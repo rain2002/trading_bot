@@ -136,20 +136,27 @@ def _validate_fundamental_record(sym: str, record: Any) -> Optional[Dict[str, fl
 def fetch_yfinance_quality(tickers: List[str], cached: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, float]]:
     """
     Fetch and strictly validate ROE, GrossMargin, Debt/Equity, and MarketCap from
-    Yahoo Finance for candidate tickers. Invalid/incomplete/non-finite cached entries
-    are discarded and re-fetched; invalid Yahoo responses are rejected.
+    Yahoo Finance for the requested candidate tickers ONLY.
+    - Cached entries for unrelated tickers outside `tickers` are excluded.
+    - Invalid/incomplete/non-finite cached entries are discarded and re-fetched.
+    - Invalid Yahoo responses are rejected.
     """
+    requested_set = {str(t).strip() for t in tickers if str(t).strip()}
     meta: Dict[str, Dict[str, float]] = {}
     if isinstance(cached, dict):
         for sym, rec in cached.items():
-            norm = _validate_fundamental_record(str(sym), rec)
+            sym_s = str(sym).strip()
+            if sym_s not in requested_set:
+                continue
+            norm = _validate_fundamental_record(sym_s, rec)
             if norm is not None:
-                meta[str(sym)] = norm
+                meta[sym_s] = norm
 
-    missing = [t for t in tickers if t not in meta]
+    missing = [t for t in tickers if str(t).strip() in requested_set and str(t).strip() not in meta]
     for sym in missing:
+        sym_s = str(sym).strip()
         try:
-            info = yf.Ticker(sym).info or {}
+            info = yf.Ticker(sym_s).info or {}
             if not isinstance(info, dict):
                 continue
             roe = info.get("returnOnEquity")
@@ -165,11 +172,11 @@ def fetch_yfinance_quality(tickers: List[str], cached: Dict[str, Dict[str, float
             except (TypeError, ValueError):
                 continue
             norm = _validate_fundamental_record(
-                sym,
+                sym_s,
                 {"roe": roe, "gm": gm, "de": de_ratio, "mcap": mcap},
             )
             if norm is not None:
-                meta[sym] = norm
+                meta[sym_s] = norm
         except Exception:
             continue
     return meta
@@ -1050,7 +1057,7 @@ def run_cycle(
         state["rebal_pending"] = True
         state["active_rebalance_id"] = f"{cur_ym}-{'LV' if new_risk_off else 'MOM'}-flip-{session_date}"
 
-    if state.get("last_rebal_ym") != cur_ym or not state.get("mom_ranked"):
+    if state.get("last_rebal_ym") != cur_ym or not state.get("mom_ranked") or state.get("last_fundamentals_gate_failure"):
         # Pre-rank price momentum/low-vol without fundamentals first to bound Yahoo .info queries
         pre_mom, pre_lv, _ = compute_qc_long6_rankings(closes, vols, quality_meta=None)
         if skip_fundamentals:
@@ -1060,18 +1067,23 @@ def run_cycle(
                 state["fundamentals_cache"] = {}
                 state["fundamentals_ym"] = cur_ym
             candidates = list(dict.fromkeys(pre_mom + pre_lv + list(positions.keys())))
+            candidate_set = {str(s).strip() for s in candidates if str(s).strip()}
             fetched_meta = fetch_yfinance_quality(candidates, state.get("fundamentals_cache", {}))
             valid_meta: Dict[str, Dict[str, float]] = {}
             for sym, rec in (fetched_meta.items() if isinstance(fetched_meta, dict) else []):
-                norm = _validate_fundamental_record(str(sym), rec)
+                sym_s = str(sym).strip()
+                if sym_s not in candidate_set:
+                    continue
+                norm = _validate_fundamental_record(sym_s, rec)
                 if norm is not None:
-                    valid_meta[str(sym)] = norm
+                    valid_meta[sym_s] = norm
             state["fundamentals_cache"] = valid_meta
-            # Fail-closed quality gate: never silently fall back to unfiltered rankings.
+            # Fail-closed quality gate: require MIN_VALID_FUNDAMENTALS valid records
+            # belonging to the CURRENT candidate universe; never retain/trade stale rankings.
             if len(valid_meta) < MIN_VALID_FUNDAMENTALS:
                 reason = (
-                    f"INSUFFICIENT_VALID_FUNDAMENTALS: {len(valid_meta)} valid < "
-                    f"{MIN_VALID_FUNDAMENTALS} required"
+                    f"INSUFFICIENT_VALID_FUNDAMENTALS: {len(valid_meta)} valid current-candidate "
+                    f"records < {MIN_VALID_FUNDAMENTALS} required"
                 )
                 state["last_fundamentals_gate_failure"] = {
                     "timestamp": now_utc.isoformat(),
@@ -1080,6 +1092,9 @@ def run_cycle(
                     "required_count": MIN_VALID_FUNDAMENTALS,
                     "reason": reason,
                 }
+                # Clear stale rankings so a failed fresh gate can never trade prior rankings.
+                state["mom_ranked"] = []
+                state["lowvol_ranked"] = []
                 state["rebal_pending"] = True
                 if not dry_run:
                     _save_state(state)
@@ -1315,9 +1330,9 @@ def run_cycle(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run QC_US_LONG6 on Alpaca Paper")
     parser.add_argument("--dry-run", action="store_true", help="Compute signals without submitting orders or logging state")
-    parser.add_argument("--skip-fundamentals", action="store_true", help="Skip Yahoo fundamental info fetch")
     args = parser.parse_args()
-    run_cycle(dry_run=args.dry_run, skip_fundamentals=args.skip_fundamentals)
+    # Production CLI intentionally provides NO bypass for the fundamentals quality gate.
+    run_cycle(dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
