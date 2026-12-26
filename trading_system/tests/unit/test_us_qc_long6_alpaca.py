@@ -2472,3 +2472,144 @@ def test_repeated_execution_after_completed_rebalance_submits_zero_orders(tmp_pa
     assert st2["rebal_pending"] is False
     assert executor.submitted == []
 
+
+def _make_valid_fundamentals(tickers, count=None):
+    selected = tickers if count is None else tickers[:count]
+    return {
+        sym: {"roe": 0.25, "gm": 0.50, "de": 0.40, "mcap": 50_000_000_000.0}
+        for sym in selected
+    }
+
+
+def test_fundamentals_gate_fewer_than_20_blocks_orders_and_persists_reason(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import pytest
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    # Price panel succeeds with 25 tickers, but only 19 valid fundamentals records are returned
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: _make_valid_fundamentals(tickers, 19))
+    with pytest.raises(RuntimeError, match="INSUFFICIENT_VALID_FUNDAMENTALS"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+    st = mod._load_state()
+    assert st["rebal_pending"] is True
+    assert st["last_rebal_ym"] is None
+    assert st["last_fundamentals_gate_failure"]["valid_count"] == 19
+    assert st["last_fundamentals_gate_failure"]["required_count"] == 20
+
+
+def test_fundamentals_gate_exactly_20_passes_and_preserves_ranking(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    valid_20 = _make_valid_fundamentals(tickers, 20)
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: valid_20)
+    res = mod.run_cycle(
+        skip_fundamentals=False, broker=broker, executor=executor,
+        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    )
+    st = mod._load_state()
+    assert st["last_fundamentals_gate_failure"] is None
+    assert st["last_rebal_ym"] == "2026-12"
+    assert len(st["fundamentals_cache"]) == 20
+    assert res["status"] == "EXECUTED"
+    assert executor.submitted
+
+
+def test_fundamentals_validation_rejects_missing_nan_inf_negative_and_bool(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    bad_records = {
+        "MISS_ROE": {"gm": 0.5, "de": 0.4, "mcap": 20e9},
+        "MISS_GM": {"roe": 0.2, "de": 0.4, "mcap": 20e9},
+        "MISS_DE": {"roe": 0.2, "gm": 0.5, "mcap": 20e9},
+        "MISS_MCAP": {"roe": 0.2, "gm": 0.5, "de": 0.4},
+        "NAN_ROE": {"roe": float("nan"), "gm": 0.5, "de": 0.4, "mcap": 20e9},
+        "INF_GM": {"roe": 0.2, "gm": float("inf"), "de": 0.4, "mcap": 20e9},
+        "NINF_DE": {"roe": 0.2, "gm": 0.5, "de": float("-inf"), "mcap": 20e9},
+        "NEG_MCAP": {"roe": 0.2, "gm": 0.5, "de": 0.4, "mcap": -1.0},
+        "NEG_DE": {"roe": 0.2, "gm": 0.5, "de": -0.1, "mcap": 20e9},
+        "BOOL_ROE": {"roe": True, "gm": 0.5, "de": 0.4, "mcap": 20e9},
+    }
+    for sym, rec in bad_records.items():
+        assert mod._validate_fundamental_record(sym, rec) is None
+
+    # 19 valid + malformed records -> still < 20 valid -> MUST fail closed with zero orders
+    mixed = {**_make_valid_fundamentals(tickers, 19), **bad_records}
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: mixed)
+    with pytest.raises(RuntimeError, match="INSUFFICIENT_VALID_FUNDAMENTALS"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+    assert len(mod._load_state()["fundamentals_cache"]) == 19
+
+
+def test_fundamentals_yahoo_failure_and_cached_recovery_retry(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Yahoo request raises for every ticker -> 0 valid records -> fail closed, zero orders
+    class _FailingTicker:
+        def __init__(self, sym):
+            self.sym = sym
+
+        @property
+        def info(self):
+            raise RuntimeError("Yahoo 429 rate limit")
+
+    monkeypatch.setattr(mod.yf, "Ticker", _FailingTicker)
+    broker1 = _MockBroker()
+    exec1 = _MockExecutor(broker1)
+    with pytest.raises(RuntimeError, match="INSUFFICIENT_VALID_FUNDAMENTALS"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=broker1, executor=exec1,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert exec1.submitted == []
+    assert mod._load_state()["last_fundamentals_gate_failure"]["valid_count"] == 0
+
+    # 2. Retry with valid cached fundamentals (>= 20) in same month -> clears failure and proceeds
+    st = mod._load_state()
+    st["fundamentals_ym"] = "2026-12"
+    st["fundamentals_cache"] = _make_valid_fundamentals(tickers, 20)
+    mod._save_state(st)
+
+    broker2 = _MockBroker()
+    exec2 = _MockExecutor(broker2)
+    res = mod.run_cycle(
+        skip_fundamentals=False, broker=broker2, executor=exec2,
+        closes_override=closes, vols_override=vols, universe_override=tickers,
+        now_utc_override=datetime(2026, 12, 26, 17, 0, 0, tzinfo=timezone.utc),
+    )
+    st_after = mod._load_state()
+    assert st_after["last_fundamentals_gate_failure"] is None
+    assert st_after["last_rebal_ym"] == "2026-12"
+    assert res["status"] == "EXECUTED"
+    assert exec2.submitted
+

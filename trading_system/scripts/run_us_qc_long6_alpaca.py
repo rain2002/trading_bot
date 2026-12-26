@@ -101,27 +101,75 @@ def _winsorized_z(values: np.ndarray) -> np.ndarray:
     return (clipped - float(np.mean(clipped))) / std
 
 
+MIN_VALID_FUNDAMENTALS = 20
+REQUIRED_FUNDAMENTAL_FIELDS = ("roe", "gm", "de", "mcap")
+
+
+def _validate_fundamental_record(sym: str, record: Any) -> Optional[Dict[str, float]]:
+    """
+    Validate a single ticker's fundamentals record.
+    Returns normalized {"roe", "gm", "de", "mcap"} floats if complete and finite,
+    or None if missing fields, non-numeric, boolean, NaN, infinite, or invalid domain.
+    """
+    _ = sym
+    if not isinstance(record, dict):
+        return None
+    normalized: Dict[str, float] = {}
+    for field in REQUIRED_FUNDAMENTAL_FIELDS:
+        if field not in record:
+            return None
+        raw = record[field]
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(val):
+            return None
+        normalized[field] = val
+    if normalized["mcap"] <= 0.0 or normalized["de"] < 0.0:
+        return None
+    return normalized
+
+
 def fetch_yfinance_quality(tickers: List[str], cached: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, float]]:
-    """Fetch ROE, GrossMargin, Debt/Equity, and MarketCap from Yahoo Finance for candidate tickers."""
-    meta = dict(cached)
+    """
+    Fetch and strictly validate ROE, GrossMargin, Debt/Equity, and MarketCap from
+    Yahoo Finance for candidate tickers. Invalid/incomplete/non-finite cached entries
+    are discarded and re-fetched; invalid Yahoo responses are rejected.
+    """
+    meta: Dict[str, Dict[str, float]] = {}
+    if isinstance(cached, dict):
+        for sym, rec in cached.items():
+            norm = _validate_fundamental_record(str(sym), rec)
+            if norm is not None:
+                meta[str(sym)] = norm
+
     missing = [t for t in tickers if t not in meta]
     for sym in missing:
         try:
             info = yf.Ticker(sym).info or {}
+            if not isinstance(info, dict):
+                continue
             roe = info.get("returnOnEquity")
             gm = info.get("grossMargins")
             de = info.get("debtToEquity")
             mcap = info.get("marketCap")
             if roe is None or gm is None or de is None or mcap is None:
                 continue
-            # Yahoo reports debtToEquity as percentage (e.g. 85.0 -> 0.85 ratio)
-            de_ratio = float(de) / 100.0
-            meta[sym] = {
-                "roe": float(roe),
-                "gm": float(gm),
-                "de": de_ratio,
-                "mcap": float(mcap),
-            }
+            if isinstance(de, bool):
+                continue
+            try:
+                de_ratio = float(de) / 100.0
+            except (TypeError, ValueError):
+                continue
+            norm = _validate_fundamental_record(
+                sym,
+                {"roe": roe, "gm": gm, "de": de_ratio, "mcap": mcap},
+            )
+            if norm is not None:
+                meta[sym] = norm
         except Exception:
             continue
     return meta
@@ -1013,9 +1061,31 @@ def run_cycle(
                 state["fundamentals_ym"] = cur_ym
             candidates = list(dict.fromkeys(pre_mom + pre_lv + list(positions.keys())))
             fetched_meta = fetch_yfinance_quality(candidates, state.get("fundamentals_cache", {}))
-            state["fundamentals_cache"] = fetched_meta
-            # Fail-open to liquidity+momentum ranking if Yahoo .info is rate-limited/401 on CI runners
-            quality_meta = fetched_meta if len(fetched_meta) >= 20 else None
+            valid_meta: Dict[str, Dict[str, float]] = {}
+            for sym, rec in (fetched_meta.items() if isinstance(fetched_meta, dict) else []):
+                norm = _validate_fundamental_record(str(sym), rec)
+                if norm is not None:
+                    valid_meta[str(sym)] = norm
+            state["fundamentals_cache"] = valid_meta
+            # Fail-closed quality gate: never silently fall back to unfiltered rankings.
+            if len(valid_meta) < MIN_VALID_FUNDAMENTALS:
+                reason = (
+                    f"INSUFFICIENT_VALID_FUNDAMENTALS: {len(valid_meta)} valid < "
+                    f"{MIN_VALID_FUNDAMENTALS} required"
+                )
+                state["last_fundamentals_gate_failure"] = {
+                    "timestamp": now_utc.isoformat(),
+                    "session_date": session_date,
+                    "valid_count": len(valid_meta),
+                    "required_count": MIN_VALID_FUNDAMENTALS,
+                    "reason": reason,
+                }
+                state["rebal_pending"] = True
+                if not dry_run:
+                    _save_state(state)
+                raise RuntimeError(f"Fail-Closed: {reason}. Order planning and submission blocked.")
+            state["last_fundamentals_gate_failure"] = None
+            quality_meta = valid_meta
 
         mom_ranked, lowvol_ranked, _ = compute_qc_long6_rankings(closes, vols, quality_meta=quality_meta)
         if mom_ranked:
