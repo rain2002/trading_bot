@@ -545,13 +545,24 @@ def _assert_no_force_push_logged(log_file: Path) -> None:
                 assert bad_flag not in tokens, f"Forbidden force-push flag {bad_flag!r} in: {line}"
 
 
-def _prepare_persist_ws(tmp_path: Path, workflow_kind: str, tag: str, state_payload: str = '{"v": 2}\n') -> Path:
+def _prepare_persist_ws(
+    tmp_path: Path,
+    workflow_kind: str,
+    tag: str,
+    state_payload: str = '{"v": 2}\n',
+    complete_fresh: bool = False,
+) -> Path:
     ws = tmp_path / f"ws_{workflow_kind}_{tag}"
     data = ws / "trading_system" / "data"
     data.mkdir(parents=True, exist_ok=True)
     if workflow_kind == "daily":
         (data / "etf_gold_state.json").write_text(state_payload, encoding="utf-8")
         (data / "etf_gold_orders.db").write_bytes(b"sqlite-placeholder")
+        if complete_fresh:
+            (data / "bond_cash_state.json").write_text(state_payload, encoding="utf-8")
+            (data / "bond_cash_orders.db").write_bytes(b"sqlite-placeholder")
+            (data / "manager_state.json").write_text(state_payload, encoding="utf-8")
+            (data / "cro_state.json").write_text(state_payload, encoding="utf-8")
     else:
         (data / "us_qc_long6_state.json").write_text(state_payload, encoding="utf-8")
     return ws
@@ -613,7 +624,7 @@ def test_persist_clone_failure_does_not_create_replacement_repo(tmp_path, workfl
 @pytest.mark.parametrize("workflow_kind", ["daily", "us"])
 def test_persist_fresh_init_when_branch_genuinely_absent(tmp_path, workflow_kind):
     persist_sec, branch, state_rel, _ = _workflow_persist_cfg(workflow_kind)
-    ws = _prepare_persist_ws(tmp_path, workflow_kind, "fresh_init", '{"fresh": true}\n')
+    ws = _prepare_persist_ws(tmp_path, workflow_kind, "fresh_init", '{"fresh": true}\n', complete_fresh=True)
     bare, seed_sha = _init_bare_state_repo(tmp_path / "repo", branch, initial_files=None)
     assert seed_sha == ""
     repo_url = bare.resolve().as_uri()
@@ -626,6 +637,163 @@ def test_persist_fresh_init_when_branch_genuinely_absent(tmp_path, workflow_kind
         ["git", "-C", str(bare), "show", f"{branch}:{state_rel}"], text=True
     )
     assert remote_content == '{"fresh": true}\n'
+    if workflow_kind == "daily":
+        for req in (
+            "trading_system/data/etf_gold_state.json",
+            "trading_system/data/etf_gold_orders.db",
+            "trading_system/data/bond_cash_state.json",
+            "trading_system/data/bond_cash_orders.db",
+            "trading_system/data/manager_state.json",
+            "trading_system/data/cro_state.json",
+        ):
+            chk = subprocess.run(["git", "-C", str(bare), "cat-file", "-e", f"{branch}:{req}"], capture_output=True)
+            assert chk.returncode == 0, f"Fresh state branch missing required artifact: {req}"
+
+
+@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
+def test_persist_fresh_init_rejects_incomplete_core_artifacts(tmp_path, workflow_kind):
+    persist_sec, branch, _, _ = _workflow_persist_cfg(workflow_kind)
+    ws = tmp_path / f"ws_incomplete_{workflow_kind}"
+    data = ws / "trading_system" / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    if workflow_kind == "daily":
+        # Only partial artifacts present; missing bond_cash/manager/cro
+        (data / "etf_gold_state.json").write_text('{"partial": true}\n', encoding="utf-8")
+        (data / "etf_gold_orders.db").write_bytes(b"sqlite-placeholder")
+    else:
+        # Only trades CSV present; missing core us_qc_long6_state.json
+        (data / "us_qc_long6_trades.csv").write_text("timestamp,session_date\n", encoding="utf-8")
+
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo_inc", branch, initial_files=None)
+    assert seed_sha == ""
+    res = _run_persist_script_with_env(persist_sec, ws, bare.resolve().as_uri(), "", tmp_path / "clone_inc")
+    assert res.returncode != 0, f"Expected incomplete fresh-init failure; stdout={res.stdout}"
+    ls_chk = subprocess.run(
+        ["git", "-C", str(bare), "rev-parse", "--verify", f"refs/heads/{branch}"], capture_output=True
+    )
+    assert ls_chk.returncode != 0, "Incomplete fresh init must not create remote state branch"
+
+
+@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
+def test_restore_fresh_init_clean_checkout_emits_empty_restored_sha(tmp_path, workflow_kind):
+    restore_sec = _daily_sections()[0] if workflow_kind == "daily" else _us_sections()[0]
+    branch = "state" if workflow_kind == "daily" else "state-shadow-us"
+    bare, _ = _init_bare_state_repo(tmp_path / "repo_empty", branch, initial_files=None)
+    ws = tmp_path / f"ws_clean_{workflow_kind}"
+    ws.mkdir()
+    res, bot_ran = _run_restore_chained_with_bot_sentinel(restore_sec, bare, branch, ws, tmp_path)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert bot_ran, "Bot execution should proceed on clean fresh-init checkout"
+    gh_out = (tmp_path / "github_output.txt").read_text(encoding="utf-8")
+    assert "restored_sha=" in gh_out
+    assert re.search(r"^restored_sha=$", gh_out, re.MULTILINE), f"Expected empty restored_sha, got: {gh_out!r}"
+
+
+@pytest.mark.parametrize(
+    "workflow_kind,stale_file",
+    [
+        ("daily", "trading_system/data/cro_state.json"),
+        ("daily", "trading_system/data/etf_gold_state.json"),
+        ("daily", "trading_system/data/etf_gold_orders.db"),
+        ("us", "trading_system/data/us_qc_long6_state.json"),
+        ("us", "trading_system/data/us_qc_long6_trades.csv"),
+    ],
+)
+def test_restore_fresh_init_refuses_stale_checkout_files(tmp_path, workflow_kind, stale_file):
+    restore_sec = _daily_sections()[0] if workflow_kind == "daily" else _us_sections()[0]
+    branch = "state" if workflow_kind == "daily" else "state-shadow-us"
+    bare, _ = _init_bare_state_repo(tmp_path / "repo_empty", branch, initial_files=None)
+    ws = tmp_path / f"ws_stale_{workflow_kind}"
+    stale_path = ws / stale_file
+    stale_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_path.write_text('{"stale_from_main": true}\n', encoding="utf-8")
+    res, bot_ran = _run_restore_chained_with_bot_sentinel(restore_sec, bare, branch, ws, tmp_path)
+    assert res.returncode != 0, f"Expected fresh-init refusal for stale file {stale_file}"
+    assert not bot_ran, f"Bot must NOT run when stale checkout file exists ({stale_file})"
+    assert "Refusing fresh initialization" in (res.stdout + res.stderr)
+    assert stale_path.is_file(), "Stale file must not be silently deleted"
+
+
+def test_workflows_parse_with_real_yaml_parser_and_preserve_on_key():
+    """
+    Validate both complete workflow files using PyYAML configured to avoid
+    YAML 1.1 coercion of GitHub Actions' `on` trigger key into boolean True.
+    """
+    parser_script = r"""
+import json, sys, yaml
+
+class GitHubActionsLoader(yaml.SafeLoader):
+    pass
+
+# YAML 1.1 resolves unquoted on/off/yes/no as bool; GitHub Actions uses `on:` as a string key.
+for first_ch, resolvers in list(GitHubActionsLoader.yaml_implicit_resolvers.items()):
+    GitHubActionsLoader.yaml_implicit_resolvers[first_ch] = [
+        (tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"
+    ]
+GitHubActionsLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    yaml.resolver.re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
+
+results = {}
+for path in sys.argv[1:]:
+    with open(path, "r", encoding="utf-8") as fh:
+        doc = yaml.load(fh, Loader=GitHubActionsLoader)
+    assert isinstance(doc, dict), f"{path}: root must be a mapping"
+    assert "on" in doc and True not in doc, f"{path}: `on` key was coerced to boolean True"
+    assert isinstance(doc["on"], dict), f"{path}: `on` must be a mapping"
+    assert isinstance(doc.get("concurrency"), dict), f"{path}: missing concurrency block"
+    assert isinstance(doc.get("jobs"), dict) and doc["jobs"], f"{path}: missing jobs"
+    job_name, job = next(iter(doc["jobs"].items()))
+    steps = job.get("steps")
+    assert isinstance(steps, list) and steps, f"{path}: job {job_name} has no steps"
+    restore_idx = next(i for i, s in enumerate(steps) if s.get("id") == "restore_state")
+    persist_idx = next(
+        i for i, s in enumerate(steps)
+        if "Persist" in str(s.get("name", ""))
+    )
+    assert restore_idx < persist_idx, f"{path}: restore_state must precede persist step"
+    for idx in range(restore_idx, persist_idx):
+        assert steps[idx].get("continue-on-error") is not True, (
+            f"{path}: step {idx} ({steps[idx].get('name')}) must not set continue-on-error: true"
+        )
+    persist_step = steps[persist_idx]
+    assert persist_step.get("continue-on-error") is not True, f"{path}: persist must not set continue-on-error: true"
+    assert "steps.restore_state.outcome == 'success'" in str(persist_step.get("if", "")), (
+        f"{path}: persist must guard on restore_state success"
+    )
+    assert persist_step.get("env", {}).get("RESTORED_SHA") == "${{ steps.restore_state.outputs.restored_sha }}", (
+        f"{path}: persist must bind RESTORED_SHA from restore_state output"
+    )
+    results[path] = {"job": job_name, "steps": len(steps), "pyyaml": yaml.__version__}
+print(json.dumps(results))
+"""
+    candidates = [sys.executable]
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found and found not in candidates:
+            candidates.append(found)
+
+    chosen = None
+    for exe in candidates:
+        probe = subprocess.run([exe, "-c", "import yaml"], capture_output=True)
+        if probe.returncode == 0:
+            chosen = exe
+            break
+    assert chosen is not None, (
+        "PyYAML is required for real workflow YAML validation but was not found in "
+        f"any candidate interpreter: {candidates}"
+    )
+
+    res = subprocess.run(
+        [chosen, "-c", parser_script, str(DAILY_WF), str(US_WF)],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"YAML validation failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+    parsed = json.loads(res.stdout)
+    assert str(DAILY_WF) in parsed and str(US_WF) in parsed
 
 
 @pytest.mark.parametrize("workflow_kind", ["daily", "us"])
@@ -698,23 +866,34 @@ def _run_restore_chained_with_bot_sentinel(restore_sec: str, bare: Path, branch:
     gh_out = tmp_path / "github_output.txt"
     sentinel = tmp_path / "BOT_EXECUTED"
     restore_script = _extract_run_block(restore_sec)
-    # Chain restore step directly with bot sentinel via `&&` (no continue-on-error)
-    chained = (
+    restore_file = tmp_path / "restore_step.sh"
+    restore_file.write_text(restore_script + "\n", encoding="utf-8", newline="\n")
+    # Execute restore step as its own bash process (matching GitHub Actions so `set -euo pipefail`
+    # stays active; `(...) && ...` in bash disables `-e` inside the left-hand subshell).
+    runner_file = tmp_path / "run_sequence.sh"
+    runner_file.write_text(
         f"cd '{ws.as_posix()}'\n"
-        f"(\n{restore_script}\n) && touch '{sentinel.as_posix()}'\n"
+        f"bash '{restore_file.as_posix()}' && touch '{sentinel.as_posix()}'\n",
+        encoding="utf-8",
+        newline="\n",
     )
     env = os.environ.copy()
     env["GITHUB_OUTPUT"] = gh_out.as_posix()
     env["PATH"] = f"{py_shim_dir}{os.pathsep}{py_dir}{os.pathsep}{env.get('PATH', '')}"
-    res = subprocess.run([bash, "-c", chained], cwd=str(ws), env=env, capture_output=True, text=True)
+    res = subprocess.run([bash, runner_file.as_posix()], cwd=str(ws), env=env, capture_output=True, text=True)
     return res, sentinel.exists()
 
 
 @pytest.mark.parametrize(
-    "failure_mode",
-    ["missing_required_state", "invalid_json", "corrupt_sqlite", "invalid_trades_csv"],
+    "failure_mode,expected_msg",
+    [
+        ("missing_required_state", "Required state file missing on origin/state"),
+        ("invalid_json", "Malformed JSON"),
+        ("corrupt_sqlite", "SQLite error"),
+        ("invalid_trades_csv", "missing required CSV columns"),
+    ],
 )
-def test_daily_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
+def test_daily_restore_failure_blocks_bot_execution(tmp_path, failure_mode, expected_msg):
     restore_sec, between_sec, _ = _daily_sections()
     assert "continue-on-error" not in restore_sec
     assert "continue-on-error" not in between_sec
@@ -746,6 +925,9 @@ def test_daily_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
     ws.mkdir()
     res, bot_ran = _run_restore_chained_with_bot_sentinel(restore_sec, bare, "state", ws, tmp_path)
     assert res.returncode != 0, f"Expected restore failure for {failure_mode}"
+    assert expected_msg in (res.stdout + res.stderr), (
+        f"Expected {expected_msg!r} for {failure_mode}, got stdout={res.stdout!r}, stderr={res.stderr!r}"
+    )
     assert not bot_ran, f"Bot must NOT execute after restore failure ({failure_mode})"
 
 

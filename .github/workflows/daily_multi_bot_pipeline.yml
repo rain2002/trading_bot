@@ -317,8 +317,26 @@ jobs:
           PY
             echo "State restoration step complete."
           elif [ "$ls_rc" -eq 2 ]; then
+            for f in \
+              trading_system/data/etf_gold_state.json \
+              trading_system/data/etf_gold_orders.db \
+              trading_system/data/etf_gold_trades.csv \
+              trading_system/data/etf_gold_equity_log.csv \
+              trading_system/data/bond_cash_state.json \
+              trading_system/data/bond_cash_orders.db \
+              trading_system/data/bond_cash_trades.csv \
+              trading_system/data/bond_cash_equity_log.csv \
+              trading_system/data/manager_state.json \
+              trading_system/data/manager_equity_log.csv \
+              trading_system/data/cro_state.json \
+              trading_system/data/unitized_nav_ledger.json; do
+              if [ -e "$f" ]; then
+                echo "FATAL: Refusing fresh initialization because pre-existing state artifact was found in checkout: $f"
+                exit 1
+              fi
+            done
             echo "restored_sha=" >> "$GITHUB_OUTPUT"
-            echo "Confirmed origin/state branch does not exist; initializing fresh incubation state."
+            echo "Confirmed origin/state branch does not exist and checkout has no stale state files; initializing fresh incubation state."
           else
             echo "FATAL: git ls-remote failed with exit code $ls_rc"
             exit 1
@@ -500,6 +518,22 @@ jobs:
           if [ "$STAGED_ANY" -eq 0 ]; then
             echo "ERROR: No state artifacts found to persist."
             exit 1
+          fi
+
+          # When creating a brand-new state branch, require complete core initial state artifacts
+          if [ -z "${RESTORED_SHA}" ]; then
+            for req in \
+              trading_system/data/etf_gold_state.json \
+              trading_system/data/etf_gold_orders.db \
+              trading_system/data/bond_cash_state.json \
+              trading_system/data/bond_cash_orders.db \
+              trading_system/data/manager_state.json \
+              trading_system/data/cro_state.json; do
+              if [ ! -f "$req" ]; then
+                echo "FATAL: Fresh state branch initialization incomplete; missing required artifact: $req"
+                exit 1
+              fi
+            done
           fi
 
           # Verify SQLite order journals are tracked whenever their bot state exists

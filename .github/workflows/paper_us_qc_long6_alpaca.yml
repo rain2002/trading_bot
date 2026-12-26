@@ -47,8 +47,17 @@ jobs:
           mkdir -p trading_system/data
           git ls-remote --exit-code --heads origin state-shadow-us >/dev/null && RC=0 || RC=$?
           if [ "$RC" -eq 2 ]; then
+            for f in \
+              trading_system/data/us_qc_long6_state.json \
+              trading_system/data/us_qc_long6_trades.csv \
+              trading_system/data/us_qc_long6_equity_log.csv; do
+              if [ -e "$f" ]; then
+                echo "::error::Refusing fresh initialization because pre-existing US state artifact was found in checkout: $f"
+                exit 1
+              fi
+            done
             echo "restored_sha=" >> "$GITHUB_OUTPUT"
-            echo "Confirmed state-shadow-us branch does not exist on origin; initializing fresh state."
+            echo "Confirmed state-shadow-us branch does not exist on origin and checkout has no stale state files; initializing fresh state."
           elif [ "$RC" -ne 0 ]; then
             echo "::error::Failed to query origin for state-shadow-us (git ls-remote exit $RC). Refusing to run with fresh state."
             exit 1
@@ -182,6 +191,10 @@ jobs:
               cp "${{ github.workspace }}/trading_system/data/$f" "trading_system/data/$f"
             fi
           done
+          if [ -z "${RESTORED_SHA}" ] && [ ! -f "trading_system/data/us_qc_long6_state.json" ]; then
+            echo "::error::Fresh state-shadow-us initialization incomplete; missing required us_qc_long6_state.json"
+            exit 1
+          fi
           git add trading_system/data/
           if ! git diff --cached --quiet; then
             git commit -m "chore(us-qc-long6): persist daily Alpaca paper state [skip ci]"
