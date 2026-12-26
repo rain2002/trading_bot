@@ -182,13 +182,13 @@ def test_invalid_or_ambiguous_corporate_action_dates_and_values_fail_closed():
     # 1. NaT index entry fails closed
     df_nat = _make_df([d0, pd.NaT], [100.0, 100.0], splits=[0.0, 2.0])
     bt, _ = _build_hold_backtester({"SYM_A": df_nat}, initial_positions={"SYM_A": 1.0})
-    with pytest.raises(ValueError, match="FAIL_CLOSED: Invalid SYM_A index timestamp"):
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SYM_A index contains missing/NaT timestamps"):
         bt.run(["SYM_A"], d0, d1, experiment_id="EXP-NAT")
 
     # 2. Unparseable string index entry fails closed
     df_bad_idx = _make_df(["not-a-date"], [100.0], dividends=[1.0])
     bt, _ = _build_hold_backtester({"SYM_A": df_bad_idx}, initial_positions={"SYM_A": 1.0})
-    with pytest.raises(ValueError, match="FAIL_CLOSED: Invalid SYM_A index timestamp"):
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SYM_A index must be a pandas DatetimeIndex"):
         bt.run(["SYM_A"], d0, d1, experiment_id="EXP-BAD-IDX")
 
     # 3. Conflicting duplicate split values on the exact same timestamp fail closed
@@ -235,3 +235,79 @@ def test_source_dataframes_are_not_mutated():
 
     pd.testing.assert_frame_equal(df_a, df_a_before)
     pd.testing.assert_frame_equal(df_b, df_b_before)
+
+
+def test_numeric_and_boolean_timestamps_and_indexes_fail_closed():
+    from trading_system.app.backtesting.multi_asset_engine import _normalize_event_date
+
+    d0 = pd.Timestamp("2026-12-01", tz="UTC")
+    d1 = pd.Timestamp("2026-12-02", tz="UTC")
+
+    # Direct helper rejects coerced primitives
+    for bad_ts in [0, 123456789, 1.5, True, False, None, pd.NaT, "2026-12-01"]:
+        with pytest.raises(ValueError, match="FAIL_CLOSED: Invalid"):
+            _normalize_event_date(bad_ts, label="unit")
+
+    # Numeric integer index fails closed without modifying portfolio
+    df_int = _make_df([1700000000, 1700086400], [100.0, 50.0], splits=[0.0, 2.0])
+    bt, portfolio = _build_hold_backtester({"SYM_A": df_int}, initial_cash=500.0, initial_positions={"SYM_A": 5.0})
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SYM_A index must be a pandas DatetimeIndex"):
+        bt.run(["SYM_A"], d0, d1, experiment_id="EXP-INT-IDX")
+    assert portfolio.positions["SYM_A"] == pytest.approx(5.0)
+    assert portfolio.cash == pytest.approx(500.0)
+
+    # Numeric float index fails closed
+    df_float = _make_df([100.5, 101.5], [100.0, 100.0], dividends=[0.0, 2.0])
+    bt, portfolio = _build_hold_backtester({"SYM_A": df_float}, initial_cash=500.0, initial_positions={"SYM_A": 5.0})
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SYM_A index must be a pandas DatetimeIndex"):
+        bt.run(["SYM_A"], d0, d1, experiment_id="EXP-FLOAT-IDX")
+    assert portfolio.positions["SYM_A"] == pytest.approx(5.0)
+    assert portfolio.cash == pytest.approx(500.0)
+
+    # Boolean index fails closed
+    df_bool = _make_df([True, False], [100.0, 100.0], splits=[2.0, 0.0])
+    bt, portfolio = _build_hold_backtester({"SYM_A": df_bool}, initial_cash=500.0, initial_positions={"SYM_A": 5.0})
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SYM_A index must be a pandas DatetimeIndex"):
+        bt.run(["SYM_A"], d0, d1, experiment_id="EXP-BOOL-IDX")
+    assert portfolio.positions["SYM_A"] == pytest.approx(5.0)
+    assert portfolio.cash == pytest.approx(500.0)
+
+
+def test_mixed_and_inconsistent_timezones_fail_closed():
+    d0_utc = pd.Timestamp("2026-12-01", tz="UTC")
+    d1_utc = pd.Timestamp("2026-12-02", tz="UTC")
+    d0_naive = pd.Timestamp("2026-12-01")
+    d1_naive = pd.Timestamp("2026-12-02")
+    d0_ny = pd.Timestamp("2026-12-01", tz="America/New_York")
+    d1_ny = pd.Timestamp("2026-12-02", tz="America/New_York")
+
+    # 1. Mixed tz-aware and tz-naive within a single symbol index
+    df_mixed = _make_df([d0_utc, d1_naive], [100.0, 50.0], splits=[0.0, 2.0])
+    bt, portfolio = _build_hold_backtester({"SYM_A": df_mixed}, initial_cash=100.0, initial_positions={"SYM_A": 4.0})
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SYM_A index must be a pandas DatetimeIndex"):
+        bt.run(["SYM_A"], d0_utc, d1_utc, experiment_id="EXP-MIXED-TZ")
+    assert portfolio.positions["SYM_A"] == pytest.approx(4.0)
+    assert portfolio.cash == pytest.approx(100.0)
+
+    # 2. Aware (UTC) vs naive across symbols
+    df_a_utc = _make_df([d0_utc, d1_utc], [100.0, 100.0], dividends=[0.0, 1.0])
+    df_b_naive = _make_df([d0_naive, d1_naive], [50.0, 50.0])
+    bt, portfolio = _build_hold_backtester(
+        {"SYM_A": df_a_utc, "SYM_B": df_b_naive},
+        initial_cash=100.0,
+        initial_positions={"SYM_A": 4.0},
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED: Inconsistent timezone convention across symbol indexes"):
+        bt.run(["SYM_A", "SYM_B"], d0_utc, d1_utc, experiment_id="EXP-AWARE-VS-NAIVE")
+    assert portfolio.cash == pytest.approx(100.0)
+
+    # 3. Different tz-aware zones across symbols (UTC vs America/New_York)
+    df_b_ny = _make_df([d0_ny, d1_ny], [50.0, 50.0])
+    bt, portfolio = _build_hold_backtester(
+        {"SYM_A": df_a_utc, "SYM_B": df_b_ny},
+        initial_cash=100.0,
+        initial_positions={"SYM_A": 4.0},
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED: Inconsistent timezone convention across symbol indexes"):
+        bt.run(["SYM_A", "SYM_B"], d0_utc, d1_utc, experiment_id="EXP-UTC-VS-NY")
+    assert portfolio.cash == pytest.approx(100.0)

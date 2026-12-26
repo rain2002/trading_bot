@@ -12,15 +12,26 @@ logger = get_logger("MultiAssetBacktester")
 
 
 def _normalize_event_date(ts: object, *, label: str):
+    if isinstance(ts, (bool, int, float)) or not isinstance(ts, (pd.Timestamp, datetime)):
+        raise ValueError(
+            f"FAIL_CLOSED: Invalid {label} timestamp type ({type(ts).__name__}): {ts!r}"
+        )
     if pd.isna(ts):
         raise ValueError(f"FAIL_CLOSED: Invalid {label} timestamp: {ts!r}")
-    try:
-        parsed = pd.Timestamp(ts)
-    except Exception as exc:
-        raise ValueError(f"FAIL_CLOSED: Invalid {label} timestamp: {ts!r}") from exc
-    if pd.isna(parsed):
-        raise ValueError(f"FAIL_CLOSED: Invalid {label} timestamp: {ts!r}")
-    return parsed.date()
+    return pd.Timestamp(ts).date()
+
+
+def _validate_symbol_datetime_index(sym: str, df: pd.DataFrame) -> tuple:
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise ValueError(
+            f"FAIL_CLOSED: {sym} index must be a pandas DatetimeIndex (got {type(df.index).__name__})"
+        )
+    if df.index.isna().any():
+        raise ValueError(f"FAIL_CLOSED: {sym} index contains missing/NaT timestamps")
+    tz = df.index.tz
+    if tz is None:
+        return ("naive", None)
+    return ("aware", str(tz))
 
 
 def _extract_event_action_value(
@@ -79,9 +90,18 @@ class MultiAssetBacktester:
         # 1. Fetch data for all symbols in the universe
         universe_data = {}
         all_dates = set()
+        expected_tz_spec = None
         for sym in symbols:
             df = self.data_provider.fetch_historical_data(sym, start_date, end_date)
             if not df.empty:
+                tz_spec = _validate_symbol_datetime_index(sym, df)
+                if expected_tz_spec is None:
+                    expected_tz_spec = tz_spec
+                elif tz_spec != expected_tz_spec:
+                    raise ValueError(
+                        f"FAIL_CLOSED: Inconsistent timezone convention across symbol indexes: "
+                        f"expected {expected_tz_spec!r}, got {tz_spec!r} for {sym}"
+                    )
                 for ts in df.index.tolist():
                     _normalize_event_date(ts, label=f"{sym} index")
                 universe_data[sym] = df
