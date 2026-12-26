@@ -41,16 +41,77 @@ jobs:
           pip install yfinance pandas numpy requests python-dotenv pydantic pydantic-settings
 
       - name: "Restore US QC_US_LONG6 State from state-shadow-us Branch"
+        id: restore_state
         run: |
+          set -euo pipefail
           mkdir -p trading_system/data
-          git fetch origin +refs/heads/state-shadow-us:refs/remotes/origin/state-shadow-us 2>/dev/null || true
-          if git show-ref --verify --quiet refs/remotes/origin/state-shadow-us; then
+          git ls-remote --exit-code --heads origin state-shadow-us >/dev/null && RC=0 || RC=$?
+          if [ "$RC" -eq 2 ]; then
+            echo "Confirmed state-shadow-us branch does not exist on origin; initializing fresh state."
+          elif [ "$RC" -ne 0 ]; then
+            echo "::error::Failed to query origin for state-shadow-us (git ls-remote exit $RC). Refusing to run with fresh state."
+            exit 1
+          else
+            git fetch origin +refs/heads/state-shadow-us:refs/remotes/origin/state-shadow-us
+            git show-ref --verify --quiet refs/remotes/origin/state-shadow-us
             for f in \
               trading_system/data/us_qc_long6_state.json \
-              trading_system/data/us_qc_long6_trades.csv \
-              trading_system/data/us_qc_long6_equity_log.csv; do
-              git checkout origin/state-shadow-us -- "$f" 2>/dev/null && echo "  Restored $f" || echo "  $f initializing fresh"
+              trading_system/data/us_qc_long6_trades.csv; do
+              if ! git cat-file -e "origin/state-shadow-us:$f" 2>/dev/null; then
+                echo "::error::Required state file missing on state-shadow-us: $f"
+                exit 1
+              fi
+              git checkout origin/state-shadow-us -- "$f"
+              echo "  Restored required $f"
             done
+            for f in trading_system/data/us_qc_long6_equity_log.csv; do
+              if git cat-file -e "origin/state-shadow-us:$f" 2>/dev/null; then
+                git checkout origin/state-shadow-us -- "$f"
+                echo "  Restored optional $f"
+              else
+                echo "  Optional $f absent on state-shadow-us; will be created when needed."
+              fi
+            done
+            python - <<'PY'
+          import json, math, os, re, sys
+          path = "trading_system/data/us_qc_long6_state.json"
+          if not os.path.isfile(path) or os.path.getsize(path) == 0:
+              sys.exit(f"Fail-Closed: Core state file missing or empty: {path}")
+          try:
+              with open(path, "r", encoding="utf-8") as fh:
+                  st = json.load(fh)
+          except Exception as exc:
+              sys.exit(f"Fail-Closed: Malformed core state JSON ({path}): {exc}")
+          if not isinstance(st, dict):
+              sys.exit(f"Fail-Closed: Core state JSON must be an object (got {type(st).__name__}).")
+          required_keys = {"strategy_id", "last_rebal_ym", "risk_off", "rebal_pending", "hwm"}
+          missing = sorted(required_keys - set(st.keys()))
+          if missing:
+              sys.exit(f"Fail-Closed: Core state JSON missing required keys: {missing}")
+          if st.get("strategy_id") != "QC_US_LONG6_ALPACA_PAPER":
+              sys.exit(f"Fail-Closed: Unexpected strategy_id: {st.get('strategy_id')!r}")
+          if not isinstance(st.get("risk_off"), bool):
+              sys.exit(f"Fail-Closed: risk_off must be bool (got {st.get('risk_off')!r})")
+          if not isinstance(st.get("rebal_pending"), bool):
+              sys.exit(f"Fail-Closed: rebal_pending must be bool (got {st.get('rebal_pending')!r})")
+          hwm = st.get("hwm")
+          if isinstance(hwm, bool) or not isinstance(hwm, (int, float)) or not math.isfinite(float(hwm)) or float(hwm) < 0.0:
+              sys.exit(f"Fail-Closed: hwm must be a finite non-negative number (got {hwm!r})")
+          ym = st.get("last_rebal_ym")
+          if ym is not None and (not isinstance(ym, str) or not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym)):
+              sys.exit(f"Fail-Closed: last_rebal_ym must be None or YYYY-MM (got {ym!r})")
+          if "schema_version" in st:
+              ver = st["schema_version"]
+              if isinstance(ver, bool) or not isinstance(ver, int) or ver != 2:
+                  sys.exit(f"Fail-Closed: Incompatible schema_version: {ver!r}")
+          if "migration_status" in st:
+              ms = st["migration_status"]
+              if ms == "PENDING_MANUAL_REVIEW":
+                  sys.exit("Fail-Closed: State is PENDING_MANUAL_REVIEW; explicit human-authorized recovery required.")
+              if ms not in ("NOT_REQUIRED", "MIGRATED"):
+                  sys.exit(f"Fail-Closed: Invalid migration_status: {ms!r}")
+          print("Core state validation passed.")
+          PY
           fi
 
       - name: "Run QC_US_LONG6 Alpaca Paper Cycle"
@@ -68,18 +129,27 @@ jobs:
           python trading_system/scripts/run_us_qc_long6_alpaca.py $ARGS
 
       - name: "Persist State to state-shadow-us Branch"
-        if: always()
+        if: always() && steps.restore_state.outcome == 'success'
         run: |
+          set -euo pipefail
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          mkdir -p /tmp/us_state_repo
-          if git clone --depth 1 --branch state-shadow-us https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git /tmp/us_state_repo 2>/dev/null; then
-            echo "Cloned existing state-shadow-us branch."
-          else
+          REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          rm -rf /tmp/us_state_repo
+          git ls-remote --exit-code --heads "$REPO_URL" state-shadow-us >/dev/null && RC=0 || RC=$?
+          if [ "$RC" -eq 2 ]; then
+            echo "Confirmed state-shadow-us branch does not exist on remote; initializing fresh state branch."
+            mkdir -p /tmp/us_state_repo
             cd /tmp/us_state_repo
             git init
             git checkout -b state-shadow-us
-            git remote add origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+            git remote add origin "$REPO_URL"
+          elif [ "$RC" -ne 0 ]; then
+            echo "::error::Failed to query remote for state-shadow-us (git ls-remote exit $RC). Refusing to initialize replacement state repo."
+            exit 1
+          else
+            git clone --depth 1 --branch state-shadow-us "$REPO_URL" /tmp/us_state_repo
+            echo "Cloned existing state-shadow-us branch."
           fi
           cd /tmp/us_state_repo
           mkdir -p trading_system/data
@@ -91,6 +161,7 @@ jobs:
           git add trading_system/data/
           if ! git diff --cached --quiet; then
             git commit -m "chore(us-qc-long6): persist daily Alpaca paper state [skip ci]"
+            # Fast-forward push only; rejects non-fast-forward / conflicting updates.
             git push origin state-shadow-us
           else
             echo "No state changes to commit."
