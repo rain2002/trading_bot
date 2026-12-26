@@ -2775,3 +2775,193 @@ def test_cli_cannot_bypass_fundamentals_gate(monkeypatch):
         mod.main()
     assert exc.value.code == 2
 
+
+def test_empty_fresh_rankings_after_passing_fundamentals_clear_stale_and_block(tmp_path, monkeypatch):
+    """
+    Seed old rankings, pass the >=20 valid fundamentals gate, but make ALL records
+    fail strategy eligibility (e.g. mcap <= 10B, high debt/equity). Old rankings
+    MUST be cleared, zero orders submitted, rebal_pending kept True, and last_rebal_ym
+    NOT updated to the current month.
+    """
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    stale_state = {
+        "schema_version": 2,
+        "migration_status": "NOT_REQUIRED",
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-11",
+        "last_session_date": "2026-11-30",
+        "risk_off": False,
+        "rebal_pending": False,
+        "active_rebalance_id": "2026-11-MOM",
+        "order_intents": {},
+        "rebalance_baseline_id": "2026-11-MOM",
+        "rebalance_baseline_positions": {},
+        "mom_ranked": tickers[:10],
+        "lowvol_ranked": tickers[:10],
+        "fundamentals_ym": "2026-11",
+        "fundamentals_cache": {},
+        "hwm": 100_000.0,
+    }
+    mod._save_state(stale_state)
+
+    # 25 valid finite records that all FAIL strategy eligibility (mcap=1B < 10B, de=5.0)
+    ineligible_25 = {
+        sym: {"roe": -0.10, "gm": 0.05, "de": 5.0, "mcap": 1_000_000_000.0}
+        for sym in tickers
+    }
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: ineligible_25)
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="EMPTY_FRESH_RANKING"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+    st = mod._load_state()
+    assert st["mom_ranked"] == []
+    assert st["lowvol_ranked"] == []
+    assert st["rebal_pending"] is True
+    assert st["last_rebal_ym"] == "2026-11"
+    assert st["last_ranking_gate_failure"]["mode"] == "MOM"
+
+
+def test_empty_fresh_risk_on_mom_ranking_restart_and_recovery(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    mod._save_state({
+        "schema_version": 2,
+        "migration_status": "NOT_REQUIRED",
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-11",
+        "last_session_date": "2026-11-30",
+        "risk_off": False,
+        "rebal_pending": False,
+        "active_rebalance_id": "2026-11-MOM",
+        "order_intents": {},
+        "rebalance_baseline_id": "2026-11-MOM",
+        "rebalance_baseline_positions": {},
+        "mom_ranked": tickers[:10],
+        "lowvol_ranked": tickers[:10],
+        "fundamentals_ym": "2026-12",
+        "fundamentals_cache": _make_valid_fundamentals(tickers, 25),
+        "hwm": 100_000.0,
+    })
+
+    real_rank = mod.compute_qc_long6_rankings
+
+    def _empty_mom(c, v, quality_meta=None):
+        if quality_meta is None:
+            return real_rank(c, v, quality_meta=None)
+        return [], tickers[:5], tickers
+
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: _make_valid_fundamentals(tickers, 25))
+    monkeypatch.setattr(mod, "compute_qc_long6_rankings", _empty_mom)
+
+    b1 = _MockBroker()
+    e1 = _MockExecutor(b1)
+    with pytest.raises(RuntimeError, match="EMPTY_FRESH_RANKING.*MOM"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=b1, executor=e1,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert e1.submitted == []
+    st1 = mod._load_state()
+    assert st1["mom_ranked"] == []
+    assert st1["rebal_pending"] is True
+    assert st1["last_rebal_ym"] == "2026-11"
+    assert st1["last_ranking_gate_failure"]["mode"] == "MOM"
+
+    # Restart while still returning empty MOM -> stays blocked with zero orders
+    b2 = _MockBroker()
+    e2 = _MockExecutor(b2)
+    with pytest.raises(RuntimeError, match="EMPTY_FRESH_RANKING.*MOM"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=b2, executor=e2,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 26, 17, 0, 0, tzinfo=timezone.utc),
+        )
+    assert e2.submitted == []
+
+    # Subsequent valid fresh ranking recovers normally
+    monkeypatch.setattr(mod, "compute_qc_long6_rankings", real_rank)
+    b3 = _MockBroker()
+    e3 = _MockExecutor(b3)
+    res = mod.run_cycle(
+        skip_fundamentals=False, broker=b3, executor=e3,
+        closes_override=closes, vols_override=vols, universe_override=tickers,
+        now_utc_override=datetime(2026, 12, 26, 18, 0, 0, tzinfo=timezone.utc),
+    )
+    st3 = mod._load_state()
+    assert st3["last_ranking_gate_failure"] is None
+    assert st3["last_rebal_ym"] == "2026-12"
+    assert res["status"] == "EXECUTED"
+    assert e3.submitted
+
+
+def test_empty_fresh_risk_off_lowvol_ranking_never_falls_back_to_mom(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(n_tickers=25)
+    # Force SPY regime into RISK_OFF
+    closes = closes.copy()
+    closes["SPY"] = closes["SPY"].copy()
+    closes.iloc[-15:, closes.columns.get_loc("SPY")] = 200.0
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+
+    mod._save_state({
+        "schema_version": 2,
+        "migration_status": "NOT_REQUIRED",
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-11",
+        "last_session_date": "2026-11-30",
+        "risk_off": True,
+        "rebal_pending": False,
+        "active_rebalance_id": "2026-11-LV",
+        "order_intents": {},
+        "rebalance_baseline_id": "2026-11-LV",
+        "rebalance_baseline_positions": {},
+        "mom_ranked": tickers[:10],
+        "lowvol_ranked": tickers[:10],
+        "fundamentals_ym": "2026-12",
+        "fundamentals_cache": _make_valid_fundamentals(tickers, 25),
+        "hwm": 100_000.0,
+    })
+
+    real_rank = mod.compute_qc_long6_rankings
+
+    def _empty_lv(c, v, quality_meta=None):
+        if quality_meta is None:
+            return real_rank(c, v, quality_meta=None)
+        return tickers[:10], [], tickers  # MOM non-empty, LOWVOL empty!
+
+    monkeypatch.setattr(mod, "fetch_yfinance_quality", lambda cands, cached: _make_valid_fundamentals(tickers, 25))
+    monkeypatch.setattr(mod, "compute_qc_long6_rankings", _empty_lv)
+
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="EMPTY_FRESH_RANKING.*LOWVOL"):
+        mod.run_cycle(
+            skip_fundamentals=False, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+    st = mod._load_state()
+    assert st["lowvol_ranked"] == []
+    assert st["rebal_pending"] is True
+    assert st["last_rebal_ym"] == "2026-11"
+    assert st["last_ranking_gate_failure"]["mode"] == "LOWVOL"
+

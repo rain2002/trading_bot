@@ -1057,7 +1057,13 @@ def run_cycle(
         state["rebal_pending"] = True
         state["active_rebalance_id"] = f"{cur_ym}-{'LV' if new_risk_off else 'MOM'}-flip-{session_date}"
 
-    if state.get("last_rebal_ym") != cur_ym or not state.get("mom_ranked") or state.get("last_fundamentals_gate_failure"):
+    need_refresh = (
+        state.get("last_rebal_ym") != cur_ym
+        or not (state.get("lowvol_ranked") if state.get("risk_off") else state.get("mom_ranked"))
+        or bool(state.get("last_fundamentals_gate_failure"))
+        or bool(state.get("last_ranking_gate_failure"))
+    )
+    if need_refresh:
         # Pre-rank price momentum/low-vol without fundamentals first to bound Yahoo .info queries
         pre_mom, pre_lv, _ = compute_qc_long6_rankings(closes, vols, quality_meta=None)
         if skip_fundamentals:
@@ -1103,10 +1109,26 @@ def run_cycle(
             quality_meta = valid_meta
 
         mom_ranked, lowvol_ranked, _ = compute_qc_long6_rankings(closes, vols, quality_meta=quality_meta)
-        if mom_ranked:
-            state["mom_ranked"] = mom_ranked
-        if lowvol_ranked:
-            state["lowvol_ranked"] = lowvol_ranked
+        # Never retain stale rankings when fresh ranking computation returns an empty result.
+        state["mom_ranked"] = list(mom_ranked)
+        state["lowvol_ranked"] = list(lowvol_ranked)
+        active_mode = "LOWVOL" if state.get("risk_off") else "MOM"
+        active_fresh_ranked = state["lowvol_ranked"] if state.get("risk_off") else state["mom_ranked"]
+        if not active_fresh_ranked:
+            reason = f"EMPTY_FRESH_RANKING: active regime {active_mode} produced 0 eligible symbols"
+            state["last_ranking_gate_failure"] = {
+                "timestamp": now_utc.isoformat(),
+                "session_date": session_date,
+                "mode": active_mode,
+                "mom_count": len(state["mom_ranked"]),
+                "lowvol_count": len(state["lowvol_ranked"]),
+                "reason": reason,
+            }
+            state["rebal_pending"] = True
+            if not dry_run:
+                _save_state(state)
+            raise RuntimeError(f"Fail-Closed: {reason}. Order planning and submission blocked.")
+        state["last_ranking_gate_failure"] = None
         state["last_rebal_ym"] = cur_ym
         state["rebal_pending"] = True
         state["active_rebalance_id"] = f"{cur_ym}-{'LV' if state.get('risk_off') else 'MOM'}"
@@ -1126,7 +1148,22 @@ def run_cycle(
     if connected and not dry_run:
         _save_state(state)
 
-    ranked = state["lowvol_ranked"] if (state.get("risk_off") and state.get("lowvol_ranked")) else state["mom_ranked"]
+    # Strict regime selection: NEVER substitute mom_ranked for missing lowvol_ranked.
+    ranked = state["lowvol_ranked"] if state.get("risk_off") else state["mom_ranked"]
+    if not ranked:
+        reason = f"EMPTY_ACTIVE_RANKING: active regime {mode} has no valid ranking"
+        state["last_ranking_gate_failure"] = {
+            "timestamp": now_utc.isoformat(),
+            "session_date": session_date,
+            "mode": mode,
+            "mom_count": len(state.get("mom_ranked") or []),
+            "lowvol_count": len(state.get("lowvol_ranked") or []),
+            "reason": reason,
+        }
+        state["rebal_pending"] = True
+        if not dry_run:
+            _save_state(state)
+        raise RuntimeError(f"Fail-Closed: {reason}. Order planning and submission blocked.")
     held = [s for s, q in effective_positions.items() if q > 0 and s != "SPY"]
     selected = select_with_buffer(ranked, held)
     if selected and not held:
