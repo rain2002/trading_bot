@@ -434,6 +434,222 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
+          echo "Validating generated India state artifacts before persistence..."
+          python - <<'PY'
+          import csv, json, math, sqlite3, sys
+          from pathlib import Path
+
+          DATA = Path("trading_system/data")
+
+          def fail(msg):
+              sys.exit(f"FATAL PRE-PERSIST VALIDATION: {msg}")
+
+          def is_finite_num(val, allow_negative=True, allow_zero=True):
+              if isinstance(val, bool) or not isinstance(val, (int, float)):
+                  return False
+              f = float(val)
+              if not math.isfinite(f):
+                  return False
+              if not allow_negative and f < 0.0:
+                  return False
+              if not allow_zero and f == 0.0:
+                  return False
+              return True
+
+          def load_json_obj(name):
+              path = DATA / name
+              if not path.is_file() or path.stat().st_size == 0:
+                  fail(f"Missing or empty JSON state file: {path}")
+              try:
+                  obj = json.loads(path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  fail(f"Malformed JSON in {path}: {exc}")
+              if not isinstance(obj, dict):
+                  fail(f"JSON root must be an object in {path} (got {type(obj).__name__})")
+              return obj
+
+          def check_bot_state(name, expected_bot_name):
+              obj = load_json_obj(name)
+              if obj.get("bot_name") != expected_bot_name:
+                  fail(f"{name}: unexpected bot_name={obj.get('bot_name')!r} (expected {expected_bot_name!r})")
+              for k in ("initial_capital", "cash", "nav", "hwm"):
+                  if k not in obj or not is_finite_num(obj[k], allow_negative=False):
+                      fail(f"{name}: {k} must be a finite non-negative number (got {obj.get(k)!r})")
+              if not isinstance(obj.get("positions"), dict):
+                  fail(f"{name}: positions must be a dict")
+              for sym, pos in obj["positions"].items():
+                  if not isinstance(sym, str) or not sym.strip() or not isinstance(pos, dict):
+                      fail(f"{name}: invalid position entry for {sym!r}")
+                  if "shares" not in pos or not is_finite_num(pos["shares"], allow_negative=False):
+                      fail(f"{name}: position {sym} has invalid shares={pos.get('shares')!r}")
+              if not isinstance(obj.get("status"), str) or not obj["status"].strip():
+                  fail(f"{name}: status must be a non-empty string")
+              if "days_incubated" in obj:
+                  di = obj["days_incubated"]
+                  if isinstance(di, bool) or not isinstance(di, int) or di < 0:
+                      fail(f"{name}: days_incubated must be a non-negative int (got {di!r})")
+              for lk in ("applied_fill_ids", "applied_cash_event_ids"):
+                  if lk in obj and not isinstance(obj[lk], list):
+                      fail(f"{name}: {lk} must be a list")
+              if "applied_order_fills" in obj and not isinstance(obj["applied_order_fills"], dict):
+                  fail(f"{name}: applied_order_fills must be a dict")
+
+          check_bot_state("etf_gold_state.json", "ETF_AND_GOLD_BOT")
+          check_bot_state("bond_cash_state.json", "BOND_AND_CASH_BOT")
+
+          mgr = load_json_obj("manager_state.json")
+          if mgr.get("manager_name") != "CENTRAL_PORTFOLIO_MANAGER":
+              fail(f"manager_state.json: unexpected manager_name={mgr.get('manager_name')!r}")
+          if mgr.get("mode") != "PAPER":
+              fail(f"manager_state.json: mode must be 'PAPER' (got {mgr.get('mode')!r})")
+          for k in ("unitized_nav", "hwm_unit_nav"):
+              if k not in mgr or not is_finite_num(mgr[k], allow_negative=False, allow_zero=False):
+                  fail(f"manager_state.json: {k} must be finite and > 0 (got {mgr.get(k)!r})")
+          if "combined_fund_nav" not in mgr or not is_finite_num(mgr["combined_fund_nav"], allow_negative=False):
+              fail(f"manager_state.json: combined_fund_nav must be finite and >= 0 (got {mgr.get('combined_fund_nav')!r})")
+          if not isinstance(mgr.get("is_halted"), bool):
+              fail(f"manager_state.json: is_halted must be bool (got {mgr.get('is_halted')!r})")
+          if not isinstance(mgr.get("sleeves"), dict):
+              fail("manager_state.json: sleeves must be a dict")
+          if "kill_switch_active" in mgr and not isinstance(mgr["kill_switch_active"], bool):
+              fail("manager_state.json: kill_switch_active must be bool")
+          if "cro_status" in mgr and not isinstance(mgr["cro_status"], dict):
+              fail("manager_state.json: cro_status must be a dict")
+
+          cro = load_json_obj("cro_state.json")
+          for k in ("high_water_mark", "start_of_day_nav"):
+              if k not in cro or not is_finite_num(cro[k], allow_negative=False):
+                  fail(f"cro_state.json: {k} must be finite and >= 0 (got {cro.get(k)!r})")
+          if "last_calendar_day" not in cro or (cro["last_calendar_day"] is not None and not isinstance(cro["last_calendar_day"], str)):
+              fail("cro_state.json: last_calendar_day must be str or None")
+          if not isinstance(cro.get("last_boss_ping"), str) or not cro["last_boss_ping"].strip():
+              fail("cro_state.json: last_boss_ping must be a non-empty str")
+          if not isinstance(cro.get("emergency_halt_active"), bool):
+              fail("cro_state.json: emergency_halt_active must be bool")
+          if "kill_switch_drill_verified" in cro and not isinstance(cro["kill_switch_drill_verified"], bool):
+              fail("cro_state.json: kill_switch_drill_verified must be bool")
+
+          REQUIRED_DB_SCHEMA = {
+              "paper_orders": {
+                  "order_id",
+                  "request_fingerprint",
+                  "symbol",
+                  "requested_quantity",
+                  "cumulative_filled_quantity",
+                  "remaining_quantity",
+                  "avg_fill_price",
+                  "total_fees",
+                  "status",
+              },
+              "paper_fills": {
+                  "fill_id",
+                  "order_id",
+                  "symbol",
+                  "fill_qty",
+                  "fill_price",
+                  "fill_fees",
+              },
+              "paper_cash_events": {
+                  "event_id",
+                  "event_type",
+                  "amount",
+                  "event_date",
+              },
+              "journal_heartbeat": {
+                  "id",
+                  "updated_at",
+              },
+          }
+
+          def check_sqlite_db(name):
+              path = DATA / name
+              if not path.is_file() or path.stat().st_size == 0:
+                  fail(f"Missing or empty SQLite DB: {path}")
+              uri = f"file:{path.resolve().as_posix()}?mode=ro"
+              conn = None
+              try:
+                  conn = sqlite3.connect(uri, uri=True)
+                  cur = conn.cursor()
+                  integrity = cur.execute("PRAGMA integrity_check").fetchall()
+                  if integrity != [("ok",)]:
+                      fail(f"{name}: PRAGMA integrity_check failed: {integrity}")
+                  tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                  for tbl, req_cols in REQUIRED_DB_SCHEMA.items():
+                      if tbl not in tables:
+                          fail(f"{name}: missing required table '{tbl}'")
+                      cols = {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})")}
+                      missing_cols = sorted(req_cols - cols)
+                      if missing_cols:
+                          fail(f"{name}: table '{tbl}' missing required columns: {missing_cols}")
+              except sqlite3.Error as exc:
+                  fail(f"{name}: SQLite error: {exc}")
+              finally:
+                  if conn is not None:
+                      conn.close()
+
+          check_sqlite_db("etf_gold_orders.db")
+          check_sqlite_db("bond_cash_orders.db")
+
+          def check_csv(name, required_file, required_cols, numeric_cols=(), check_unique_fill_id=False):
+              path = DATA / name
+              if not path.is_file():
+                  if required_file:
+                      fail(f"Missing required CSV file: {path}")
+                  return
+              if path.stat().st_size == 0:
+                  fail(f"Empty CSV file (missing header): {path}")
+              try:
+                  with path.open("r", encoding="utf-8", newline="") as fh:
+                      reader = csv.reader(fh)
+                      rows = list(reader)
+              except Exception as exc:
+                  fail(f"Malformed CSV {path}: {exc}")
+              if not rows or not rows[0]:
+                  fail(f"CSV {path} has empty header")
+              header = rows[0]
+              missing = sorted(set(required_cols) - set(header))
+              if missing:
+                  fail(f"{name}: missing required CSV columns: {missing}")
+              col_idx = {c: i for i, c in enumerate(header)}
+              seen_fill_ids = set()
+              for line_no, row in enumerate(rows[1:], start=2):
+                  if len(row) != len(header):
+                      fail(f"{name}:{line_no}: expected {len(header)} columns, got {len(row)}")
+                  for nc in numeric_cols:
+                      if nc in col_idx:
+                          raw = row[col_idx[nc]].strip()
+                          if raw == "":
+                              fail(f"{name}:{line_no}: empty numeric value in column '{nc}'")
+                          try:
+                              val = float(raw)
+                          except ValueError:
+                              fail(f"{name}:{line_no}: non-numeric value {raw!r} in column '{nc}'")
+                          if not math.isfinite(val):
+                              fail(f"{name}:{line_no}: non-finite value {raw!r} in column '{nc}'")
+                  if check_unique_fill_id and "fill_id" in col_idx:
+                      fid = row[col_idx["fill_id"]].strip()
+                      if fid and fid not in ("nan", "None"):
+                          if fid in seen_fill_ids:
+                              fail(f"{name}:{line_no}: duplicate fill_id={fid!r}")
+                          seen_fill_ids.add(fid)
+
+          TRADE_REQ_COLS = (
+              "timestamp", "bot", "symbol", "side", "shares",
+              "price", "trade_value", "fees_paid", "net_cash_impact",
+          )
+          TRADE_NUM_COLS = ("shares", "price", "trade_value", "fees_paid", "tax_paid", "net_cash_impact")
+          check_csv("etf_gold_trades.csv", True, TRADE_REQ_COLS, TRADE_NUM_COLS, check_unique_fill_id=True)
+          check_csv("bond_cash_trades.csv", True, TRADE_REQ_COLS, TRADE_NUM_COLS, check_unique_fill_id=True)
+          check_csv("etf_gold_equity_log.csv", False, ("timestamp", "session_date", "nav", "cash", "holdings_val", "hwm"))
+          check_csv("bond_cash_equity_log.csv", False, ("timestamp", "session_date", "nav", "cash", "holdings_val", "hwm"))
+          check_csv(
+              "manager_equity_log.csv",
+              False,
+              ("date", "session_date", "primary_sleeve_nav", "reserve_sleeve_nav", "combined_fund_nav", "nav_per_unit", "execution_mode"),
+          )
+          print("Pre-persist India state JSON, SQLite DB, and CSV semantic validation passed.")
+          PY
+
           echo "Staging state files into isolated temporary workspace..."
           REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
           rm -rf /tmp/state_repo

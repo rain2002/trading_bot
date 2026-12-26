@@ -419,27 +419,7 @@ def _advance_bare_state_repo(bare: Path, tmp_path: Path, branch: str, rel: str, 
 
 
 def _run_persist_script(persist_sec: str, ws: Path, repo_url: str, restored_sha: str, tmp_clone_dir: Path, branch: str):
-    bash = _find_bash()
-    if not bash:
-        pytest.skip("bash not available on host")
-    script = _extract_run_block(persist_sec)
-    # Redirect hardcoded remote URL and temp clone path to isolated test paths
-    url_posix = repo_url.replace("\\", "/") if not repo_url.startswith("file://") else repo_url
-    clone_posix = tmp_clone_dir.as_posix()
-    script = re.sub(r'REPO_URL="[^"]+"', f'REPO_URL="{url_posix}"', script)
-    script = script.replace("/tmp/state_repo", clone_posix)
-    script = script.replace("/tmp/us_state_repo", clone_posix)
-    script = script.replace("${{ github.workspace }}", ws.as_posix())
-    script = script.replace("git config --global", "git config")
-    # Remove any accidental home-dir git config error on windows if cwd isn't a repo
-    script = "cd '" + ws.as_posix() + "'\n" + script.replace("git config user.name", "true #").replace("git config user.email", "true #")
-    env = os.environ.copy()
-    env["RESTORED_SHA"] = restored_sha
-    env["GIT_AUTHOR_NAME"] = "ci-test"
-    env["GIT_AUTHOR_EMAIL"] = "ci@example.com"
-    env["GIT_COMMITTER_NAME"] = "ci-test"
-    env["GIT_COMMITTER_EMAIL"] = "ci@example.com"
-    return subprocess.run([bash, "-c", script], cwd=str(ws), env=env, capture_output=True, text=True)
+    return _run_persist_script_with_env(persist_sec, ws, repo_url, restored_sha, tmp_clone_dir)
 
 
 def _real_git() -> str:
@@ -525,13 +505,23 @@ def _run_persist_script_with_env(
         + "'\n"
         + script.replace("git config user.name", "true #").replace("git config user.email", "true #")
     )
+    py_shim_dir = tmp_clone_dir.parent / "_py_shim_persist"
+    py_shim_dir.mkdir(parents=True, exist_ok=True)
+    py_shim = py_shim_dir / "python"
+    py_shim.write_text(f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8")
+    os.chmod(py_shim, 0o755)
+    py_dir = Path(sys.executable).parent
+
+    script_file = tmp_clone_dir.parent / f"_persist_{tmp_clone_dir.name}.sh"
+    script_file.write_text(script + "\n", encoding="utf-8", newline="\n")
     env = os.environ.copy()
+    env["PATH"] = f"{py_shim_dir}{os.pathsep}{py_dir}{os.pathsep}{env.get('PATH', '')}"
     env["RESTORED_SHA"] = restored_sha
     env["GIT_AUTHOR_NAME"] = "ci-test"
     env["GIT_AUTHOR_EMAIL"] = "ci@example.com"
     env["GIT_COMMITTER_NAME"] = "ci-test"
     env["GIT_COMMITTER_EMAIL"] = "ci@example.com"
-    return subprocess.run([bash, "-c", script], cwd=str(ws), env=env, capture_output=True, text=True)
+    return subprocess.run([bash, script_file.as_posix()], cwd=str(ws), env=env, capture_output=True, text=True)
 
 
 def _assert_no_force_push_logged(log_file: Path) -> None:
@@ -545,26 +535,59 @@ def _assert_no_force_push_logged(log_file: Path) -> None:
                 assert bad_flag not in tokens, f"Forbidden force-push flag {bad_flag!r} in: {line}"
 
 
+def _write_valid_us_fixture(ws: Path, state_overrides: dict = None, header_only: bool = True) -> Path:
+    data = ws / "trading_system" / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    state = {
+        "schema_version": 2,
+        "migration_status": "NOT_REQUIRED",
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-12",
+        "risk_off": False,
+        "rebal_pending": False,
+        "hwm": 100000.0,
+    }
+    if state_overrides:
+        state.update(state_overrides)
+    (data / "us_qc_long6_state.json").write_text(json.dumps(state), encoding="utf-8")
+    trade_hdr = "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n"
+    if header_only:
+        (data / "us_qc_long6_trades.csv").write_text(trade_hdr, encoding="utf-8")
+    else:
+        (data / "us_qc_long6_trades.csv").write_text(
+            trade_hdr + "2026-12-24 16:00:00,2026-12-24,MOM,SPY,buy,1,500.0,SUBMITTED,ord-1\n",
+            encoding="utf-8",
+        )
+    return data
+
+
 def _prepare_persist_ws(
     tmp_path: Path,
     workflow_kind: str,
     tag: str,
-    state_payload: str = '{"v": 2}\n',
+    state_payload: str = None,
     complete_fresh: bool = False,
 ) -> Path:
     ws = tmp_path / f"ws_{workflow_kind}_{tag}"
-    data = ws / "trading_system" / "data"
-    data.mkdir(parents=True, exist_ok=True)
     if workflow_kind == "daily":
-        (data / "etf_gold_state.json").write_text(state_payload, encoding="utf-8")
-        (data / "etf_gold_orders.db").write_bytes(b"sqlite-placeholder")
-        if complete_fresh:
-            (data / "bond_cash_state.json").write_text(state_payload, encoding="utf-8")
-            (data / "bond_cash_orders.db").write_bytes(b"sqlite-placeholder")
-            (data / "manager_state.json").write_text(state_payload, encoding="utf-8")
-            (data / "cro_state.json").write_text(state_payload, encoding="utf-8")
+        data = _write_valid_india_fixture(ws, include_optional_csvs=False, header_only=True)
+        if state_payload is not None and state_payload.strip().startswith("{"):
+            obj = json.loads((data / "etf_gold_state.json").read_text(encoding="utf-8"))
+            extra = json.loads(state_payload)
+            if "bot_name" in extra:
+                obj = extra
+            else:
+                obj["nav"] = float(obj["nav"]) + len(json.dumps(extra))
+            (data / "etf_gold_state.json").write_text(json.dumps(obj), encoding="utf-8")
     else:
-        (data / "us_qc_long6_state.json").write_text(state_payload, encoding="utf-8")
+        overrides = None
+        if state_payload is not None and state_payload.strip().startswith("{"):
+            extra = json.loads(state_payload)
+            if "strategy_id" in extra:
+                overrides = extra
+            else:
+                overrides = {"hwm": 100000.0 + len(json.dumps(extra))}
+        _write_valid_us_fixture(ws, state_overrides=overrides, header_only=True)
     return ws
 
 
@@ -735,11 +758,103 @@ def test_persist_fresh_init_rejects_incomplete_core_artifacts(tmp_path, workflow
     assert seed_sha == ""
     res = _run_persist_script_with_env(persist_sec, ws, bare.resolve().as_uri(), "", tmp_path / "clone_inc")
     assert res.returncode != 0, f"Expected incomplete fresh-init failure for missing {missing_rel}; stdout={res.stdout}"
-    assert missing_rel in (res.stdout + res.stderr)
+    assert missing_rel in (res.stdout + res.stderr).replace("\\", "/")
     ls_chk = subprocess.run(
         ["git", "-C", str(bare), "rev-parse", "--verify", f"refs/heads/{branch}"], capture_output=True
     )
     assert ls_chk.returncode != 0, "Incomplete fresh init must not create remote state branch"
+
+
+@pytest.mark.parametrize(
+    "bad_case",
+    ["malformed_json", "corrupt_sqlite", "invalid_trades_csv", "missing_trades_csv", "duplicate_fill_id"],
+)
+def test_persist_rejects_invalid_india_artifacts(tmp_path, bad_case):
+    _, _, persist_sec = _daily_sections()
+    ws = tmp_path / f"ws_bad_india_{bad_case}"
+    data = _write_valid_india_fixture(ws, include_optional_csvs=False, header_only=False)
+    if bad_case == "malformed_json":
+        (data / "etf_gold_state.json").write_text("{truncated", encoding="utf-8")
+    elif bad_case == "corrupt_sqlite":
+        (data / "bond_cash_orders.db").write_bytes(b"corrupt-sqlite-bytes")
+    elif bad_case == "invalid_trades_csv":
+        (data / "etf_gold_trades.csv").write_text("wrong,header\n1,2\n", encoding="utf-8")
+    elif bad_case == "missing_trades_csv":
+        (data / "bond_cash_trades.csv").unlink()
+    elif bad_case == "duplicate_fill_id":
+        hdr = "timestamp,bot,symbol,side,shares,price,trade_value,fees_paid,tax_paid,net_cash_impact,fill_id\n"
+        row = "2026-12-24,ETF,GOLDBEES.NS,BUY,1,100.0,100.0,0.0,0.0,100.0,DUP-1\n"
+        (data / "etf_gold_trades.csv").write_text(hdr + row + row, encoding="utf-8")
+
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo_bad_india", "state", initial_files=None)
+    assert seed_sha == ""
+    res = _run_persist_script_with_env(persist_sec, ws, bare.resolve().as_uri(), "", tmp_path / "clone_bad")
+    assert res.returncode != 0, f"Expected pre-persist failure for {bad_case}"
+    assert "FATAL PRE-PERSIST VALIDATION" in (res.stdout + res.stderr)
+    ls_chk = subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "refs/heads/state"], capture_output=True)
+    assert ls_chk.returncode != 0, f"Invalid India artifacts ({bad_case}) must not create remote state branch"
+
+
+@pytest.mark.parametrize(
+    "bad_case",
+    ["malformed_json", "missing_trades_csv", "invalid_trades_header", "bad_trades_row_width"],
+)
+def test_persist_rejects_invalid_us_artifacts(tmp_path, bad_case):
+    _, _, persist_sec = _us_sections()
+    ws = tmp_path / f"ws_bad_us_{bad_case}"
+    data = _write_valid_us_fixture(ws, header_only=True)
+    if bad_case == "malformed_json":
+        (data / "us_qc_long6_state.json").write_text("{bad-json", encoding="utf-8")
+    elif bad_case == "missing_trades_csv":
+        (data / "us_qc_long6_trades.csv").unlink()
+    elif bad_case == "invalid_trades_header":
+        (data / "us_qc_long6_trades.csv").write_text("bad,header\n", encoding="utf-8")
+    elif bad_case == "bad_trades_row_width":
+        (data / "us_qc_long6_trades.csv").write_text(
+            "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n"
+            "2026-12-24,2026-12-24,MOM\n",
+            encoding="utf-8",
+        )
+
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo_bad_us", "state-shadow-us", initial_files=None)
+    assert seed_sha == ""
+    res = _run_persist_script_with_env(persist_sec, ws, bare.resolve().as_uri(), "", tmp_path / "clone_bad")
+    assert res.returncode != 0, f"Expected pre-persist failure for {bad_case}"
+    assert "FATAL PRE-PERSIST VALIDATION" in (res.stdout + res.stderr)
+    ls_chk = subprocess.run(
+        ["git", "-C", str(bare), "rev-parse", "--verify", "refs/heads/state-shadow-us"], capture_output=True
+    )
+    assert ls_chk.returncode != 0, f"Invalid US artifacts ({bad_case}) must not create remote state branch"
+
+
+def test_persist_preserves_us_recovery_and_unresolved_order_states(tmp_path):
+    _, _, persist_sec = _us_sections()
+    ws = tmp_path / "ws_us_recovery"
+    _write_valid_us_fixture(
+        ws,
+        state_overrides={
+            "migration_status": "PENDING_MANUAL_REVIEW",
+            "rebal_pending": True,
+            "order_intents": [
+                {"client_order_id": "r1-SPY-buy-a1", "status": "PARTIALLY_FILLED", "filled_qty": 2},
+                {"client_order_id": "r1-QQQ-buy-a1", "status": "UNKNOWN", "filled_qty": 0},
+            ],
+        },
+        header_only=False,
+    )
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo_us_rec", "state-shadow-us", initial_files=None)
+    assert seed_sha == ""
+    res = _run_persist_script_with_env(persist_sec, ws, bare.resolve().as_uri(), "", tmp_path / "clone_rec")
+    assert res.returncode == 0, f"Recovery state must be persisted; stdout={res.stdout}\nstderr={res.stderr}"
+    persisted = json.loads(
+        subprocess.check_output(
+            ["git", "-C", str(bare), "show", "state-shadow-us:trading_system/data/us_qc_long6_state.json"],
+            text=True,
+        )
+    )
+    assert persisted["migration_status"] == "PENDING_MANUAL_REVIEW"
+    assert persisted["rebal_pending"] is True
+    assert len(persisted["order_intents"]) == 2
 
 
 @pytest.mark.parametrize("workflow_kind", ["daily", "us"])
@@ -1037,9 +1152,7 @@ def test_us_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
 def test_daily_persist_blocks_stale_overwrite_and_permits_matching_sha(tmp_path):
     _, _, persist_sec = _daily_sections()
     ws = tmp_path / "ws"
-    (ws / "trading_system" / "data").mkdir(parents=True)
-    (ws / "trading_system" / "data" / "etf_gold_state.json").write_text('{"v": 2}\n', encoding="utf-8")
-    (ws / "trading_system" / "data" / "etf_gold_orders.db").write_bytes(b"sqlite-placeholder")
+    _write_valid_india_fixture(ws, include_optional_csvs=False, header_only=True)
 
     bare, seed_sha = _init_bare_state_repo(
         tmp_path,
@@ -1059,7 +1172,9 @@ def test_daily_persist_blocks_stale_overwrite_and_permits_matching_sha(tmp_path)
 
     # 2. Stale SHA (remote advanced since restore) blocks persistence and leaves remote intact
     newer_sha = _advance_bare_state_repo(bare, tmp_path / "adv", "state", "trading_system/data/etf_gold_state.json", '{"v": 99}\n')
-    (ws / "trading_system" / "data" / "etf_gold_state.json").write_text('{"v": 3}\n', encoding="utf-8")
+    etf_obj = json.loads((ws / "trading_system" / "data" / "etf_gold_state.json").read_text(encoding="utf-8"))
+    etf_obj["nav"] = 77500.0
+    (ws / "trading_system" / "data" / "etf_gold_state.json").write_text(json.dumps(etf_obj), encoding="utf-8")
     r_stale = _run_persist_script(persist_sec, ws, repo_url, new_sha, tmp_path / "clone_stale", "state")
     assert r_stale.returncode != 0
     assert "Stale-state overwrite blocked" in (r_stale.stdout + r_stale.stderr)
@@ -1129,8 +1244,7 @@ def test_us_alpaca_workflow_state_integrity_validator_and_stale_guard(tmp_path):
 
     # Behavioral stale-overwrite test against real bare repo
     ws = tmp_path / "us_ws"
-    (ws / "trading_system" / "data").mkdir(parents=True)
-    (ws / "trading_system" / "data" / "us_qc_long6_state.json").write_text(json.dumps(valid_v2), encoding="utf-8")
+    _write_valid_us_fixture(ws, state_overrides=valid_v2, header_only=True)
     bare, seed_sha = _init_bare_state_repo(
         tmp_path / "us_git",
         "state-shadow-us",

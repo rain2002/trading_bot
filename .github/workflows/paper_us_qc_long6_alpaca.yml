@@ -149,6 +149,91 @@ jobs:
           set -euo pipefail
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          echo "Validating generated US QC_US_LONG6 state artifacts before persistence..."
+          python - <<'PY'
+          import csv, json, math, re, sys
+          from pathlib import Path
+
+          DATA = Path("${{ github.workspace }}") / "trading_system" / "data"
+
+          def fail(msg):
+              sys.exit(f"FATAL PRE-PERSIST VALIDATION: {msg}")
+
+          st_path = DATA / "us_qc_long6_state.json"
+          if not st_path.is_file() or st_path.stat().st_size == 0:
+              fail(f"Missing or empty core state file: {st_path}")
+          try:
+              st = json.loads(st_path.read_text(encoding="utf-8"))
+          except Exception as exc:
+              fail(f"Malformed core state JSON ({st_path}): {exc}")
+          if not isinstance(st, dict):
+              fail(f"Core state JSON must be an object (got {type(st).__name__}).")
+          required_keys = {"strategy_id", "last_rebal_ym", "risk_off", "rebal_pending", "hwm"}
+          missing = sorted(required_keys - set(st.keys()))
+          if missing:
+              fail(f"Core state JSON missing required keys: {missing}")
+          if st.get("strategy_id") != "QC_US_LONG6_ALPACA_PAPER":
+              fail(f"Unexpected strategy_id: {st.get('strategy_id')!r}")
+          if not isinstance(st.get("risk_off"), bool):
+              fail(f"risk_off must be bool (got {st.get('risk_off')!r})")
+          if not isinstance(st.get("rebal_pending"), bool):
+              fail(f"rebal_pending must be bool (got {st.get('rebal_pending')!r})")
+          hwm = st.get("hwm")
+          if isinstance(hwm, bool) or not isinstance(hwm, (int, float)) or not math.isfinite(float(hwm)) or float(hwm) < 0.0:
+              fail(f"hwm must be a finite non-negative number (got {hwm!r})")
+          ym = st.get("last_rebal_ym")
+          if ym is not None and (not isinstance(ym, str) or not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym)):
+              fail(f"last_rebal_ym must be None or YYYY-MM (got {ym!r})")
+          if "schema_version" in st:
+              ver = st["schema_version"]
+              if isinstance(ver, bool) or not isinstance(ver, int) or ver != 2:
+                  fail(f"Incompatible schema_version: {ver!r}")
+          # Preserve legitimate recovery states written during a cycle (including PENDING_MANUAL_REVIEW).
+          if "migration_status" in st:
+              ms = st["migration_status"]
+              if ms not in ("NOT_REQUIRED", "MIGRATED", "PENDING_MANUAL_REVIEW"):
+                  fail(f"Invalid migration_status: {ms!r}")
+          # Preserve unresolved orders and partial fills; only validate container type.
+          if "order_intents" in st and not isinstance(st["order_intents"], (list, dict)):
+              fail(f"order_intents must be list or dict (got {type(st['order_intents']).__name__})")
+
+          def check_csv(name, required_file, required_cols):
+              path = DATA / name
+              if not path.is_file():
+                  if required_file:
+                      fail(f"Missing required CSV file: {path}")
+                  return
+              if path.stat().st_size == 0:
+                  fail(f"Empty CSV file (missing header): {path}")
+              try:
+                  with path.open("r", encoding="utf-8", newline="") as fh:
+                      rows = list(csv.reader(fh))
+              except Exception as exc:
+                  fail(f"Malformed CSV {path}: {exc}")
+              if not rows or not rows[0]:
+                  fail(f"CSV {path} has empty header")
+              header = rows[0]
+              missing_cols = sorted(set(required_cols) - set(header))
+              if missing_cols:
+                  fail(f"{name}: missing required CSV columns: {missing_cols}")
+              for line_no, row in enumerate(rows[1:], start=2):
+                  if len(row) != len(header):
+                      fail(f"{name}:{line_no}: expected {len(header)} columns, got {len(row)}")
+
+          check_csv(
+              "us_qc_long6_trades.csv",
+              True,
+              ("timestamp", "session_date", "mode", "symbol", "side", "quantity", "price_hint", "status", "order_id"),
+          )
+          check_csv(
+              "us_qc_long6_equity_log.csv",
+              False,
+              ("timestamp", "session_date", "mode", "equity", "cash", "hwm"),
+          )
+          print("Pre-persist US QC_US_LONG6 state JSON and CSV semantic validation passed.")
+          PY
+
           REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
           rm -rf /tmp/us_state_repo
           LS_OUT="$(git ls-remote --exit-code --heads "$REPO_URL" state-shadow-us 2>/dev/null)" && RC=0 || RC=$?
