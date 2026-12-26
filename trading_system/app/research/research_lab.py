@@ -45,10 +45,33 @@ class ExperimentRecord:
     commit_hash: str = ""
     approved_by: Optional[str] = None
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    evaluation_config: Dict[str, Any] = field(default_factory=dict)
+
+
+def _canonical_json_strict(value: Any, label: str) -> str:
+    """Serializes `value` canonically while rejecting NaN/Infinity and non-dict top levels."""
+    if not isinstance(value, dict):
+        raise ValueError(f"FAIL_CLOSED: {label} must be a dict (got {type(value).__name__}).")
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"FAIL_CLOSED: {label} is not canonically JSON-serializable: {exc}") from exc
+
+
+def _require_nonempty_str(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"FAIL_CLOSED: {label} must be a non-empty string (got {value!r}).")
+    return value.strip()
+
+
+def _validate_sha256_hex(fp: Any, label: str = "trial_fingerprint") -> str:
+    if not isinstance(fp, str) or len(fp) != 64 or any(c not in "0123456789abcdef" for c in fp):
+        raise ValueError(f"FAIL_CLOSED: Malformed {label} (expected 64-char lowercase hex SHA-256, got {fp!r}).")
+    return fp
 
 
 class ExperimentRegistry:
-    """SQLite-backed reproducible experiment ledger for the Quant Research Lab."""
+    """SQLite-backed reproducible experiment and append-only research trial ledger."""
 
     def __init__(self, db_path: str):
         self.db_path = db_path
@@ -110,6 +133,98 @@ class ExperimentRegistry:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS research_trials (
+                    trial_fingerprint TEXT PRIMARY KEY,
+                    legacy_fingerprint TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    hypothesis TEXT NOT NULL,
+                    strategy_family TEXT NOT NULL,
+                    params_json TEXT NOT NULL,
+                    evaluation_config_json TEXT NOT NULL,
+                    seed INTEGER NOT NULL,
+                    data_vintage_hash TEXT NOT NULL,
+                    commit_hash TEXT NOT NULL,
+                    train_start TEXT NOT NULL,
+                    train_end TEXT NOT NULL,
+                    oos_start TEXT NOT NULL,
+                    oos_end TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    net_cagr REAL NOT NULL,
+                    net_sharpe REAL NOT NULL,
+                    max_drawdown REAL NOT NULL,
+                    deflated_sharpe REAL NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            # Idempotent migration: add trial_fingerprint column to legacy experiments table if missing.
+            exp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()}
+            if "trial_fingerprint" not in exp_cols:
+                conn.execute("ALTER TABLE experiments ADD COLUMN trial_fingerprint TEXT;")
+
+            # Idempotently backfill ONLY legacy experiments rows missing a stored trial_fingerprint.
+            legacy_rows = conn.execute(
+                "SELECT * FROM experiments WHERE trial_fingerprint IS NULL OR trial_fingerprint = ''"
+            ).fetchall()
+            for row in legacy_rows:
+                try:
+                    params = json.loads(row["params_json"])
+                    commit_val = (row["commit_hash"] or "").strip() or "legacy-unknown"
+                    trial_fp = self.compute_trial_fingerprint(
+                        strategy_family=row["strategy_family"],
+                        hypothesis=row["hypothesis"],
+                        params=params,
+                        seed=int(row["seed"]),
+                        data_vintage_hash=row["data_vintage_hash"],
+                        commit_hash=commit_val,
+                        train_start=row["train_start"],
+                        train_end=row["train_end"],
+                        oos_start=row["oos_start"],
+                        oos_end=row["oos_end"],
+                        evaluation_config={},
+                    )
+                except Exception:
+                    continue
+                if not row["trial_fingerprint"]:
+                    conn.execute(
+                        "UPDATE experiments SET trial_fingerprint = ? WHERE experiment_id = ?",
+                        (trial_fp, row["experiment_id"]),
+                    )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO research_trials (
+                        trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
+                        strategy_family, params_json, evaluation_config_json, seed,
+                        data_vintage_hash, commit_hash, train_start, train_end,
+                        oos_start, oos_end, status, net_cagr, net_sharpe,
+                        max_drawdown, deflated_sharpe, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        trial_fp,
+                        row["fingerprint"],
+                        row["experiment_id"],
+                        row["hypothesis"],
+                        row["strategy_family"],
+                        row["params_json"],
+                        "{}",
+                        int(row["seed"]),
+                        row["data_vintage_hash"],
+                        commit_val,
+                        row["train_start"],
+                        row["train_end"],
+                        row["oos_start"],
+                        row["oos_end"],
+                        row["status"],
+                        float(row["net_cagr"]),
+                        float(row["net_sharpe"]),
+                        float(row["max_drawdown"]),
+                        float(row["deflated_sharpe"]),
+                        row["created_at"],
+                    ),
+                )
             conn.execute("COMMIT;")
         finally:
             conn.close()
@@ -121,6 +236,7 @@ class ExperimentRegistry:
         seed: int,
         data_vintage_hash: str,
     ) -> str:
+        """Legacy 16-char experiment fingerprint preserved for backward compatibility."""
         payload = json.dumps(
             {
                 "strategy_family": strategy_family,
@@ -132,54 +248,246 @@ class ExperimentRegistry:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
-    def record(self, exp: ExperimentRecord) -> str:
-        fp = self.compute_fingerprint(exp.strategy_family, exp.params, exp.seed, exp.data_vintage_hash)
-        commit = exp.commit_hash or get_current_commit_hash()
+    @staticmethod
+    def compute_trial_fingerprint(
+        *,
+        strategy_family: str,
+        hypothesis: str,
+        params: Dict[str, Any],
+        seed: int,
+        data_vintage_hash: str,
+        commit_hash: str,
+        train_start: str,
+        train_end: str,
+        oos_start: str,
+        oos_end: str,
+        evaluation_config: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Full 64-char SHA-256 trial fingerprint over all material research provenance inputs."""
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError(f"FAIL_CLOSED: seed must be an integer (got {seed!r}).")
+        eval_cfg = {} if evaluation_config is None else evaluation_config
+        payload = json.dumps(
+            {
+                "strategy_family": _require_nonempty_str(strategy_family, "strategy_family"),
+                "hypothesis": _require_nonempty_str(hypothesis, "hypothesis"),
+                "params": json.loads(_canonical_json_strict(params, "params")),
+                "evaluation_config": json.loads(_canonical_json_strict(eval_cfg, "evaluation_config")),
+                "seed": int(seed),
+                "data_vintage_hash": _require_nonempty_str(data_vintage_hash, "data_vintage_hash"),
+                "commit_hash": _require_nonempty_str(commit_hash, "commit_hash"),
+                "train_start": _require_nonempty_str(train_start, "train_start"),
+                "train_end": _require_nonempty_str(train_end, "train_end"),
+                "oos_start": _require_nonempty_str(oos_start, "oos_start"),
+                "oos_end": _require_nonempty_str(oos_end, "oos_end"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _validate_and_fingerprint_exp(self, exp: ExperimentRecord) -> Tuple[str, str, str, str, str]:
+        _require_nonempty_str(exp.experiment_id, "experiment_id")
+        _require_nonempty_str(exp.status, "status")
+        commit = (exp.commit_hash or get_current_commit_hash() or "").strip()
+        commit = _require_nonempty_str(commit, "commit_hash")
+        params_json = _canonical_json_strict(exp.params, "params")
+        eval_cfg_json = _canonical_json_strict(
+            {} if exp.evaluation_config is None else exp.evaluation_config,
+            "evaluation_config",
+        )
+        trial_fp = self.compute_trial_fingerprint(
+            strategy_family=exp.strategy_family,
+            hypothesis=exp.hypothesis,
+            params=exp.params,
+            seed=exp.seed,
+            data_vintage_hash=exp.data_vintage_hash,
+            commit_hash=commit,
+            train_start=exp.train_start,
+            train_end=exp.train_end,
+            oos_start=exp.oos_start,
+            oos_end=exp.oos_end,
+            evaluation_config=exp.evaluation_config,
+        )
+        legacy_fp = self.compute_fingerprint(exp.strategy_family, exp.params, exp.seed, exp.data_vintage_hash)
+        return trial_fp, legacy_fp, commit, params_json, eval_cfg_json
+
+    def record_trial(self, exp: ExperimentRecord) -> str:
+        """Append-only recording of a distinct research trial (including REJECTED trials)."""
+        trial_fp, legacy_fp, commit, params_json, eval_cfg_json = self._validate_and_fingerprint_exp(exp)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
             conn.execute(
                 """
-                INSERT OR REPLACE INTO experiments (
-                    experiment_id, fingerprint, hypothesis, strategy_family, params_json,
-                    seed, data_vintage_hash, train_start, train_end, oos_start, oos_end,
-                    net_cagr, net_sharpe, max_drawdown, deflated_sharpe, status,
-                    commit_hash, approved_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO research_trials (
+                    trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
+                    strategy_family, params_json, evaluation_config_json, seed,
+                    data_vintage_hash, commit_hash, train_start, train_end,
+                    oos_start, oos_end, status, net_cagr, net_sharpe,
+                    max_drawdown, deflated_sharpe, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    exp.experiment_id,
-                    fp,
-                    exp.hypothesis,
-                    exp.strategy_family,
-                    json.dumps(exp.params, sort_keys=True),
+                    trial_fp,
+                    legacy_fp,
+                    exp.experiment_id.strip(),
+                    exp.hypothesis.strip(),
+                    exp.strategy_family.strip(),
+                    params_json,
+                    eval_cfg_json,
                     int(exp.seed),
-                    exp.data_vintage_hash,
-                    exp.train_start,
-                    exp.train_end,
-                    exp.oos_start,
-                    exp.oos_end,
+                    exp.data_vintage_hash.strip(),
+                    commit,
+                    exp.train_start.strip(),
+                    exp.train_end.strip(),
+                    exp.oos_start.strip(),
+                    exp.oos_end.strip(),
+                    exp.status.strip(),
                     float(exp.net_cagr),
                     float(exp.net_sharpe),
                     float(exp.max_drawdown),
                     float(exp.deflated_sharpe),
-                    exp.status,
-                    commit,
-                    exp.approved_by,
                     exp.created_at,
                 ),
             )
             conn.execute("COMMIT;")
-            return fp
+            return trial_fp
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def record(self, exp: ExperimentRecord) -> str:
+        trial_fp, legacy_fp, commit, params_json, eval_cfg_json = self._validate_and_fingerprint_exp(exp)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                "SELECT trial_fingerprint, fingerprint FROM experiments WHERE experiment_id = ?",
+                (exp.experiment_id.strip(),),
+            ).fetchone()
+            if existing is not None:
+                existing_tfp = existing["trial_fingerprint"]
+                if existing_tfp and existing_tfp != trial_fp:
+                    conn.execute("ROLLBACK;")
+                    raise ValueError(
+                        f"FAIL_CLOSED: Cannot overwrite experiment_id={exp.experiment_id!r} with a different "
+                        f"trial fingerprint (existing={existing_tfp}, new={trial_fp})."
+                    )
+            # Always append to immutable research_trials ledger (idempotent on trial_fingerprint).
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO research_trials (
+                    trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
+                    strategy_family, params_json, evaluation_config_json, seed,
+                    data_vintage_hash, commit_hash, train_start, train_end,
+                    oos_start, oos_end, status, net_cagr, net_sharpe,
+                    max_drawdown, deflated_sharpe, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trial_fp,
+                    legacy_fp,
+                    exp.experiment_id.strip(),
+                    exp.hypothesis.strip(),
+                    exp.strategy_family.strip(),
+                    params_json,
+                    eval_cfg_json,
+                    int(exp.seed),
+                    exp.data_vintage_hash.strip(),
+                    commit,
+                    exp.train_start.strip(),
+                    exp.train_end.strip(),
+                    exp.oos_start.strip(),
+                    exp.oos_end.strip(),
+                    exp.status.strip(),
+                    float(exp.net_cagr),
+                    float(exp.net_sharpe),
+                    float(exp.max_drawdown),
+                    float(exp.deflated_sharpe),
+                    exp.created_at,
+                ),
+            )
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO experiments (
+                        experiment_id, fingerprint, trial_fingerprint, hypothesis, strategy_family,
+                        params_json, seed, data_vintage_hash, train_start, train_end, oos_start,
+                        oos_end, net_cagr, net_sharpe, max_drawdown, deflated_sharpe, status,
+                        commit_hash, approved_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        exp.experiment_id.strip(),
+                        legacy_fp,
+                        trial_fp,
+                        exp.hypothesis.strip(),
+                        exp.strategy_family.strip(),
+                        params_json,
+                        int(exp.seed),
+                        exp.data_vintage_hash.strip(),
+                        exp.train_start.strip(),
+                        exp.train_end.strip(),
+                        exp.oos_start.strip(),
+                        exp.oos_end.strip(),
+                        float(exp.net_cagr),
+                        float(exp.net_sharpe),
+                        float(exp.max_drawdown),
+                        float(exp.deflated_sharpe),
+                        exp.status.strip(),
+                        commit,
+                        exp.approved_by,
+                        exp.created_at,
+                    ),
+                )
+            conn.execute("COMMIT;")
+            return legacy_fp
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def unique_trial_count(self) -> int:
+        """Authoritative count of distinct research trials (including REJECTED trials)."""
+        conn = self._connect()
+        try:
+            return int(conn.execute("SELECT COUNT(*) AS c FROM research_trials").fetchone()["c"])
+        finally:
+            conn.close()
+
+    def has_trial(self, trial_fingerprint: str) -> bool:
+        fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM research_trials WHERE trial_fingerprint = ?", (fp,)
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def list_trials(self) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM research_trials ORDER BY created_at ASC, trial_fingerprint ASC").fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()
 
     def total_trials(self) -> int:
-        conn = self._connect()
-        try:
-            return int(conn.execute("SELECT COUNT(*) AS c FROM experiments").fetchone()["c"])
-        finally:
-            conn.close()
+        """Returns the authoritative unique-trial count from the append-only trial ledger."""
+        return self.unique_trial_count()
 
     def get(self, experiment_id: str) -> Optional[Dict[str, Any]]:
         conn = self._connect()
@@ -558,6 +866,7 @@ class RobustnessReport:
     passed: bool
     reasons: List[str] = field(default_factory=list)
     mc_block_sensitivity: Dict[int, float] = field(default_factory=dict)
+    effective_trial_count: int = 1
 
 
 def compute_deflated_sharpe_ratio(daily_returns: pd.Series, trial_count: int = 1) -> float:
@@ -607,6 +916,7 @@ def evaluate_net_robustness(
     cost_bps_one_way: float = 15.0,
     trial_count: int = 1,
     registry: Optional[ExperimentRegistry] = None,
+    current_trial_fingerprint: Optional[str] = None,
     mc_paths: int = 500,
     block_size: int = 10,
     block_sizes: Optional[Tuple[int, ...]] = None,
@@ -616,11 +926,26 @@ def evaluate_net_robustness(
     """
     Evaluates net-of-cost performance (failing closed on incomplete `order_costs`),
     50% slippage stress, Bailey-López de Prado Deflated Sharpe Ratio (linked to
-    `registry.total_trials()` when provided), and block-length sensitivity Monte Carlo.
+    `registry.unique_trial_count()`, never silently falling back on registry failure),
+    and block-length sensitivity Monte Carlo.
     """
+    if current_trial_fingerprint is not None:
+        current_trial_fingerprint = _validate_sha256_hex(current_trial_fingerprint, "current_trial_fingerprint")
+
+    registry_trials = 0
+    if registry is not None:
+        # Let registry access errors propagate (never silently fall back to a smaller count).
+        registry_trials = registry.unique_trial_count()
+        if current_trial_fingerprint is not None and not registry.has_trial(current_trial_fingerprint):
+            registry_trials += 1
+
+    eff_trials = max(1, int(trial_count), registry_trials)
+
     rets = daily_returns.dropna().astype(float)
     if len(rets) < 60:
-        return RobustnessReport(0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, False, ["INSUFFICIENT_SAMPLE"])
+        return RobustnessReport(
+            0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, False, ["INSUFFICIENT_SAMPLE"], effective_trial_count=eff_trials
+        )
 
     if order_costs is not None:
         aligned_costs = order_costs.reindex(rets.index)
@@ -652,7 +977,6 @@ def evaluate_net_robustness(
     dd_series = (equity / equity.cummax()) - 1.0
     max_dd = float(dd_series.min())
 
-    eff_trials = max(int(trial_count), registry.total_trials() if registry is not None else 1)
     dsr = compute_deflated_sharpe_ratio(net_rets, trial_count=eff_trials)
 
     # Moving-block bootstrap with block-length sensitivity
@@ -695,6 +1019,7 @@ def evaluate_net_robustness(
         passed=len(reasons) == 0,
         reasons=reasons,
         mc_block_sensitivity=sensitivity,
+        effective_trial_count=eff_trials,
     )
 
 
