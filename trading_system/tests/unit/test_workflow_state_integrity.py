@@ -624,7 +624,48 @@ def test_persist_clone_failure_does_not_create_replacement_repo(tmp_path, workfl
 @pytest.mark.parametrize("workflow_kind", ["daily", "us"])
 def test_persist_fresh_init_when_branch_genuinely_absent(tmp_path, workflow_kind):
     persist_sec, branch, state_rel, _ = _workflow_persist_cfg(workflow_kind)
-    ws = _prepare_persist_ws(tmp_path, workflow_kind, "fresh_init", '{"fresh": true}\n', complete_fresh=True)
+    ws = tmp_path / f"ws_{workflow_kind}_fresh_init"
+    if workflow_kind == "daily":
+        _write_valid_india_fixture(ws, include_optional_csvs=False, header_only=True)
+        expected_files = (
+            "trading_system/data/etf_gold_state.json",
+            "trading_system/data/etf_gold_orders.db",
+            "trading_system/data/etf_gold_trades.csv",
+            "trading_system/data/bond_cash_state.json",
+            "trading_system/data/bond_cash_orders.db",
+            "trading_system/data/bond_cash_trades.csv",
+            "trading_system/data/manager_state.json",
+            "trading_system/data/cro_state.json",
+        )
+        restore_sec = _daily_sections()[0]
+    else:
+        data = ws / "trading_system" / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "us_qc_long6_state.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "migration_status": "NOT_REQUIRED",
+                    "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+                    "last_rebal_ym": None,
+                    "risk_off": False,
+                    "rebal_pending": False,
+                    "hwm": 100000.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Valid header-only trade CSV when no trades have executed yet
+        (data / "us_qc_long6_trades.csv").write_text(
+            "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n",
+            encoding="utf-8",
+        )
+        expected_files = (
+            "trading_system/data/us_qc_long6_state.json",
+            "trading_system/data/us_qc_long6_trades.csv",
+        )
+        restore_sec = _us_sections()[0]
+
     bare, seed_sha = _init_bare_state_repo(tmp_path / "repo", branch, initial_files=None)
     assert seed_sha == ""
     repo_url = bare.resolve().as_uri()
@@ -633,41 +674,68 @@ def test_persist_fresh_init_when_branch_genuinely_absent(tmp_path, workflow_kind
     res = _run_persist_script_with_env(persist_sec, ws, repo_url, "", tmp_path / "clone_fresh", extra_path=shim_dir)
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     _assert_no_force_push_logged(log_file)
-    remote_content = subprocess.check_output(
-        ["git", "-C", str(bare), "show", f"{branch}:{state_rel}"], text=True
-    )
-    assert remote_content == '{"fresh": true}\n'
-    if workflow_kind == "daily":
-        for req in (
-            "trading_system/data/etf_gold_state.json",
-            "trading_system/data/etf_gold_orders.db",
-            "trading_system/data/bond_cash_state.json",
-            "trading_system/data/bond_cash_orders.db",
-            "trading_system/data/manager_state.json",
-            "trading_system/data/cro_state.json",
-        ):
-            chk = subprocess.run(["git", "-C", str(bare), "cat-file", "-e", f"{branch}:{req}"], capture_output=True)
-            assert chk.returncode == 0, f"Fresh state branch missing required artifact: {req}"
+    created_sha = subprocess.check_output(
+        ["git", "-C", str(bare), "rev-parse", f"refs/heads/{branch}"], text=True
+    ).strip()
+    assert created_sha
+
+    for req in expected_files:
+        chk = subprocess.run(["git", "-C", str(bare), "cat-file", "-e", f"{branch}:{req}"], capture_output=True)
+        assert chk.returncode == 0, f"Fresh state branch missing required artifact: {req}"
+
+    # Verify a subsequent restore against the newly created branch succeeds and passes validation
+    ws_next = tmp_path / f"ws_{workflow_kind}_next_restore"
+    ws_next.mkdir()
+    r_next, bot_ran = _run_restore_chained_with_bot_sentinel(restore_sec, bare, branch, ws_next, tmp_path / "next_run")
+    assert r_next.returncode == 0, f"Second restore failed:\nstdout={r_next.stdout}\nstderr={r_next.stderr}"
+    assert bot_ran, "Second restore should validate the fresh branch and allow bot execution"
+    gh_out = (tmp_path / "next_run" / "github_output.txt").read_text(encoding="utf-8")
+    assert f"restored_sha={created_sha}" in gh_out
 
 
-@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
-def test_persist_fresh_init_rejects_incomplete_core_artifacts(tmp_path, workflow_kind):
+@pytest.mark.parametrize(
+    "workflow_kind,missing_rel",
+    [
+        ("daily", "trading_system/data/etf_gold_trades.csv"),
+        ("daily", "trading_system/data/bond_cash_trades.csv"),
+        ("daily", "trading_system/data/manager_state.json"),
+        ("us", "trading_system/data/us_qc_long6_trades.csv"),
+        ("us", "trading_system/data/us_qc_long6_state.json"),
+    ],
+)
+def test_persist_fresh_init_rejects_incomplete_core_artifacts(tmp_path, workflow_kind, missing_rel):
     persist_sec, branch, _, _ = _workflow_persist_cfg(workflow_kind)
     ws = tmp_path / f"ws_incomplete_{workflow_kind}"
-    data = ws / "trading_system" / "data"
-    data.mkdir(parents=True, exist_ok=True)
     if workflow_kind == "daily":
-        # Only partial artifacts present; missing bond_cash/manager/cro
-        (data / "etf_gold_state.json").write_text('{"partial": true}\n', encoding="utf-8")
-        (data / "etf_gold_orders.db").write_bytes(b"sqlite-placeholder")
+        _write_valid_india_fixture(ws, include_optional_csvs=False, header_only=True)
     else:
-        # Only trades CSV present; missing core us_qc_long6_state.json
-        (data / "us_qc_long6_trades.csv").write_text("timestamp,session_date\n", encoding="utf-8")
+        data = ws / "trading_system" / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "us_qc_long6_state.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "migration_status": "NOT_REQUIRED",
+                    "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+                    "last_rebal_ym": None,
+                    "risk_off": False,
+                    "rebal_pending": False,
+                    "hwm": 100000.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (data / "us_qc_long6_trades.csv").write_text(
+            "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n",
+            encoding="utf-8",
+        )
+    (ws / missing_rel).unlink()
 
     bare, seed_sha = _init_bare_state_repo(tmp_path / "repo_inc", branch, initial_files=None)
     assert seed_sha == ""
     res = _run_persist_script_with_env(persist_sec, ws, bare.resolve().as_uri(), "", tmp_path / "clone_inc")
-    assert res.returncode != 0, f"Expected incomplete fresh-init failure; stdout={res.stdout}"
+    assert res.returncode != 0, f"Expected incomplete fresh-init failure for missing {missing_rel}; stdout={res.stdout}"
+    assert missing_rel in (res.stdout + res.stderr)
     ls_chk = subprocess.run(
         ["git", "-C", str(bare), "rev-parse", "--verify", f"refs/heads/{branch}"], capture_output=True
     )

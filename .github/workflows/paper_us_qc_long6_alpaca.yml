@@ -191,9 +191,15 @@ jobs:
               cp "${{ github.workspace }}/trading_system/data/$f" "trading_system/data/$f"
             fi
           done
-          if [ -z "${RESTORED_SHA}" ] && [ ! -f "trading_system/data/us_qc_long6_state.json" ]; then
-            echo "::error::Fresh state-shadow-us initialization incomplete; missing required us_qc_long6_state.json"
-            exit 1
+          if [ -z "${RESTORED_SHA}" ]; then
+            for req in \
+              trading_system/data/us_qc_long6_state.json \
+              trading_system/data/us_qc_long6_trades.csv; do
+              if [ ! -f "$req" ]; then
+                echo "::error::Fresh state-shadow-us initialization incomplete; missing required artifact: $req"
+                exit 1
+              fi
+            done
           fi
           git add trading_system/data/
           if ! git diff --cached --quiet; then

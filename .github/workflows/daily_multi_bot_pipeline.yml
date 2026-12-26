@@ -2,7 +2,7 @@ name: "Daily Multi-Bot Paper Trading Pipeline"
 
 # ==============================================================================
 # Unified Daily Execution Pipeline: ETF & Gold Bot -> Bond & Cash Bot -> Manager
-# Runs strictly on NSE trading days after market close (16:13 IST / 10:43 UTC).
+# Runs strictly on NSE trading days after market close (15:53 IST / 10:23 UTC).
 #
 # Sequential Architecture:
 # 1. Restores all bot and manager state files from origin/state branch.
@@ -520,13 +520,15 @@ jobs:
             exit 1
           fi
 
-          # When creating a brand-new state branch, require complete core initial state artifacts
+          # When creating a brand-new state branch, require every artifact needed by the next restore
           if [ -z "${RESTORED_SHA}" ]; then
             for req in \
               trading_system/data/etf_gold_state.json \
               trading_system/data/etf_gold_orders.db \
+              trading_system/data/etf_gold_trades.csv \
               trading_system/data/bond_cash_state.json \
               trading_system/data/bond_cash_orders.db \
+              trading_system/data/bond_cash_trades.csv \
               trading_system/data/manager_state.json \
               trading_system/data/cro_state.json; do
               if [ ! -f "$req" ]; then
