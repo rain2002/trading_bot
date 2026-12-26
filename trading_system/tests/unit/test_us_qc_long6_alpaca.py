@@ -3412,10 +3412,117 @@ def test_alpaca_workflow_dependency_and_fail_closed_state_restore():
 
     wf_path = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "paper_us_qc_long6_alpaca.yml"
     content = wf_path.read_text(encoding="utf-8")
-    assert "exchange-calendars" in content
-    assert "|| true" not in content
-    assert "set -euo pipefail" in content
-    assert "git ls-remote --exit-code --heads origin state-shadow-us" in content
-    assert 'if [ "$RC" -eq 2 ]' in content
-    assert "exit 1" in content
+
+    # Split into step sections without external YAML dependency
+    install_idx = content.index('- name: "Install Dependencies"')
+    restore_idx = content.index('- name: "Restore US QC_US_LONG6 State from state-shadow-us Branch"')
+    run_idx = content.index('- name: "Run QC_US_LONG6 Alpaca Paper Cycle"')
+    persist_idx = content.index('- name: "Persist State to state-shadow-us Branch"')
+    notify_idx = content.index('- name: "Notify Discord on US Workflow Failure"')
+
+    install_sec = content[install_idx:restore_idx]
+    restore_sec = content[restore_idx:run_idx]
+    persist_sec = content[persist_idx:notify_idx]
+
+    # 1. Dependency pinned strictly to tested version 4.13.4
+    assert "exchange-calendars==4.13.4" in install_sec
+
+    # 2. Restore step: fail-closed branch absence check, required core JSON & trades CSV, schema validation
+    assert "id: restore_state" in restore_sec
+    assert "|| true" not in restore_sec
+    assert "set -euo pipefail" in restore_sec
+    assert "git ls-remote --exit-code --heads origin state-shadow-us" in restore_sec
+    assert 'if [ "$RC" -eq 2 ]' in restore_sec
+    assert "Required state file missing on state-shadow-us" in restore_sec
+    assert "trading_system/data/us_qc_long6_state.json" in restore_sec
+    assert "trading_system/data/us_qc_long6_trades.csv" in restore_sec
+    assert "trading_system/data/us_qc_long6_equity_log.csv" in restore_sec
+    assert "Optional $f absent" in restore_sec
+    assert "Core state JSON missing required keys" in restore_sec
+    assert "Unexpected strategy_id" in restore_sec
+    assert "Incompatible schema_version" in restore_sec
+    assert "Invalid migration_status" in restore_sec
+
+    # 3. Persist step: guarded by restore_state success, never treats clone failure as branch absence, no force push
+    assert "if: always() && steps.restore_state.outcome == 'success'" in persist_sec
+    assert "set -euo pipefail" in persist_sec
+    assert "git ls-remote --exit-code --heads" in persist_sec
+    assert 'if [ "$RC" -eq 2 ]' in persist_sec
+    assert "Refusing to initialize replacement state repo" in persist_sec
+    assert "if git clone" not in persist_sec
+    assert "--force" not in persist_sec
+    assert "git push origin state-shadow-us" in persist_sec
+
+
+def test_alpaca_workflow_state_validation_script_and_git_restore_semantics(tmp_path):
+    """
+    Directly executes the exact core-state validator embedded in the workflow YAML
+    against valid v2, valid legacy, empty, malformed, missing-key, wrong-strategy,
+    incompatible schema_version, and invalid migration_status payloads.
+    """
+    import json, re, subprocess, sys
+    from pathlib import Path
+
+    wf_path = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "paper_us_qc_long6_alpaca.yml"
+    content = wf_path.read_text(encoding="utf-8")
+    restore_idx = content.index('- name: "Restore US QC_US_LONG6 State from state-shadow-us Branch"')
+    run_idx = content.index('- name: "Run QC_US_LONG6 Alpaca Paper Cycle"')
+    restore_sec = content[restore_idx:run_idx]
+
+    match = re.search(r"python - <<'PY'\n(.*?)\n[ \t]*PY", restore_sec, re.DOTALL)
+    assert match, "Expected embedded Python core-state validator in workflow restore step"
+    raw_lines = match.group(1).splitlines()
+    non_empty = [ln for ln in raw_lines if ln.strip()]
+    min_indent = min(len(ln) - len(ln.lstrip(" ")) for ln in non_empty)
+    validator_code = "\n".join(ln[min_indent:] if len(ln) >= min_indent else ln for ln in raw_lines)
+
+    def _run_validator(payload_text):
+        data_dir = tmp_path / "trading_system" / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        state_file = data_dir / "us_qc_long6_state.json"
+        if payload_text is None:
+            if state_file.exists():
+                state_file.unlink()
+        else:
+            state_file.write_text(payload_text, encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, "-c", validator_code],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+        )
+
+    valid_v2 = {
+        "schema_version": 2,
+        "migration_status": "MIGRATED",
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-12",
+        "risk_off": False,
+        "rebal_pending": False,
+        "hwm": 100000.0,
+    }
+    valid_legacy = {
+        "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+        "last_rebal_ym": "2026-12",
+        "risk_off": True,
+        "rebal_pending": False,
+        "hwm": 100000.0,
+    }
+
+    assert _run_validator(json.dumps(valid_v2)).returncode == 0
+    assert _run_validator(json.dumps(valid_legacy)).returncode == 0
+
+    for bad_payload in (
+        None,                                                        # missing core JSON
+        "",                                                          # empty file
+        "{not json",                                                 # malformed JSON
+        "[]",                                                        # non-object JSON
+        json.dumps({"strategy_id": "QC_US_LONG6_ALPACA_PAPER"}),     # missing required keys
+        json.dumps({**valid_v2, "strategy_id": "OTHER"}),            # wrong strategy_id
+        json.dumps({**valid_v2, "schema_version": 99}),              # incompatible schema_version
+        json.dumps({**valid_v2, "schema_version": True}),            # bool schema_version
+        json.dumps({**valid_v2, "migration_status": "BAD_STATUS"}),  # invalid migration_status
+    ):
+        res = _run_validator(bad_payload)
+        assert res.returncode != 0, f"Expected validator failure for payload={bad_payload!r}"
 
