@@ -398,7 +398,7 @@ class ExperimentRegistry:
                         "UPDATE experiments SET trial_fingerprint = ? WHERE experiment_id = ?",
                         (trial_fp, row["experiment_id"]),
                     )
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO research_trials (
                         trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
@@ -432,7 +432,33 @@ class ExperimentRegistry:
                         "LEGACY_UNVERIFIED",
                     ),
                 )
+                if cur.rowcount == 1:
+                    conn.execute(
+                        """
+                        INSERT INTO research_trial_events (
+                            trial_fingerprint, event_type, previous_status, new_status,
+                            net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trial_fp,
+                            "LEGACY_IMPORTED",
+                            None,
+                            row["status"],
+                            float(row["net_cagr"]),
+                            float(row["net_sharpe"]),
+                            float(row["max_drawdown"]),
+                            float(row["deflated_sharpe"]),
+                            row["created_at"],
+                        ),
+                    )
             conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
         finally:
             conn.close()
 

@@ -575,3 +575,173 @@ def test_persisted_provenance_tampering_and_restart_and_malformed_inputs(tmp_pat
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             reg_reopen.register_trial(_make_exp(sha1, "EXP-BAD", **bad))
     assert reg_reopen.unique_trial_count() == 1
+
+
+def _seed_legacy_experiments_db(db_path: str) -> None:
+    import json
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE experiments (
+            experiment_id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            hypothesis TEXT NOT NULL,
+            strategy_family TEXT NOT NULL,
+            params_json TEXT NOT NULL,
+            seed INTEGER NOT NULL,
+            data_vintage_hash TEXT NOT NULL,
+            train_start TEXT NOT NULL,
+            train_end TEXT NOT NULL,
+            oos_start TEXT NOT NULL,
+            oos_end TEXT NOT NULL,
+            net_cagr REAL NOT NULL,
+            net_sharpe REAL NOT NULL,
+            max_drawdown REAL NOT NULL,
+            deflated_sharpe REAL NOT NULL,
+            status TEXT NOT NULL,
+            commit_hash TEXT NOT NULL,
+            approved_by TEXT,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO experiments (
+            experiment_id, fingerprint, hypothesis, strategy_family, params_json,
+            seed, data_vintage_hash, train_start, train_end, oos_start, oos_end,
+            net_cagr, net_sharpe, max_drawdown, deflated_sharpe, status,
+            commit_hash, approved_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "EXP-LEG-MIG-1",
+            "legacyfp12345678",
+            "Legacy momentum hypothesis",
+            "trend_momentum",
+            json.dumps({"lookback": 126}),
+            42,
+            "v-legacy-2025",
+            "2020-01-01",
+            "2023-12-31",
+            "2024-01-01",
+            "2024-12-31",
+            0.145,
+            0.92,
+            -0.175,
+            0.61,
+            "PASSED_WFA",
+            "abc1234",
+            None,
+            "2025-06-01T12:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_legacy_migration_emits_single_legacy_imported_event_and_is_idempotent(tmp_path):
+    db_path = str(tmp_path / "legacy_mig_events.db")
+    _seed_legacy_experiments_db(db_path)
+
+    reg1 = ExperimentRegistry(db_path)
+    assert reg1.unique_trial_count() == 1
+    assert reg1.verified_trial_count() == 0
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    trial = conn.execute("SELECT * FROM research_trials").fetchone()
+    conn.close()
+    assert trial is not None
+    assert trial["provenance_quality"] == "LEGACY_UNVERIFIED"
+    tfp = trial["trial_fingerprint"]
+
+    events = reg1.list_trial_events(tfp)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["event_type"] == "LEGACY_IMPORTED"
+    assert ev["previous_status"] is None
+    assert ev["new_status"] == "PASSED_WFA"
+    assert ev["net_cagr"] == pytest.approx(0.145)
+    assert ev["net_sharpe"] == pytest.approx(0.92)
+    assert ev["max_drawdown"] == pytest.approx(-0.175)
+    assert ev["deflated_sharpe"] == pytest.approx(0.61)
+    assert ev["created_at"] == "2025-06-01T12:00:00+00:00"
+
+    # Reopening does not duplicate events or change counts
+    reg2 = ExperimentRegistry(db_path)
+    assert reg2.unique_trial_count() == 1
+    assert reg2.verified_trial_count() == 0
+    assert len(reg2.list_trial_events(tfp)) == 1
+
+    # Even if experiments.trial_fingerprint is cleared to force a re-scan, INSERT OR IGNORE prevents dup events
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE experiments SET trial_fingerprint = '' WHERE experiment_id = 'EXP-LEG-MIG-1'")
+    conn.commit()
+    conn.close()
+
+    reg3 = ExperimentRegistry(db_path)
+    assert reg3.unique_trial_count() == 1
+    assert len(reg3.list_trial_events(tfp)) == 1
+
+
+def test_legacy_migration_rolls_back_atomically_when_event_insert_fails(tmp_path):
+    db_path = str(tmp_path / "legacy_mig_rollback.db")
+    _seed_legacy_experiments_db(db_path)
+
+    # Pre-create research_trial_events with a trigger that aborts event inserts during migration
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE research_trial_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trial_fingerprint TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            previous_status TEXT,
+            new_status TEXT NOT NULL,
+            net_cagr REAL,
+            net_sharpe REAL,
+            max_drawdown REAL,
+            deflated_sharpe REAL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER trg_fail_event_insert
+        BEFORE INSERT ON research_trial_events
+        BEGIN
+            SELECT RAISE(ABORT, 'simulated event insert failure');
+        END;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(sqlite3.IntegrityError, match="simulated event insert failure"):
+        ExperimentRegistry(db_path)
+
+    # Verify rollback: research_trials table/row and event row were rolled back atomically
+    conn = sqlite3.connect(db_path)
+    has_rt = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='research_trials'"
+    ).fetchone()[0]
+    trials_count = conn.execute("SELECT COUNT(*) FROM research_trials").fetchone()[0] if has_rt else 0
+    events_count = conn.execute("SELECT COUNT(*) FROM research_trial_events").fetchone()[0]
+    exp_cols = {r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()}
+    conn.execute("DROP TRIGGER trg_fail_event_insert")
+    conn.commit()
+    conn.close()
+    assert trials_count == 0
+    assert events_count == 0
+    assert "trial_fingerprint" not in exp_cols
+
+    # Once the fault is cleared, migration succeeds atomically with 1 trial and 1 LEGACY_IMPORTED event
+    reg = ExperimentRegistry(db_path)
+    assert reg.unique_trial_count() == 1
+    conn = sqlite3.connect(db_path)
+    ev_count = conn.execute("SELECT COUNT(*) FROM research_trial_events WHERE event_type = 'LEGACY_IMPORTED'").fetchone()[0]
+    conn.close()
+    assert ev_count == 1
