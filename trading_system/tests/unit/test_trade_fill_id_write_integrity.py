@@ -248,16 +248,14 @@ def test_multi_fill_receipt_validates_all_ids_atomically_before_mutation(tmp_pat
 
 @pytest.mark.parametrize("bot_kind", ["etf", "bond"])
 def test_real_restart_recovery_does_not_reapply_persisted_partial_fills(tmp_path, bot_kind):
-    import logging
-    from trading_system.app.bots.recovery_integrity import ensure_journal_integrity_and_replay
-
     bot = _make_etf_bot(tmp_path) if bot_kind == "etf" else _make_bond_bot(tmp_path)
     sym = "GOLDBEES.NS" if bot_kind == "etf" else "LIQUIDBEES.NS"
     px = 100.0 if bot_kind == "etf" else 1000.0
     prefix = "ETF" if bot_kind == "etf" else "BOND"
     now_dt = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc)
 
-    # Submit a real partial-fill order sequence through the SQLite order journal
+    # Explicitly configure adapter for partial fills before submitting the order
+    bot.order_journal.max_fill_ratio = 0.4
     receipt1 = bot.order_journal.submit_order(
         {
             "client_order_id": f"{prefix}-RESTART-1",
@@ -266,42 +264,55 @@ def test_real_restart_recovery_does_not_reapply_persisted_partial_fills(tmp_path
             "price_hint": px,
             "fee_bps": 10.0,
             "flat_fee": 0.0,
-            "max_fill_ratio": 0.4,
         }
     )
-    assert receipt1["fills"]
+    assert receipt1["status"] == "PARTIAL_FILL"
+    assert receipt1["cumulative_filled_quantity"] == 2.0
+    assert receipt1["remaining_quantity"] == 3.0
+    fills_after_first = bot.order_journal.get_all_fills()
+    assert len(fills_after_first) == 1
+
     applied1 = bot._apply_order_fill(sym, "BUY", receipt1, now_dt, is_incremental=False)
-    assert applied1 > 0
-    receipt2 = bot.order_journal.submit_order(
-        {
-            "client_order_id": f"{prefix}-RESTART-1",
-            "symbol": sym,
-            "quantity": 5,
-            "price_hint": px,
-            "fee_bps": 10.0,
-            "flat_fee": 0.0,
-            "max_fill_ratio": 1.0,
-        }
+    assert applied1 == 2
+
+    # Advance the actual open order to produce a second distinct SQLite fill
+    receipt2 = bot.order_journal.fill_remaining(
+        receipt1["order_id"],
+        fill_qty=3,
+        price_hint=px,
+        fee_bps=10.0,
     )
+    assert receipt2["status"] == "FILLED"
+    assert receipt2["cumulative_filled_quantity"] == 5.0
+    assert receipt2["remaining_quantity"] == 0.0
+    fills_after_second = bot.order_journal.get_all_fills()
+    assert len(fills_after_second) == 2
+    assert len({f["fill_id"] for f in fills_after_second}) == 2
+
     applied2 = bot._apply_order_fill(sym, "BUY", receipt2, now_dt, is_incremental=True)
+    assert applied2 == 3
     assert applied1 + applied2 == 5
     bot._save_state()
 
     cash_saved = bot.state["cash"]
     positions_saved = dict(bot.state["positions"])
     applied_ids_saved = list(bot.state["applied_fill_ids"])
+    assert len(applied_ids_saved) == 2
+    assert len(set(applied_ids_saved)) == 2
+    assert set(applied_ids_saved) == {f["fill_id"] for f in fills_after_second}
     with open(bot.trades_file, "r", encoding="utf-8", newline="") as fh:
         rows_saved = list(csv.DictReader(fh))
-    assert len(rows_saved) == len(applied_ids_saved)
+    assert len(rows_saved) == 2
+    assert {r["fill_id"] for r in rows_saved} == set(applied_ids_saved)
     assert all(r["fill_id"].strip() for r in rows_saved)
 
-    # Fresh runner instance over the exact same persisted files executes real startup recovery
+    # Fresh runner instance over the exact same persisted files triggers normal constructor startup recovery
     restarted = _make_etf_bot(tmp_path) if bot_kind == "etf" else _make_bond_bot(tmp_path)
-    ensure_journal_integrity_and_replay(restarted, bot_prefix=prefix, logger=logging.getLogger("test_restart"))
 
     assert restarted.state["cash"] == cash_saved
     assert restarted.state["positions"] == positions_saved
     assert restarted.state["applied_fill_ids"] == applied_ids_saved
+    assert len(restarted.order_journal.get_all_fills()) == 2
     with open(restarted.trades_file, "r", encoding="utf-8", newline="") as fh:
         rows_after = list(csv.DictReader(fh))
     assert rows_after == rows_saved
