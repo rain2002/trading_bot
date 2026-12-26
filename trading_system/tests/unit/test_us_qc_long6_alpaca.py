@@ -1275,6 +1275,31 @@ def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path
 
     # Explicit human-authorized recovery completes migration and preserves audit history
     st_pending = mod._load_state()
+    # Unauthorized operator or missing confirm MUST be rejected
+    with pytest.raises(RuntimeError, match="explicit confirmation"):
+        mod.authorize_manual_recovery(
+            st_pending,
+            authorized_by="operator-1",
+            approval_ref="INC-2026-1225",
+            broker=b2,
+            positions={"STK00": 10.0},
+            trades_csv_path=str(tmp_path / "trades.csv"),
+            now_utc=t0,
+            confirm=False,
+            allowed_operators=["operator-1"],
+        )
+    with pytest.raises(RuntimeError, match="not authorized"):
+        mod.authorize_manual_recovery(
+            st_pending,
+            authorized_by="intruder",
+            approval_ref="INC-2026-1225",
+            broker=b2,
+            positions={"STK00": 10.0},
+            trades_csv_path=str(tmp_path / "trades.csv"),
+            now_utc=t0,
+            confirm=True,
+            allowed_operators=["operator-1"],
+        )
     mod.authorize_manual_recovery(
         st_pending,
         authorized_by="operator-1",
@@ -1283,12 +1308,15 @@ def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path
         positions={"STK00": 10.0},
         trades_csv_path=str(tmp_path / "trades.csv"),
         now_utc=t0,
+        confirm=True,
+        allowed_operators=["operator-1"],
     )
     st_after = mod._load_state()
     assert orig_snap["last_rebal_ym"] == "2026-12"
     assert st_after["schema_version"] == 2
     assert st_after["migration_status"] == "MIGRATED"
     assert st_after["recovery_authorization_history"][0]["approval_ref"] == "INC-2026-1225"
+    assert st_after["recovery_authorization_history"][0]["outcome"] == "MIGRATED"
     baseline_after = dict(st_after["rebalance_baseline_positions"])
 
     # Repeated run after authorized recovery is idempotent and does NOT corrupt baseline/intents
@@ -3564,4 +3592,122 @@ def test_alpaca_workflow_state_validation_script_and_git_restore_semantics(tmp_p
     ):
         res = _run_validator(bad_payload)
         assert res.returncode != 0, f"Expected validator failure for payload={bad_payload!r}"
+
+
+def test_authorize_manual_recovery_auth_checks_and_failure_audit_preservation(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+    from trading_system.app.broker.alpaca import AlpacaBrokerAdapter
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    t0 = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+    oid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    _write_legacy_state_and_trades(
+        tmp_path,
+        state_override={"migration_status": "PENDING_MANUAL_REVIEW", "migration_evidence": {"reason": "TEST"}},
+        trade_rows=[{
+            "timestamp": "2026-12-08 01:57:00",
+            "session_date": "2026-12-08",
+            "mode": "MOM",
+            "symbol": "STK00",
+            "side": "buy",
+            "quantity": "10",
+            "price_hint": "100.0",
+            "status": "SUBMITTED",
+            "order_id": oid,
+        }],
+    )
+    trades_path = str(tmp_path / "trades.csv")
+    broker_ok = _MockBroker(
+        positions={"STK00": 10.0},
+        recent_orders=[{
+            "id": oid, "client_order_id": "cid-1", "symbol": "STK00", "side": "BUY",
+            "qty": 10, "filled_qty": 10, "filled_avg_price": 100.0, "status": "FILLED",
+            "submitted_at": "2026-12-08T01:57:00Z",
+        }],
+    )
+
+    # 1. Empty allowlist (no env var) fails closed
+    monkeypatch.delenv("QC_LONG6_RECOVERY_OPERATORS", raising=False)
+    with pytest.raises(RuntimeError, match="not authorized"):
+        mod.authorize_manual_recovery(
+            mod._load_state(), authorized_by="op1", approval_ref="INC-100",
+            broker=broker_ok, positions=None, trades_csv_path=trades_path, now_utc=t0, confirm=True,
+        )
+
+    # 2. Invalid/missing approval_ref fails closed
+    for bad_ref in ("", "x", "bad ref with spaces"):
+        with pytest.raises(RuntimeError, match="approval_ref"):
+            mod.authorize_manual_recovery(
+                mod._load_state(), authorized_by="op1", approval_ref=bad_ref,
+                broker=broker_ok, positions=None, trades_csv_path=trades_path,
+                now_utc=t0, confirm=True, allowed_operators=["op1"],
+            )
+
+    # 3. Unauthenticated / mock AlpacaBrokerAdapter fails closed
+    unauth = AlpacaBrokerAdapter(api_key="mock", api_secret="mock")
+    with pytest.raises(RuntimeError, match="unauthenticated or mock"):
+        mod.authorize_manual_recovery(
+            mod._load_state(), authorized_by="op1", approval_ref="INC-100",
+            broker=unauth, positions=None, trades_csv_path=trades_path,
+            now_utc=t0, confirm=True, allowed_operators=["op1"],
+        )
+
+    # 4. Reconciliation failure preserves PENDING_MANUAL_REVIEW and records audit outcome
+    broker_incomplete = _MockBroker(positions={}, recent_orders=[])
+    with pytest.raises(RuntimeError, match="LEGACY_ORDER_MISSING_FROM_BROKER_HISTORY"):
+        mod.authorize_manual_recovery(
+            mod._load_state(), authorized_by="op1", approval_ref="INC-101",
+            broker=broker_incomplete, positions=None, trades_csv_path=trades_path,
+            now_utc=t0, confirm=True, allowed_operators=["op1"],
+        )
+    st_failed = mod._load_state()
+    assert st_failed["migration_status"] == "PENDING_MANUAL_REVIEW"
+    assert st_failed["recovery_authorization_history"][-1]["outcome"] == "FAILED_PENDING_MANUAL_REVIEW"
+    assert st_failed["recovery_authorization_history"][-1]["approval_ref"] == "INC-101"
+
+
+def test_read_legacy_trades_csv_strict_validation(tmp_path):
+    import pytest
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    # Missing file
+    with pytest.raises(RuntimeError, match="missing"):
+        mod._read_legacy_trades_csv(str(tmp_path / "does_not_exist.csv"))
+
+    # Zero-byte file
+    zb = tmp_path / "zero.csv"
+    zb.write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="zero-byte"):
+        mod._read_legacy_trades_csv(str(zb))
+
+    # Headerless / missing columns
+    hdr = tmp_path / "bad_hdr.csv"
+    hdr.write_text("symbol,side\nAAPL,buy\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing required columns"):
+        mod._read_legacy_trades_csv(str(hdr))
+
+    # Malformed rows (bad side, non-positive qty, missing order_id, duplicate order_id)
+    for name, body in (
+        ("side", "symbol,side,quantity,order_id\nAAPL,HOLD,10,oid-1\n"),
+        ("qty0", "symbol,side,quantity,order_id\nAAPL,buy,0,oid-1\n"),
+        ("qtynan", "symbol,side,quantity,order_id\nAAPL,buy,nan,oid-1\n"),
+        ("nooid", "symbol,side,quantity,order_id\nAAPL,buy,10,\n"),
+        ("dupoid", "symbol,side,quantity,order_id\nAAPL,buy,10,oid-1\nMSFT,buy,5,oid-1\n"),
+    ):
+        p = tmp_path / f"{name}.csv"
+        p.write_text(body, encoding="utf-8")
+        with pytest.raises(RuntimeError):
+            mod._read_legacy_trades_csv(str(p))
+
+    # Explicitly verified empty trade history (valid header, 0 rows) succeeds returning []
+    empty_valid = tmp_path / "empty_valid.csv"
+    empty_valid.write_text("timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n", encoding="utf-8")
+    assert mod._read_legacy_trades_csv(str(empty_valid)) == []
+
+    # Valid row succeeds
+    ok = tmp_path / "ok.csv"
+    ok.write_text("symbol,side,quantity,order_id\nAAPL,buy,10,oid-1\n", encoding="utf-8")
+    rows = mod._read_legacy_trades_csv(str(ok))
+    assert len(rows) == 1 and rows[0]["order_id"] == "oid-1"
 

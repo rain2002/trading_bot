@@ -20,6 +20,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 import warnings
 from datetime import date, datetime, timedelta, timezone
@@ -1040,24 +1041,68 @@ def reconcile_positions_with_fills(
     return effective_pos, discrepancies
 
 
+_APPROVAL_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{3,63}$")
+
+
 def _read_legacy_trades_csv(trades_csv_path: str) -> List[Dict[str, str]]:
-    """Read historical trade records; fail closed on malformed CSV payloads."""
-    if not os.path.exists(trades_csv_path):
-        return []
+    """
+    Read and strictly validate historical trade records.
+    - Rejects missing, zero-byte, headerless, and malformed CSV files.
+    - Requires mandatory columns: symbol, side, quantity, order_id.
+    - Distinguishes an explicitly verified empty trade history (valid header, 0 rows)
+      from a missing, zero-byte, or corrupt artifact.
+    - Validates every non-empty row's symbol, side (BUY/SELL), finite positive
+      quantity, and non-empty unique order_id.
+    """
+    if not os.path.exists(trades_csv_path) or not os.path.isfile(trades_csv_path):
+        raise RuntimeError(f"Fail-Closed: Legacy trades CSV missing: {trades_csv_path}.")
+    if os.path.getsize(trades_csv_path) == 0:
+        raise RuntimeError(f"Fail-Closed: Legacy trades CSV is zero-byte/empty: {trades_csv_path}.")
     rows: List[Dict[str, str]] = []
+    seen_order_ids: set = set()
     try:
         with open(trades_csv_path, "r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
-            if not reader.fieldnames:
-                return []
+            if not reader.fieldnames or all(not (h or "").strip() for h in reader.fieldnames):
+                raise RuntimeError(f"Fail-Closed: Legacy trades CSV is headerless: {trades_csv_path}.")
+            clean_headers = [h.strip() for h in reader.fieldnames if h is not None]
             required_cols = {"symbol", "side", "quantity", "order_id"}
-            missing = required_cols - set(reader.fieldnames)
+            missing = required_cols - set(clean_headers)
             if missing:
                 raise RuntimeError(f"Fail-Closed: Legacy trades CSV missing required columns: {sorted(missing)}.")
-            for row in reader:
-                if not row or not any((v or "").strip() for v in row.values()):
+            for row_idx, raw_row in enumerate(reader, start=2):
+                if raw_row is None:
                     continue
-                rows.append({k: (v or "").strip() for k, v in row.items() if k is not None})
+                # Reject ragged rows with extra columns
+                if None in raw_row and raw_row[None]:
+                    raise RuntimeError(f"Fail-Closed: Malformed legacy trades CSV row {row_idx}: extra columns.")
+                if not any((v or "").strip() for v in raw_row.values()):
+                    continue
+                row = {k.strip(): (v or "").strip() for k, v in raw_row.items() if k is not None}
+                sym = row.get("symbol", "").replace(".", "-").upper()
+                side = row.get("side", "").upper()
+                qty_str = row.get("quantity", "")
+                oid = row.get("order_id", "")
+                if not sym:
+                    raise RuntimeError(f"Fail-Closed: Legacy trades CSV row {row_idx} missing symbol.")
+                if side not in ("BUY", "SELL"):
+                    raise RuntimeError(f"Fail-Closed: Legacy trades CSV row {row_idx} invalid side: {side!r}.")
+                if not oid:
+                    raise RuntimeError(f"Fail-Closed: Legacy trades CSV row {row_idx} missing order_id.")
+                if oid in seen_order_ids:
+                    raise RuntimeError(f"Fail-Closed: Legacy trades CSV row {row_idx} duplicate order_id: {oid!r}.")
+                try:
+                    qty = float(qty_str)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Fail-Closed: Legacy trades CSV row {row_idx} invalid quantity: {qty_str!r}."
+                    ) from exc
+                if not math.isfinite(qty) or qty <= 0.0:
+                    raise RuntimeError(
+                        f"Fail-Closed: Legacy trades CSV row {row_idx} non-finite/non-positive quantity: {qty_str!r}."
+                    )
+                seen_order_ids.add(oid)
+                rows.append(row)
     except RuntimeError:
         raise
     except Exception as exc:
@@ -1096,37 +1141,84 @@ def authorize_manual_recovery(
     authorized_by: str,
     approval_ref: str,
     broker: Any,
-    positions: Any,
+    positions: Any = None,
     trades_csv_path: str,
     now_utc: datetime,
+    confirm: bool = False,
+    allowed_operators: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Explicit, separately authorized human recovery path to resolve a state in
-    PENDING_MANUAL_REVIEW by recording authorization metadata and re-running full
-    fail-closed legacy bootstrap reconciliation.
+    PENDING_MANUAL_REVIEW.
 
-    Preserves prior migration_evidence and original_state_snapshot in
-    `recovery_authorization_history`. If reconciliation still fails, the state
-    remains PENDING_MANUAL_REVIEW.
+    Requirements:
+    - Explicit confirmation (`confirm=True`).
+    - Operator must belong to the explicit allowlist (`allowed_operators` or
+      `QC_LONG6_RECOVERY_OPERATORS` env var); empty allowlist fails closed.
+    - Valid approval reference matching `_APPROVAL_REF_RE`.
+    - Authenticated Alpaca PAPER broker (`base_url == PAPER_BASE_URL`,
+      `is_connected() is True`, non-mock/non-empty `api_key` if attribute present).
+    - Records operator identity, approval reference, timestamp, prior migration
+      evidence, and recovery outcome in `recovery_authorization_history`.
+    - Never accepts unauthenticated/incomplete broker history; if reconciliation
+      fails, preserves `PENDING_MANUAL_REVIEW` and records failure outcome.
     """
+    if confirm is not True:
+        raise RuntimeError("Fail-Closed: Manual recovery requires explicit confirmation (confirm=True).")
     if not isinstance(authorized_by, str) or not authorized_by.strip():
         raise RuntimeError("Fail-Closed: Manual recovery requires non-empty authorized_by.")
-    if not isinstance(approval_ref, str) or not approval_ref.strip():
-        raise RuntimeError("Fail-Closed: Manual recovery requires non-empty approval_ref.")
+    operator = authorized_by.strip()
+    if allowed_operators is None:
+        env_allow = os.getenv("QC_LONG6_RECOVERY_OPERATORS", "")
+        allow_set = {x.strip() for x in env_allow.split(",") if x.strip()}
+    else:
+        allow_set = {str(x).strip() for x in allowed_operators if str(x).strip()}
+    if not allow_set or operator not in allow_set:
+        raise RuntimeError(
+            f"Fail-Closed: Operator {operator!r} is not authorized for manual recovery "
+            f"(explicit allowlist required)."
+        )
+    if not isinstance(approval_ref, str) or not _APPROVAL_REF_RE.match(approval_ref.strip()):
+        raise RuntimeError(f"Fail-Closed: Invalid or missing approval_ref: {approval_ref!r}.")
     if state.get("migration_status") != "PENDING_MANUAL_REVIEW":
         raise RuntimeError(
             f"Fail-Closed: authorize_manual_recovery() requires migration_status='PENDING_MANUAL_REVIEW' "
             f"(got {state.get('migration_status')!r})."
         )
-    history = list(state.get("recovery_authorization_history") or [])
-    history.append({
-        "authorized_by": authorized_by.strip(),
+    # Require authenticated PAPER_ONLY broker access
+    if str(getattr(broker, "base_url", "")).rstrip("/") != PAPER_BASE_URL:
+        raise RuntimeError(
+            f"Fail-Closed: Manual recovery requires PAPER_ONLY broker endpoint (got {getattr(broker, 'base_url', None)!r})."
+        )
+    if hasattr(broker, "api_key") and (not broker.api_key or broker.api_key == "mock"):
+        raise RuntimeError("Fail-Closed: Manual recovery rejects unauthenticated or mock broker credentials.")
+    if not hasattr(broker, "is_connected") or broker.is_connected() is not True:
+        raise RuntimeError("Fail-Closed: Manual recovery requires authenticated connected Alpaca Paper broker.")
+
+    # Prefer live broker positions directly; validate if explicitly supplied (e.g. unit test).
+    auth_positions = broker.get_positions() if positions is None else positions
+
+    audit_entry: Dict[str, Any] = {
+        "authorized_by": operator,
         "approval_ref": approval_ref.strip(),
         "authorized_at": now_utc.isoformat(),
         "prior_migration_evidence": state.get("migration_evidence"),
-    })
+        "outcome": "IN_PROGRESS",
+    }
+    history = list(state.get("recovery_authorization_history") or [])
+    history.append(audit_entry)
     state["recovery_authorization_history"] = history
-    return bootstrap_legacy_state(state, broker, positions, trades_csv_path, now_utc)
+    try:
+        result = bootstrap_legacy_state(state, broker, auth_positions, trades_csv_path, now_utc)
+    except Exception as exc:
+        audit_entry["outcome"] = "FAILED_PENDING_MANUAL_REVIEW"
+        audit_entry["failure_reason"] = str(exc)
+        state["migration_status"] = "PENDING_MANUAL_REVIEW"
+        _save_state(state)
+        raise
+    audit_entry["outcome"] = "MIGRATED"
+    _save_state(state)
+    return result
 
 
 def bootstrap_legacy_state(
