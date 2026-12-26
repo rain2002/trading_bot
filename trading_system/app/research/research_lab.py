@@ -393,6 +393,23 @@ class ExperimentRegistry:
                     )
                 except Exception:
                     continue
+                self._verify_existing_trial_association(
+                    conn,
+                    experiment_id=str(row["experiment_id"]).strip(),
+                    trial_fp=trial_fp,
+                    legacy_fp=row["fingerprint"],
+                    hypothesis=row["hypothesis"],
+                    strategy_family=row["strategy_family"],
+                    params_json=row["params_json"],
+                    eval_cfg_json="{}",
+                    seed=int(row["seed"]),
+                    data_vintage_hash=row["data_vintage_hash"],
+                    commit_hash=commit_val,
+                    train_start=row["train_start"],
+                    train_end=row["train_end"],
+                    oos_start=row["oos_start"],
+                    oos_end=row["oos_end"],
+                )
                 if not row["trial_fingerprint"]:
                     conn.execute(
                         "UPDATE experiments SET trial_fingerprint = ? WHERE experiment_id = ?",
@@ -558,6 +575,83 @@ class ExperimentRegistry:
         legacy_fp = self.compute_fingerprint(exp.strategy_family, exp.params, exp.seed, exp.data_vintage_hash)
         return trial_fp, legacy_fp, commit, params_json, eval_cfg_json
 
+    @staticmethod
+    def _verify_existing_trial_association(
+        conn: sqlite3.Connection,
+        *,
+        experiment_id: str,
+        trial_fp: str,
+        legacy_fp: str,
+        hypothesis: str,
+        strategy_family: str,
+        params_json: str,
+        eval_cfg_json: str,
+        seed: int,
+        data_vintage_hash: str,
+        commit_hash: str,
+        train_start: str,
+        train_end: str,
+        oos_start: str,
+        oos_end: str,
+    ) -> Optional[sqlite3.Row]:
+        """
+        Enforces strict 1-to-1 binding between experiment_id and trial_fingerprint
+        and verifies persisted immutable provenance BEFORE treating a write as idempotent.
+        Must be called inside an active BEGIN IMMEDIATE transaction.
+        """
+        by_exp = conn.execute(
+            "SELECT trial_fingerprint FROM research_trials WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchall()
+        for row in by_exp:
+            if row["trial_fingerprint"] != trial_fp:
+                raise ValueError(
+                    f"FAIL_CLOSED: experiment_id={experiment_id!r} is already bound to a different "
+                    f"trial_fingerprint (existing={row['trial_fingerprint']}, new={trial_fp})."
+                )
+
+        exp_row = conn.execute(
+            "SELECT trial_fingerprint FROM experiments WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+        if exp_row is not None and exp_row["trial_fingerprint"] and exp_row["trial_fingerprint"] != trial_fp:
+            raise ValueError(
+                f"FAIL_CLOSED: experiment_id={experiment_id!r} is already bound in experiments to a different "
+                f"trial_fingerprint (existing={exp_row['trial_fingerprint']}, new={trial_fp})."
+            )
+
+        existing_trial = conn.execute(
+            "SELECT * FROM research_trials WHERE trial_fingerprint = ?",
+            (trial_fp,),
+        ).fetchone()
+        if existing_trial is not None:
+            if existing_trial["experiment_id"] != experiment_id:
+                raise ValueError(
+                    f"FAIL_CLOSED: trial_fingerprint={trial_fp} is already registered under a different "
+                    f"experiment_id (existing={existing_trial['experiment_id']!r}, new={experiment_id!r})."
+                )
+            immutable_checks = (
+                ("legacy_fingerprint", legacy_fp, existing_trial["legacy_fingerprint"]),
+                ("hypothesis", hypothesis, existing_trial["hypothesis"]),
+                ("strategy_family", strategy_family, existing_trial["strategy_family"]),
+                ("params_json", params_json, existing_trial["params_json"]),
+                ("evaluation_config_json", eval_cfg_json, existing_trial["evaluation_config_json"]),
+                ("seed", int(seed), int(existing_trial["seed"])),
+                ("data_vintage_hash", data_vintage_hash, existing_trial["data_vintage_hash"]),
+                ("commit_hash", commit_hash, existing_trial["commit_hash"]),
+                ("train_start", train_start, existing_trial["train_start"]),
+                ("train_end", train_end, existing_trial["train_end"]),
+                ("oos_start", oos_start, existing_trial["oos_start"]),
+                ("oos_end", oos_end, existing_trial["oos_end"]),
+            )
+            for field_name, supplied_val, stored_val in immutable_checks:
+                if supplied_val != stored_val:
+                    raise ValueError(
+                        f"FAIL_CLOSED: Persisted immutable provenance mismatch for '{field_name}' "
+                        f"on trial_fingerprint={trial_fp}: supplied={supplied_val!r}, persisted={stored_val!r}."
+                    )
+        return existing_trial
+
     def register_trial(self, exp: ExperimentRecord, *, require_evaluation_config: bool = True) -> str:
         """
         Registers a distinct trial BEFORE evaluation (idempotent on trial_fingerprint).
@@ -577,10 +671,23 @@ class ExperimentRegistry:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            existing_trial = conn.execute(
-                "SELECT provenance_quality FROM research_trials WHERE trial_fingerprint = ?",
-                (trial_fp,),
-            ).fetchone()
+            existing_trial = self._verify_existing_trial_association(
+                conn,
+                experiment_id=exp.experiment_id.strip(),
+                trial_fp=trial_fp,
+                legacy_fp=legacy_fp,
+                hypothesis=exp.hypothesis.strip(),
+                strategy_family=exp.strategy_family.strip(),
+                params_json=params_json,
+                eval_cfg_json=eval_cfg_json,
+                seed=int(exp.seed),
+                data_vintage_hash=exp.data_vintage_hash.strip(),
+                commit_hash=commit,
+                train_start=exp.train_start.strip(),
+                train_end=exp.train_end.strip(),
+                oos_start=exp.oos_start.strip(),
+                oos_end=exp.oos_end.strip(),
+            )
             if existing_trial is not None and existing_trial["provenance_quality"] != "VERIFIED":
                 conn.execute("ROLLBACK;")
                 raise ValueError(
@@ -817,6 +924,23 @@ class ExperimentRegistry:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            self._verify_existing_trial_association(
+                conn,
+                experiment_id=exp.experiment_id.strip(),
+                trial_fp=trial_fp,
+                legacy_fp=legacy_fp,
+                hypothesis=exp.hypothesis.strip(),
+                strategy_family=exp.strategy_family.strip(),
+                params_json=params_json,
+                eval_cfg_json=eval_cfg_json,
+                seed=int(exp.seed),
+                data_vintage_hash=exp.data_vintage_hash.strip(),
+                commit_hash=commit,
+                train_start=exp.train_start.strip(),
+                train_end=exp.train_end.strip(),
+                oos_start=exp.oos_start.strip(),
+                oos_end=exp.oos_end.strip(),
+            )
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO research_trials (
@@ -898,6 +1022,23 @@ class ExperimentRegistry:
                         f"FAIL_CLOSED: Cannot overwrite experiment_id={exp.experiment_id!r} with a different "
                         f"trial fingerprint (existing={existing_tfp}, new={trial_fp})."
                     )
+            self._verify_existing_trial_association(
+                conn,
+                experiment_id=exp.experiment_id.strip(),
+                trial_fp=trial_fp,
+                legacy_fp=legacy_fp,
+                hypothesis=exp.hypothesis.strip(),
+                strategy_family=exp.strategy_family.strip(),
+                params_json=params_json,
+                eval_cfg_json=eval_cfg_json,
+                seed=int(exp.seed),
+                data_vintage_hash=exp.data_vintage_hash.strip(),
+                commit_hash=commit,
+                train_start=exp.train_start.strip(),
+                train_end=exp.train_end.strip(),
+                oos_start=exp.oos_start.strip(),
+                oos_end=exp.oos_end.strip(),
+            )
             # Always append to immutable research_trials ledger (idempotent on trial_fingerprint).
             cur = conn.execute(
                 """

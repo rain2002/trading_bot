@@ -151,8 +151,9 @@ def test_deterministic_rerun_does_not_inflate_unique_trial_count(tmp_path, git_r
     reg = ExperimentRegistry(str(tmp_path / "exp.db"), repo_dir=repo_dir)
     fp1 = reg.register_trial(_make_exp(sha1, "EXP-1"))
     fp2 = reg.register_trial(_make_exp(sha1, "EXP-1"))
-    fp3 = reg.register_trial(_make_exp(sha1, "EXP-2-RERUN"))
-    assert fp1 == fp2 == fp3
+    assert fp1 == fp2
+    with pytest.raises(ValueError, match="already registered under a different experiment_id"):
+        reg.register_trial(_make_exp(sha1, "EXP-2-RERUN"))
     assert reg.unique_trial_count() == 1
     assert len(reg.list_trial_events(fp1)) == 1
 
@@ -745,3 +746,125 @@ def test_legacy_migration_rolls_back_atomically_when_event_insert_fails(tmp_path
     ev_count = conn.execute("SELECT COUNT(*) FROM research_trial_events WHERE event_type = 'LEGACY_IMPORTED'").fetchone()[0]
     conn.close()
     assert ev_count == 1
+
+
+def test_experiment_id_and_fingerprint_uniqueness_across_all_write_paths(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    db_path = str(tmp_path / "uniq_invariant.db")
+    reg = ExperimentRegistry(db_path, repo_dir=repo_dir)
+
+    base = _make_exp(sha1, "EXP-UNIQ-1", params={"lookback": 60})
+    fp1 = reg.register_trial(base)
+    assert reg.unique_trial_count() == 1
+    assert len(reg.list_trial_events(fp1)) == 1
+
+    # Same experiment_id and same fingerprint is idempotent
+    assert reg.register_trial(base) == fp1
+    assert reg.unique_trial_count() == 1
+    assert len(reg.list_trial_events(fp1)) == 1
+
+    # 1. Reuse experiment_id with different fingerprint fails across all 3 write paths
+    conflict_fp_exp = _make_exp(sha1, "EXP-UNIQ-1", params={"lookback": 120})
+    with pytest.raises(ValueError, match="already bound to a different trial_fingerprint"):
+        reg.register_trial(conflict_fp_exp)
+    with pytest.raises(ValueError, match="already bound to a different trial_fingerprint"):
+        reg.record_trial(conflict_fp_exp)
+    with pytest.raises(ValueError, match="already bound to a different trial_fingerprint"):
+        reg.record(conflict_fp_exp)
+    assert reg.unique_trial_count() == 1
+    assert len(reg.list_trial_events(fp1)) == 1
+
+    # 2. Reuse same fingerprint under a different experiment_id fails across all 3 write paths
+    conflict_id_exp = _make_exp(sha1, "EXP-UNIQ-OTHER", params={"lookback": 60})
+    with pytest.raises(ValueError, match="already registered under a different experiment_id"):
+        reg.register_trial(conflict_id_exp)
+    with pytest.raises(ValueError, match="already registered under a different experiment_id"):
+        reg.record_trial(conflict_id_exp)
+    with pytest.raises(ValueError, match="already registered under a different experiment_id"):
+        reg.record(conflict_id_exp)
+    assert reg.unique_trial_count() == 1
+    assert reg.get_trial(fp1)["experiment_id"] == "EXP-UNIQ-1"
+    assert len(reg.list_trial_events(fp1)) == 1
+
+    # 3. Direct record_trial() path also enforces experiment_id uniqueness independently of experiments table
+    leg1 = _make_exp(sha1, "EXP-REC-ONLY", params={"lookback": 30}, status="REJECTED")
+    lfp1 = reg.record_trial(leg1)
+    assert reg.record_trial(leg1) == lfp1
+    assert reg.unique_trial_count() == 2
+    assert len(reg.list_trial_events(lfp1)) == 1
+    leg_conflict = _make_exp(sha1, "EXP-REC-ONLY", params={"lookback": 90}, status="REJECTED")
+    with pytest.raises(ValueError, match="already bound to a different trial_fingerprint"):
+        reg.record_trial(leg_conflict)
+    assert reg.unique_trial_count() == 2
+
+    # 4. Tampered persisted immutable provenance detected on duplicate registration
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE research_trials SET hypothesis = 'corrupted' WHERE trial_fingerprint = ?", (fp1,))
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="Persisted immutable provenance mismatch for 'hypothesis'"):
+        reg.register_trial(base)
+    assert reg.unique_trial_count() == 2
+    assert len(reg.list_trial_events(fp1)) == 1
+
+
+def test_legacy_migration_fails_atomically_on_conflicting_association(tmp_path):
+    db_path = str(tmp_path / "legacy_mig_conflict.db")
+    _seed_legacy_experiments_db(db_path)
+
+    # Pre-seed research_trials with the SAME experiment_id bound to a different trial_fingerprint
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE research_trials (
+            trial_fingerprint TEXT PRIMARY KEY,
+            legacy_fingerprint TEXT NOT NULL,
+            experiment_id TEXT NOT NULL,
+            hypothesis TEXT NOT NULL,
+            strategy_family TEXT NOT NULL,
+            params_json TEXT NOT NULL,
+            evaluation_config_json TEXT NOT NULL,
+            seed INTEGER NOT NULL,
+            data_vintage_hash TEXT NOT NULL,
+            commit_hash TEXT NOT NULL,
+            train_start TEXT NOT NULL,
+            train_end TEXT NOT NULL,
+            oos_start TEXT NOT NULL,
+            oos_end TEXT NOT NULL,
+            status TEXT NOT NULL,
+            net_cagr REAL NOT NULL,
+            net_sharpe REAL NOT NULL,
+            max_drawdown REAL NOT NULL,
+            deflated_sharpe REAL NOT NULL,
+            created_at TEXT NOT NULL,
+            provenance_quality TEXT NOT NULL DEFAULT 'LEGACY_UNVERIFIED'
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO research_trials VALUES (
+            ?, 'otherlegacy', 'EXP-LEG-MIG-1', 'Other hyp', 'trend_momentum',
+            '{"lookback": 999}', '{}', 42, 'v-other', 'deadbeef',
+            '2020-01-01', '2023-12-31', '2024-01-01', '2024-12-31',
+            'PASSED_WFA', 0.1, 0.5, -0.2, 0.3, '2025-01-01T00:00:00+00:00', 'LEGACY_UNVERIFIED'
+        )
+        """,
+        ("a" * 64,),
+    )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(ValueError, match="already bound to a different trial_fingerprint"):
+        ExperimentRegistry(db_path)
+
+    # Original research_trials row preserved and no conflicting row/event created
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute("SELECT trial_fingerprint, experiment_id FROM research_trials").fetchall()
+    ev_table = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='research_trial_events'"
+    ).fetchone()[0]
+    ev_count = conn.execute("SELECT COUNT(*) FROM research_trial_events").fetchone()[0] if ev_table else 0
+    conn.close()
+    assert rows == [("a" * 64, "EXP-LEG-MIG-1")]
+    assert ev_count == 0
