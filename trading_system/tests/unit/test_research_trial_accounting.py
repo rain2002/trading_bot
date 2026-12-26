@@ -101,41 +101,105 @@ def test_dsr_uses_authoritative_count_including_current_trial_and_fails_closed(t
     rng = np.random.default_rng(123)
     rets = pd.Series(rng.normal(0.0007, 0.008, size=504))
     reg = ExperimentRegistry(str(tmp_path / "exp.db"))
-    tfp_persisted_1 = reg.record_trial(_make_exp("EXP-1", params={"lookback": 63}, status="REJECTED"))
-    reg.record_trial(_make_exp("EXP-2", params={"lookback": 126}, status="REJECTED"))
-    assert reg.unique_trial_count() == 2
+    for i in range(10):
+        reg.register_trial(_make_exp(f"EXP-SEED-{i}", params={"lookback": 20 + i}, status="REJECTED"))
+    assert reg.unique_trial_count() == 10
 
-    # Unpersisted current trial fingerprint increments count from 2 -> 3
-    new_exp = _make_exp("EXP-3", params={"lookback": 252})
-    tfp_new = reg.compute_trial_fingerprint(
-        strategy_family=new_exp.strategy_family,
-        hypothesis=new_exp.hypothesis,
-        params=new_exp.params,
-        seed=new_exp.seed,
-        data_vintage_hash=new_exp.data_vintage_hash,
-        commit_hash=new_exp.commit_hash,
-        train_start=new_exp.train_start,
-        train_end=new_exp.train_end,
-        oos_start=new_exp.oos_start,
-        oos_end=new_exp.oos_end,
-        evaluation_config=new_exp.evaluation_config,
+    # Two distinct UNPERSISTED evaluations must NOT both run with effective_trial_count == 11
+    exp_a = _make_exp("EXP-11", params={"lookback": 200}, status="STARTED")
+    exp_b = _make_exp("EXP-12", params={"lookback": 250}, status="STARTED")
+    fp_a = reg.compute_trial_fingerprint(
+        strategy_family=exp_a.strategy_family,
+        hypothesis=exp_a.hypothesis,
+        params=exp_a.params,
+        seed=exp_a.seed,
+        data_vintage_hash=exp_a.data_vintage_hash,
+        commit_hash=exp_a.commit_hash,
+        train_start=exp_a.train_start,
+        train_end=exp_a.train_end,
+        oos_start=exp_a.oos_start,
+        oos_end=exp_a.oos_end,
+        evaluation_config=exp_a.evaluation_config,
     )
-    rep_new = evaluate_net_robustness(
-        rets, registry=reg, current_trial_fingerprint=tfp_new, mc_paths=50, seed=7
+    fp_b = reg.compute_trial_fingerprint(
+        strategy_family=exp_b.strategy_family,
+        hypothesis=exp_b.hypothesis,
+        params=exp_b.params,
+        seed=exp_b.seed,
+        data_vintage_hash=exp_b.data_vintage_hash,
+        commit_hash=exp_b.commit_hash,
+        train_start=exp_b.train_start,
+        train_end=exp_b.train_end,
+        oos_start=exp_b.oos_start,
+        oos_end=exp_b.oos_end,
+        evaluation_config=exp_b.evaluation_config,
     )
-    assert rep_new.effective_trial_count == 3
+    with pytest.raises(ValueError, match="not registered"):
+        evaluate_net_robustness(rets, registry=reg, current_trial_fingerprint=fp_a, mc_paths=20)
+    with pytest.raises(ValueError, match="not registered"):
+        evaluate_net_robustness(rets, registry=reg, current_trial_fingerprint=fp_b, mc_paths=20)
+    with pytest.raises(ValueError, match="current_trial_fingerprint is required"):
+        evaluate_net_robustness(rets, registry=reg, mc_paths=20)
 
-    # Already-persisted trial fingerprint must NOT be double-counted (remains 2)
-    rep_existing = evaluate_net_robustness(
-        rets, registry=reg, current_trial_fingerprint=tfp_persisted_1, mc_paths=50, seed=7
+    # Sequential register -> evaluate produces strictly increasing counts: 11, then 12
+    reg_fp_a = reg.register_trial(exp_a)
+    assert reg_fp_a == fp_a
+    rep_a = evaluate_net_robustness(
+        rets, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_a, mc_paths=50, seed=7
     )
-    assert rep_existing.effective_trial_count == 2
-    assert rep_new.deflated_sharpe <= rep_existing.deflated_sharpe
+    assert rep_a.effective_trial_count == 11
 
-    # Verify DSR value matches compute_deflated_sharpe_ratio at effective_trial_count
+    reg_fp_b = reg.register_trial(exp_b)
+    assert reg_fp_b == fp_b
+    rep_b = evaluate_net_robustness(
+        rets, registry=reg, current_trial_fingerprint=fp_b, trial_provenance=exp_b, mc_paths=50, seed=7
+    )
+    assert rep_b.effective_trial_count == 12
+    assert rep_b.deflated_sharpe <= rep_a.deflated_sharpe
+
+    # Deterministic rerun does NOT inflate count
+    assert reg.register_trial(exp_b) == fp_b
+    rep_b_rerun = evaluate_net_robustness(
+        rets, registry=reg, current_trial_fingerprint=fp_b, trial_provenance=exp_b, mc_paths=50, seed=7
+    )
+    assert rep_b_rerun.effective_trial_count == 12
+
+    # Verify DSR matches compute_deflated_sharpe_ratio at effective_trial_count=12
     daily_cost = (1.0 * 2.0 * (15.0 / 10000.0)) / 252.0
-    expected_dsr = round(compute_deflated_sharpe_ratio(rets - daily_cost, trial_count=3), 4)
-    assert rep_new.deflated_sharpe == expected_dsr
+    expected_dsr = round(compute_deflated_sharpe_ratio(rets - daily_cost, trial_count=12), 4)
+    assert rep_b.deflated_sharpe == expected_dsr
+
+    # Fingerprint mismatch against actual trial_provenance fails closed
+    with pytest.raises(ValueError, match="does not match"):
+        evaluate_net_robustness(
+            rets, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_b, mc_paths=20
+        )
+
+    # Evaluation config cost mismatch fails closed
+    with pytest.raises(ValueError, match="Evaluation setting mismatch for 'cost_bps_one_way'"):
+        evaluate_net_robustness(
+            rets,
+            cost_bps_one_way=0.0,
+            registry=reg,
+            current_trial_fingerprint=fp_b,
+            trial_provenance=exp_b,
+            mc_paths=20,
+        )
+
+    # Failed trial finalized via finalize_trial remains counted without mutating provenance
+    reg.finalize_trial(
+        fp_a, status="FAILED", net_cagr=-1.0, net_sharpe=0.0, max_drawdown=-1.0, deflated_sharpe=0.0
+    )
+    trial_a = reg.get_trial(fp_a)
+    assert trial_a["status"] == "FAILED"
+    assert trial_a["hypothesis"] == exp_a.hypothesis
+    assert reg.unique_trial_count() == 12
+
+    # Smaller caller-supplied trial_count cannot undercount authoritative count
+    rep_lower = evaluate_net_robustness(
+        rets, trial_count=1, registry=reg, current_trial_fingerprint=fp_b, mc_paths=20, seed=7
+    )
+    assert rep_lower.effective_trial_count == 12
 
     # Malformed current_trial_fingerprint fails closed
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
@@ -143,11 +207,39 @@ def test_dsr_uses_authoritative_count_including_current_trial_and_fails_closed(t
 
     # Registry access failure must NOT silently fall back to trial_count=1
     class BrokenRegistry:
-        def unique_trial_count(self):
+        def get_trial(self, fp):
             raise sqlite3.DatabaseError("simulated corruption")
 
     with pytest.raises(sqlite3.DatabaseError, match="simulated corruption"):
-        evaluate_net_robustness(rets, registry=BrokenRegistry(), mc_paths=20)
+        evaluate_net_robustness(rets, registry=BrokenRegistry(), current_trial_fingerprint=fp_b, mc_paths=20)
+
+
+def test_register_trial_requires_material_eval_config_and_verified_commit(tmp_path):
+    reg = ExperimentRegistry(str(tmp_path / "strict.db"))
+    with pytest.raises(ValueError, match="evaluation_config"):
+        reg.register_trial(_make_exp("EXP-EMPTY-CFG", evaluation_config={}))
+    for bad_commit in ("   ", "unknown", "legacy-unknown", "None", "n/a"):
+        with pytest.raises(ValueError, match="commit_hash"):
+            reg.register_trial(_make_exp("EXP-BAD-COMMIT", commit_hash=bad_commit))
+    assert reg.unique_trial_count() == 0
+
+
+def test_update_experiment_outcome_preserves_immutable_trial_provenance(tmp_path):
+    reg = ExperimentRegistry(str(tmp_path / "exp_upd.db"))
+    exp = _make_exp("EXP-UPD-1", status="PASSED_WFA", approved_by=None)
+    reg.record(exp)
+    trial_before = reg.list_trials()[0]
+
+    reg.update_experiment_outcome("EXP-UPD-1", status="PAPER_SHADOW", approved_by="human-reviewer")
+    assert reg.get("EXP-UPD-1")["status"] == "PAPER_SHADOW"
+    assert reg.get("EXP-UPD-1")["approved_by"] == "human-reviewer"
+
+    trial_after = reg.list_trials()[0]
+    assert trial_after["hypothesis"] == trial_before["hypothesis"]
+    assert trial_after["params_json"] == trial_before["params_json"]
+    assert trial_after["commit_hash"] == trial_before["commit_hash"]
+    assert trial_after["evaluation_config_json"] == trial_before["evaluation_config_json"]
+    assert reg.unique_trial_count() == 1
 
 
 def test_database_restart_preserves_trial_count(tmp_path):

@@ -58,10 +58,26 @@ def _canonical_json_strict(value: Any, label: str) -> str:
         raise ValueError(f"FAIL_CLOSED: {label} is not canonically JSON-serializable: {exc}") from exc
 
 
+_PLACEHOLDER_COMMIT_HASHES = frozenset({"", "unknown", "none", "null", "n/a", "legacy-unknown"})
+
+
 def _require_nonempty_str(value: Any, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"FAIL_CLOSED: {label} must be a non-empty string (got {value!r}).")
     return value.strip()
+
+
+def _require_verified_commit_hash(value: Any) -> str:
+    cleaned = _require_nonempty_str(value, "commit_hash")
+    if cleaned.lower() in _PLACEHOLDER_COMMIT_HASHES:
+        raise ValueError(f"FAIL_CLOSED: Placeholder/unknown commit_hash is not allowed: {value!r}.")
+    return cleaned
+
+
+def _require_finite_float(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"FAIL_CLOSED: {label} must be a finite number (got {value!r}).")
+    return float(value)
 
 
 def _validate_sha256_hex(fp: Any, label: str = "trial_fingerprint") -> str:
@@ -287,16 +303,23 @@ class ExperimentRegistry:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-    def _validate_and_fingerprint_exp(self, exp: ExperimentRecord) -> Tuple[str, str, str, str, str]:
+    def _validate_and_fingerprint_exp(
+        self,
+        exp: ExperimentRecord,
+        *,
+        require_evaluation_config: bool = False,
+    ) -> Tuple[str, str, str, str, str]:
         _require_nonempty_str(exp.experiment_id, "experiment_id")
         _require_nonempty_str(exp.status, "status")
-        commit = (exp.commit_hash or get_current_commit_hash() or "").strip()
-        commit = _require_nonempty_str(commit, "commit_hash")
+        commit = _require_verified_commit_hash(exp.commit_hash or get_current_commit_hash() or "")
         params_json = _canonical_json_strict(exp.params, "params")
-        eval_cfg_json = _canonical_json_strict(
-            {} if exp.evaluation_config is None else exp.evaluation_config,
-            "evaluation_config",
-        )
+        eval_cfg = {} if exp.evaluation_config is None else exp.evaluation_config
+        eval_cfg_json = _canonical_json_strict(eval_cfg, "evaluation_config")
+        if require_evaluation_config and not eval_cfg:
+            raise ValueError(
+                "FAIL_CLOSED: evaluation_config must include material evaluation settings "
+                "(e.g., cost_bps_one_way, slippage_stress, validation window)."
+            )
         trial_fp = self.compute_trial_fingerprint(
             strategy_family=exp.strategy_family,
             hypothesis=exp.hypothesis,
@@ -308,10 +331,178 @@ class ExperimentRegistry:
             train_end=exp.train_end,
             oos_start=exp.oos_start,
             oos_end=exp.oos_end,
-            evaluation_config=exp.evaluation_config,
+            evaluation_config=eval_cfg,
         )
         legacy_fp = self.compute_fingerprint(exp.strategy_family, exp.params, exp.seed, exp.data_vintage_hash)
         return trial_fp, legacy_fp, commit, params_json, eval_cfg_json
+
+    def register_trial(self, exp: ExperimentRecord, *, require_evaluation_config: bool = True) -> str:
+        """
+        Registers a distinct trial BEFORE evaluation (idempotent on trial_fingerprint).
+        Fails closed on missing/placeholder provenance or empty evaluation_config.
+        """
+        trial_fp, legacy_fp, commit, params_json, eval_cfg_json = self._validate_and_fingerprint_exp(
+            exp,
+            require_evaluation_config=require_evaluation_config,
+        )
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO research_trials (
+                    trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
+                    strategy_family, params_json, evaluation_config_json, seed,
+                    data_vintage_hash, commit_hash, train_start, train_end,
+                    oos_start, oos_end, status, net_cagr, net_sharpe,
+                    max_drawdown, deflated_sharpe, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trial_fp,
+                    legacy_fp,
+                    exp.experiment_id.strip(),
+                    exp.hypothesis.strip(),
+                    exp.strategy_family.strip(),
+                    params_json,
+                    eval_cfg_json,
+                    int(exp.seed),
+                    exp.data_vintage_hash.strip(),
+                    commit,
+                    exp.train_start.strip(),
+                    exp.train_end.strip(),
+                    exp.oos_start.strip(),
+                    exp.oos_end.strip(),
+                    exp.status.strip() or "STARTED",
+                    float(exp.net_cagr),
+                    float(exp.net_sharpe),
+                    float(exp.max_drawdown),
+                    float(exp.deflated_sharpe),
+                    exp.created_at,
+                ),
+            )
+            conn.execute("COMMIT;")
+            return trial_fp
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def finalize_trial(
+        self,
+        trial_fingerprint: str,
+        *,
+        status: str,
+        net_cagr: float,
+        net_sharpe: float,
+        max_drawdown: float,
+        deflated_sharpe: float,
+    ) -> None:
+        """
+        Updates outcome columns ONLY for an already-registered trial.
+        Immutable provenance columns are never modified.
+        """
+        fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+        clean_status = _require_nonempty_str(status, "status")
+        cagr_v = _require_finite_float(net_cagr, "net_cagr")
+        sr_v = _require_finite_float(net_sharpe, "net_sharpe")
+        dd_v = _require_finite_float(max_drawdown, "max_drawdown")
+        dsr_v = _require_finite_float(deflated_sharpe, "deflated_sharpe")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                UPDATE research_trials
+                SET status = ?, net_cagr = ?, net_sharpe = ?, max_drawdown = ?, deflated_sharpe = ?
+                WHERE trial_fingerprint = ?
+                """,
+                (clean_status, cagr_v, sr_v, dd_v, dsr_v, fp),
+            )
+            if cur.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                raise ValueError(f"FAIL_CLOSED: Cannot finalize unknown trial_fingerprint={fp}.")
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def update_experiment_outcome(
+        self,
+        experiment_id: str,
+        *,
+        status: Optional[str] = None,
+        net_cagr: Optional[float] = None,
+        net_sharpe: Optional[float] = None,
+        max_drawdown: Optional[float] = None,
+        deflated_sharpe: Optional[float] = None,
+        approved_by: Optional[str] = None,
+    ) -> None:
+        """
+        Updates mutable outcome/approval metadata on `experiments` without
+        rewriting immutable trial provenance in `research_trials`.
+        """
+        exp_id = _require_nonempty_str(experiment_id, "experiment_id")
+        updates: List[str] = []
+        values: List[Any] = []
+        if status is not None:
+            updates.append("status = ?")
+            values.append(_require_nonempty_str(status, "status"))
+        if net_cagr is not None:
+            updates.append("net_cagr = ?")
+            values.append(_require_finite_float(net_cagr, "net_cagr"))
+        if net_sharpe is not None:
+            updates.append("net_sharpe = ?")
+            values.append(_require_finite_float(net_sharpe, "net_sharpe"))
+        if max_drawdown is not None:
+            updates.append("max_drawdown = ?")
+            values.append(_require_finite_float(max_drawdown, "max_drawdown"))
+        if deflated_sharpe is not None:
+            updates.append("deflated_sharpe = ?")
+            values.append(_require_finite_float(deflated_sharpe, "deflated_sharpe"))
+        if approved_by is not None:
+            updates.append("approved_by = ?")
+            values.append(_require_nonempty_str(approved_by, "approved_by"))
+        if not updates:
+            return
+        values.append(exp_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                f"UPDATE experiments SET {', '.join(updates)} WHERE experiment_id = ?",
+                tuple(values),
+            )
+            if cur.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                raise ValueError(f"FAIL_CLOSED: Cannot update unknown experiment_id={exp_id!r}.")
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def get_trial(self, trial_fingerprint: str) -> Optional[Dict[str, Any]]:
+        fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM research_trials WHERE trial_fingerprint = ?", (fp,)).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
 
     def record_trial(self, exp: ExperimentRecord) -> str:
         """Append-only recording of a distinct research trial (including REJECTED trials)."""
@@ -917,6 +1108,7 @@ def evaluate_net_robustness(
     trial_count: int = 1,
     registry: Optional[ExperimentRegistry] = None,
     current_trial_fingerprint: Optional[str] = None,
+    trial_provenance: Optional[ExperimentRecord] = None,
     mc_paths: int = 500,
     block_size: int = 10,
     block_sizes: Optional[Tuple[int, ...]] = None,
@@ -925,19 +1117,68 @@ def evaluate_net_robustness(
 ) -> RobustnessReport:
     """
     Evaluates net-of-cost performance (failing closed on incomplete `order_costs`),
-    50% slippage stress, Bailey-López de Prado Deflated Sharpe Ratio (linked to
-    `registry.unique_trial_count()`, never silently falling back on registry failure),
-    and block-length sensitivity Monte Carlo.
+    50% slippage stress, Bailey-López de Prado Deflated Sharpe Ratio (bound to a
+    persisted trial in `registry` when provided, never silently falling back on
+    registry failure or accepting unregistered trials), and block-length sensitivity
+    Monte Carlo.
     """
-    if current_trial_fingerprint is not None:
-        current_trial_fingerprint = _validate_sha256_hex(current_trial_fingerprint, "current_trial_fingerprint")
-
     registry_trials = 0
     if registry is not None:
+        if current_trial_fingerprint is None:
+            raise ValueError(
+                "FAIL_CLOSED: current_trial_fingerprint is required when registry is provided; "
+                "register the trial via registry.register_trial() before calling evaluate_net_robustness()."
+            )
+        current_trial_fingerprint = _validate_sha256_hex(current_trial_fingerprint, "current_trial_fingerprint")
+        # Verify the trial is already persisted in the append-only ledger (blocks unpersisted undercounting).
+        trial_row = registry.get_trial(current_trial_fingerprint)
+        if trial_row is None:
+            raise ValueError(
+                f"FAIL_CLOSED: Trial {current_trial_fingerprint} is not registered in ExperimentRegistry. "
+                "Call registry.register_trial() before DSR evaluation."
+            )
+        if trial_provenance is not None:
+            expected_fp = registry.compute_trial_fingerprint(
+                strategy_family=trial_provenance.strategy_family,
+                hypothesis=trial_provenance.hypothesis,
+                params=trial_provenance.params,
+                seed=trial_provenance.seed,
+                data_vintage_hash=trial_provenance.data_vintage_hash,
+                commit_hash=_require_verified_commit_hash(
+                    trial_provenance.commit_hash or get_current_commit_hash() or ""
+                ),
+                train_start=trial_provenance.train_start,
+                train_end=trial_provenance.train_end,
+                oos_start=trial_provenance.oos_start,
+                oos_end=trial_provenance.oos_end,
+                evaluation_config=trial_provenance.evaluation_config,
+            )
+            if expected_fp != current_trial_fingerprint:
+                raise ValueError(
+                    f"FAIL_CLOSED: Supplied trial_fingerprint ({current_trial_fingerprint}) does not match "
+                    f"trial_provenance fingerprint ({expected_fp})."
+                )
+        # Bind persisted evaluation_config numeric settings to actual call arguments when declared.
+        persisted_cfg = json.loads(trial_row.get("evaluation_config_json") or "{}")
+        actual_cfg_map = {
+            "annual_turnover": float(annual_turnover),
+            "cost_bps_one_way": float(cost_bps_one_way),
+            "mc_paths": float(mc_paths),
+            "block_size": float(block_size),
+            "seed": float(seed),
+        }
+        for key, actual_val in actual_cfg_map.items():
+            if key in persisted_cfg:
+                expected_val = float(persisted_cfg[key])
+                if not math.isclose(expected_val, actual_val, rel_tol=0.0, abs_tol=1e-9):
+                    raise ValueError(
+                        f"FAIL_CLOSED: Evaluation setting mismatch for '{key}': "
+                        f"registered={expected_val!r}, actual={actual_val!r}."
+                    )
         # Let registry access errors propagate (never silently fall back to a smaller count).
         registry_trials = registry.unique_trial_count()
-        if current_trial_fingerprint is not None and not registry.has_trial(current_trial_fingerprint):
-            registry_trials += 1
+        if registry_trials < 1:
+            raise RuntimeError("FAIL_CLOSED: Registered trial present yet unique_trial_count() < 1.")
 
     eff_trials = max(1, int(trial_count), registry_trials)
 
