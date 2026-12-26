@@ -1066,7 +1066,12 @@ def _read_legacy_trades_csv(trades_csv_path: str) -> List[Dict[str, str]]:
 
 
 def _needs_legacy_bootstrap(state: Dict[str, Any], trades_csv_path: str) -> bool:
-    """Determine whether state requires explicit legacy migration/bootstrap."""
+    """
+    Determine whether state requires explicit legacy migration/bootstrap.
+    Raises RuntimeError immediately if migration_status is PENDING_MANUAL_REVIEW
+    so automated runs never silently retry migration or bypass human authorization.
+    """
+    _ = trades_csv_path
     ver = state.get("schema_version")
     status = state.get("migration_status")
     if ver is not None:
@@ -1075,11 +1080,53 @@ def _needs_legacy_bootstrap(state: Dict[str, Any], trades_csv_path: str) -> bool
     if status is not None and status not in ("NOT_REQUIRED", "MIGRATED", "PENDING_MANUAL_REVIEW"):
         raise RuntimeError(f"Fail-Closed: Corrupted migration_status: {status!r}.")
     if status == "PENDING_MANUAL_REVIEW":
-        return True
+        raise RuntimeError(
+            "Fail-Closed: State is PENDING_MANUAL_REVIEW. Automatic migration retry and order planning "
+            "are blocked until explicit human-authorized recovery via authorize_manual_recovery()."
+        )
     if ver == STATE_SCHEMA_VERSION and status in ("NOT_REQUIRED", "MIGRATED"):
         return False
-    # Missing schema_version or migration_status -> legacy state if persisted or trade log exists
+    # Missing schema_version or migration_status -> legacy state requiring explicit bootstrap
     return True
+
+
+def authorize_manual_recovery(
+    state: Dict[str, Any],
+    *,
+    authorized_by: str,
+    approval_ref: str,
+    broker: Any,
+    positions: Any,
+    trades_csv_path: str,
+    now_utc: datetime,
+) -> Dict[str, Any]:
+    """
+    Explicit, separately authorized human recovery path to resolve a state in
+    PENDING_MANUAL_REVIEW by recording authorization metadata and re-running full
+    fail-closed legacy bootstrap reconciliation.
+
+    Preserves prior migration_evidence and original_state_snapshot in
+    `recovery_authorization_history`. If reconciliation still fails, the state
+    remains PENDING_MANUAL_REVIEW.
+    """
+    if not isinstance(authorized_by, str) or not authorized_by.strip():
+        raise RuntimeError("Fail-Closed: Manual recovery requires non-empty authorized_by.")
+    if not isinstance(approval_ref, str) or not approval_ref.strip():
+        raise RuntimeError("Fail-Closed: Manual recovery requires non-empty approval_ref.")
+    if state.get("migration_status") != "PENDING_MANUAL_REVIEW":
+        raise RuntimeError(
+            f"Fail-Closed: authorize_manual_recovery() requires migration_status='PENDING_MANUAL_REVIEW' "
+            f"(got {state.get('migration_status')!r})."
+        )
+    history = list(state.get("recovery_authorization_history") or [])
+    history.append({
+        "authorized_by": authorized_by.strip(),
+        "approval_ref": approval_ref.strip(),
+        "authorized_at": now_utc.isoformat(),
+        "prior_migration_evidence": state.get("migration_evidence"),
+    })
+    state["recovery_authorization_history"] = history
+    return bootstrap_legacy_state(state, broker, positions, trades_csv_path, now_utc)
 
 
 def bootstrap_legacy_state(
@@ -1388,10 +1435,16 @@ def run_cycle(
     cur_ym = f"{now_utc.year:04d}-{now_utc.month:02d}"
     session_date = now_utc.strftime("%Y-%m-%d")
 
-    # Step -1: Explicit legacy state bootstrap/migration before ANY order planning or submission.
-    if connected and not dry_run and _needs_legacy_bootstrap(state, TRADES_CSV):
+    # Step -1: Always enforce PENDING_MANUAL_REVIEW boundary even on dry_run or disconnected runs.
+    if state.get("migration_status") == "PENDING_MANUAL_REVIEW":
+        raise RuntimeError(
+            "Fail-Closed: State is PENDING_MANUAL_REVIEW. Automatic migration retry and order planning "
+            "are blocked until explicit human-authorized recovery via authorize_manual_recovery()."
+        )
+    needs_bootstrap = _needs_legacy_bootstrap(state, TRADES_CSV)
+    if connected and not dry_run and needs_bootstrap:
         bootstrap_legacy_state(state, broker, positions, TRADES_CSV, now_utc)
-    elif not dry_run and _needs_legacy_bootstrap(state, TRADES_CSV):
+    elif not dry_run and needs_bootstrap:
         raise RuntimeError("Fail-Closed: Legacy state migration requires connected Alpaca Paper broker.")
 
     # Step 0: Reconcile all open & locally pending orders from broker BEFORE planning new orders.

@@ -1199,6 +1199,16 @@ def test_legacy_bootstrap_blocks_on_open_orders_and_stale_positions(tmp_path, mo
     assert open_exec.submitted == []
 
     # 2. Filled historical order with stale position snapshot (positions={}) blocks bootstrap
+    stale_dir = tmp_path / "stale_pos"
+    stale_dir.mkdir(exist_ok=True)
+    mod = _patch_paths(monkeypatch, stale_dir)
+    _write_legacy_state_and_trades(
+        stale_dir,
+        trade_rows=[
+            {"timestamp": "2026-12-08 01:57:00", "session_date": "2026-12-08", "mode": "MOM",
+             "symbol": "STK00", "side": "buy", "quantity": "10", "price_hint": "100.0", "status": "SUBMITTED", "order_id": oid},
+        ],
+    )
     stale_broker = _MockBroker(
         positions={},
         recent_orders=[
@@ -1241,7 +1251,7 @@ def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path
         )
     orig_snap = mod._load_state()["migration_evidence"]["original_state_snapshot"]
 
-    # Restart with complete broker history -> completes migration cleanly and preserves original snapshot history
+    # Restart with complete broker history: automatic run_cycle() MUST STAY BLOCKED in PENDING_MANUAL_REVIEW
     b2 = _MockBroker(
         positions={"STK00": 10.0},
         recent_orders=[
@@ -1250,17 +1260,38 @@ def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path
         ],
     )
     e2 = _MockExecutor(b2)
-    mod.run_cycle(
-        skip_fundamentals=True, broker=b2, executor=e2,
-        closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+    with pytest.raises(RuntimeError, match="PENDING_MANUAL_REVIEW"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=b2, executor=e2,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert e2.submitted == []
+    # Dry-run also MUST NOT bypass PENDING_MANUAL_REVIEW
+    with pytest.raises(RuntimeError, match="PENDING_MANUAL_REVIEW"):
+        mod.run_cycle(
+            dry_run=True, skip_fundamentals=True, broker=b2, executor=e2,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+
+    # Explicit human-authorized recovery completes migration and preserves audit history
+    st_pending = mod._load_state()
+    mod.authorize_manual_recovery(
+        st_pending,
+        authorized_by="operator-1",
+        approval_ref="INC-2026-1225",
+        broker=b2,
+        positions={"STK00": 10.0},
+        trades_csv_path=str(tmp_path / "trades.csv"),
+        now_utc=t0,
     )
     st_after = mod._load_state()
     assert orig_snap["last_rebal_ym"] == "2026-12"
     assert st_after["schema_version"] == 2
     assert st_after["migration_status"] == "MIGRATED"
+    assert st_after["recovery_authorization_history"][0]["approval_ref"] == "INC-2026-1225"
     baseline_after = dict(st_after["rebalance_baseline_positions"])
 
-    # Repeated run does NOT re-run migration or corrupt baseline/intents
+    # Repeated run after authorized recovery is idempotent and does NOT corrupt baseline/intents
     mod.run_cycle(
         skip_fundamentals=True, broker=b2, executor=_MockExecutor(b2),
         closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
@@ -3519,8 +3550,16 @@ def test_alpaca_workflow_state_validation_script_and_git_restore_semantics(tmp_p
         "[]",                                                        # non-object JSON
         json.dumps({"strategy_id": "QC_US_LONG6_ALPACA_PAPER"}),     # missing required keys
         json.dumps({**valid_v2, "strategy_id": "OTHER"}),            # wrong strategy_id
+        json.dumps({**valid_v2, "risk_off": "false"}),               # non-bool risk_off
+        json.dumps({**valid_v2, "rebal_pending": 0}),                # non-bool rebal_pending
+        json.dumps({**valid_v2, "hwm": -1.0}),                       # negative hwm
+        json.dumps({**valid_v2, "hwm": True}),                       # bool hwm
+        json.dumps({**valid_v2, "hwm": "100000"}),                   # string hwm
+        json.dumps({**valid_v2, "last_rebal_ym": "2026-13"}),        # invalid month
+        json.dumps({**valid_v2, "last_rebal_ym": 202612}),           # non-string last_rebal_ym
         json.dumps({**valid_v2, "schema_version": 99}),              # incompatible schema_version
         json.dumps({**valid_v2, "schema_version": True}),            # bool schema_version
+        json.dumps({**valid_v2, "migration_status": "PENDING_MANUAL_REVIEW"}),  # blocked operational status
         json.dumps({**valid_v2, "migration_status": "BAD_STATUS"}),  # invalid migration_status
     ):
         res = _run_validator(bad_payload)

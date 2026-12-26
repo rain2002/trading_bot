@@ -74,7 +74,7 @@ jobs:
               fi
             done
             python - <<'PY'
-          import json, os, sys
+          import json, math, os, re, sys
           path = "trading_system/data/us_qc_long6_state.json"
           if not os.path.isfile(path) or os.path.getsize(path) == 0:
               sys.exit(f"Fail-Closed: Core state file missing or empty: {path}")
@@ -91,13 +91,25 @@ jobs:
               sys.exit(f"Fail-Closed: Core state JSON missing required keys: {missing}")
           if st.get("strategy_id") != "QC_US_LONG6_ALPACA_PAPER":
               sys.exit(f"Fail-Closed: Unexpected strategy_id: {st.get('strategy_id')!r}")
+          if not isinstance(st.get("risk_off"), bool):
+              sys.exit(f"Fail-Closed: risk_off must be bool (got {st.get('risk_off')!r})")
+          if not isinstance(st.get("rebal_pending"), bool):
+              sys.exit(f"Fail-Closed: rebal_pending must be bool (got {st.get('rebal_pending')!r})")
+          hwm = st.get("hwm")
+          if isinstance(hwm, bool) or not isinstance(hwm, (int, float)) or not math.isfinite(float(hwm)) or float(hwm) < 0.0:
+              sys.exit(f"Fail-Closed: hwm must be a finite non-negative number (got {hwm!r})")
+          ym = st.get("last_rebal_ym")
+          if ym is not None and (not isinstance(ym, str) or not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym)):
+              sys.exit(f"Fail-Closed: last_rebal_ym must be None or YYYY-MM (got {ym!r})")
           if "schema_version" in st:
               ver = st["schema_version"]
               if isinstance(ver, bool) or not isinstance(ver, int) or ver != 2:
                   sys.exit(f"Fail-Closed: Incompatible schema_version: {ver!r}")
           if "migration_status" in st:
               ms = st["migration_status"]
-              if ms not in ("NOT_REQUIRED", "MIGRATED", "PENDING_MANUAL_REVIEW"):
+              if ms == "PENDING_MANUAL_REVIEW":
+                  sys.exit("Fail-Closed: State is PENDING_MANUAL_REVIEW; explicit human-authorized recovery required.")
+              if ms not in ("NOT_REQUIRED", "MIGRATED"):
                   sys.exit(f"Fail-Closed: Invalid migration_status: {ms!r}")
           print("Core state validation passed (legacy state will run explicit migration if schema_version absent).")
           PY
