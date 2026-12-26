@@ -281,6 +281,19 @@ def _atomic_write_df(df: pd.DataFrame, path: str) -> None:
     os.replace(tmp_path, path)
 
 
+_INVALID_FILL_ID_PLACEHOLDERS = frozenset({"", "nan", "none", "null"})
+
+
+def validate_trade_fill_id(fill_id: Optional[str]) -> str:
+    """Validates and normalizes a fill_id for newly executed trade writes; fails closed on unusable values."""
+    if fill_id is None:
+        raise ValueError("FAIL_CLOSED: Missing fill_id for newly executed trade record.")
+    cleaned = str(fill_id).strip()
+    if cleaned.lower() in _INVALID_FILL_ID_PLACEHOLDERS:
+        raise ValueError(f"FAIL_CLOSED: Invalid fill_id {fill_id!r} for newly executed trade record.")
+    return cleaned
+
+
 def append_trade_idempotent(
     trades_file: str,
     bot_name: str,
@@ -298,6 +311,14 @@ def append_trade_idempotent(
     Atomically appends a trade row to `trades_file` under an ownership-aware file lock,
     deduplicating by `fill_id`. Returns True if a new row was written, False if skipped.
     """
+    side_upper = str(side).strip().upper()
+    if side_upper in ("BUY", "SELL"):
+        clean_fill_id = validate_trade_fill_id(fill_id)
+    elif fill_id is not None and str(fill_id) != "":
+        clean_fill_id = validate_trade_fill_id(fill_id)
+    else:
+        clean_fill_id = ""
+
     os.makedirs(os.path.dirname(trades_file), exist_ok=True)
     ts_str = (trade_timestamp or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
     record = {
@@ -311,7 +332,7 @@ def append_trade_idempotent(
         "fees_paid": round(fees, 2),
         "tax_paid": round(tax, 2),
         "net_cash_impact": round(total_cost, 2),
-        "fill_id": fill_id or "",
+        "fill_id": clean_fill_id,
     }
 
     with _file_lock(trades_file) as lease:
@@ -319,8 +340,10 @@ def append_trade_idempotent(
             existing_df = pd.read_csv(trades_file, dtype={"fill_id": str})
             if "fill_id" not in existing_df.columns:
                 existing_df["fill_id"] = ""
-            elif fill_id and fill_id in set(existing_df["fill_id"].dropna().astype(str)):
-                return False
+            elif clean_fill_id:
+                existing_ids = {str(v).strip() for v in existing_df["fill_id"].dropna().astype(str)}
+                if clean_fill_id in existing_ids:
+                    return False
             new_df = pd.concat([existing_df, pd.DataFrame([record])], ignore_index=True)
         else:
             new_df = pd.DataFrame([record])

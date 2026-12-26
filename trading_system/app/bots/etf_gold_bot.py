@@ -639,6 +639,8 @@ class ETFGoldsPaperRunner:
         is_incremental: bool = False,
     ) -> int:
         """Applies only un-applied individual fill records from a journal receipt."""
+        from trading_system.app.bots.recovery_integrity import validate_trade_fill_id
+
         fills = receipt.get("fills")
         if fills:
             total_applied = 0
@@ -646,7 +648,7 @@ class ETFGoldsPaperRunner:
                 total_applied += self._apply_single_fill(
                     sym=sym,
                     side=side,
-                    fill_id=str(f["fill_id"]),
+                    fill_id=validate_trade_fill_id(f.get("fill_id")),
                     order_id=str(receipt["order_id"]),
                     qty=abs(float(f["fill_qty"])),
                     fill_px=float(f["fill_price"]),
@@ -655,8 +657,13 @@ class ETFGoldsPaperRunner:
                 )
             return total_applied
 
-        order_id = str(receipt["order_id"])
-        fill_id = str(receipt.get("last_fill_id") or receipt.get("fill_id") or f"{order_id}#cum")
+        order_id = validate_trade_fill_id(receipt.get("order_id"))
+        if receipt.get("last_fill_id") is not None:
+            fill_id = validate_trade_fill_id(receipt["last_fill_id"])
+        elif receipt.get("fill_id") is not None:
+            fill_id = validate_trade_fill_id(receipt["fill_id"])
+        else:
+            fill_id = f"{order_id}#cum"
         if is_incremental and "last_fill_quantity" in receipt:
             qty = abs(float(receipt["last_fill_quantity"]))
             fill_px = float(receipt["last_fill_price"])
@@ -679,6 +686,9 @@ class ETFGoldsPaperRunner:
         now_dt: datetime,
     ) -> int:
         """Applies a single atomic fill event idempotently using its own fill_id, price, and fees."""
+        from trading_system.app.bots.recovery_integrity import validate_trade_fill_id
+
+        fill_id = validate_trade_fill_id(fill_id)
         applied_fills = self.state.setdefault("applied_fill_ids", [])
         if fill_id in applied_fills:
             return 0
