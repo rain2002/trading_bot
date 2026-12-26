@@ -103,6 +103,200 @@ def _winsorized_z(values: np.ndarray) -> np.ndarray:
 
 MIN_VALID_FUNDAMENTALS = 20
 REQUIRED_FUNDAMENTAL_FIELDS = ("roe", "gm", "de", "mcap")
+MAX_PRICE_STALENESS_SESSIONS = 1
+MAX_POSITION_WEIGHT_PCT = 0.15
+
+
+def validate_fresh_prices(
+    required_symbols: List[str],
+    closes: pd.DataFrame,
+    now_utc: datetime,
+    max_staleness_sessions: int = MAX_PRICE_STALENESS_SESSIONS,
+) -> Tuple[Dict[str, float], Dict[str, str]]:
+    """
+    Validate latest price and bar-date freshness for every required symbol
+    (both selected and held).
+
+    Uses trading-session (business-day) age rather than raw calendar days so
+    weekends do not trigger false staleness alerts:
+        age_sessions = len(pd.bdate_range(bar_date, ref_date)) - 1
+
+    Returns (valid_prices, failures) where failures maps symbol -> reason.
+    Never silently skips a held or selected ticker.
+    """
+    if max_staleness_sessions < 0:
+        raise ValueError(f"max_staleness_sessions must be >= 0 (got {max_staleness_sessions}).")
+    ref_ts = pd.Timestamp(now_utc)
+    if ref_ts.tzinfo is None:
+        ref_ts = ref_ts.tz_localize("UTC")
+    else:
+        ref_ts = ref_ts.tz_convert("UTC")
+    ref_date = ref_ts.normalize().tz_localize(None)
+
+    valid_prices: Dict[str, float] = {}
+    failures: Dict[str, str] = {}
+    for sym in sorted(set(required_symbols)):
+        if closes is None or closes.empty or sym not in closes.columns:
+            failures[sym] = "MISSING_PRICE_SERIES"
+            continue
+        raw_col = closes[sym]
+        if raw_col.empty:
+            failures[sym] = "EMPTY_PRICE_SERIES"
+            continue
+        # Check the latest row BEFORE dropna so a trailing NaN/Inf is never silently skipped.
+        raw_px = raw_col.iloc[-1]
+        if isinstance(raw_px, bool):
+            failures[sym] = f"INVALID_PRICE_VALUE:{raw_px!r}"
+            continue
+        try:
+            px = float(raw_px)
+        except (TypeError, ValueError):
+            failures[sym] = f"NON_NUMERIC_PRICE:{raw_px!r}"
+            continue
+        if not math.isfinite(px):
+            failures[sym] = f"NON_FINITE_PRICE:{raw_px!r}"
+            continue
+        if px <= 0.0:
+            failures[sym] = f"NON_POSITIVE_PRICE:{px!r}"
+            continue
+
+        try:
+            bar_ts = pd.Timestamp(raw_col.index[-1])
+            if pd.isna(bar_ts):
+                failures[sym] = "INVALID_PRICE_DATE:NaT"
+                continue
+            if bar_ts.tzinfo is not None:
+                bar_ts = bar_ts.tz_convert("UTC")
+            bar_date = bar_ts.normalize().tz_localize(None)
+        except Exception as exc:
+            failures[sym] = f"INVALID_PRICE_DATE:{exc}"
+            continue
+
+        if bar_date > ref_date:
+            failures[sym] = f"FUTURE_PRICE_DATE:{bar_date.date().isoformat()}>{ref_date.date().isoformat()}"
+            continue
+
+        age_sessions = max(0, len(pd.bdate_range(bar_date, ref_date)) - 1)
+        if age_sessions > max_staleness_sessions:
+            failures[sym] = (
+                f"STALE_PRICE_DATE:{bar_date.date().isoformat()}"
+                f"(age_sessions={age_sessions}>{max_staleness_sessions})"
+            )
+            continue
+        valid_prices[sym] = px
+
+    return valid_prices, failures
+
+
+def check_concentration_limits(
+    positions: Dict[str, float],
+    prices: Dict[str, float],
+    equity: float,
+    planned_orders: List[Dict[str, Any]],
+    max_weight_pct: float = MAX_POSITION_WEIGHT_PCT,
+    eps: float = 1e-9,
+) -> Dict[str, Any]:
+    """
+    Enforce hard per-symbol concentration ceiling independently of equal-weight
+    targets and rebalance tolerances.
+
+    - Fails closed if equity is non-finite or <= 0, or if any held or ordered
+      symbol lacks a finite positive price.
+    - Reports existing breaches (`cur_weight > max_weight_pct`).
+    - Rejects any BUY whose projected post-order weight exceeds `max_weight_pct`.
+    - Permits SELL orders that strictly reduce an existing position's exposure
+      (even when that position is currently above `max_weight_pct`), while
+      rejecting sells that would produce negative share quantities.
+    """
+    if isinstance(equity, bool) or not math.isfinite(float(equity)) or float(equity) <= 0.0:
+        return {
+            "ok": False,
+            "reason": f"INVALID_EQUITY_FOR_CONCENTRATION:{equity!r}",
+            "existing_breaches": {},
+            "projected_breaches": {},
+        }
+    eq = float(equity)
+    existing_breaches: Dict[str, float] = {}
+    projected_breaches: Dict[str, Dict[str, float]] = {}
+
+    for sym, qty in sorted(positions.items()):
+        q = float(qty or 0.0)
+        if sym == "SPY" or q <= 0.0:
+            continue
+        px = prices.get(sym)
+        if px is None or not math.isfinite(px) or px <= 0.0:
+            return {
+                "ok": False,
+                "reason": f"MISSING_VALUATION_PRICE_FOR_HELD:{sym}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        w = (q * px) / eq
+        if w > max_weight_pct + eps:
+            existing_breaches[sym] = round(w, 6)
+
+    for order in planned_orders:
+        sym = str(order.get("symbol") or "").replace(".", "-").upper()
+        side = str(order.get("side") or "").upper()
+        raw_qty = order.get("quantity", 0)
+        if isinstance(raw_qty, bool) or not math.isfinite(float(raw_qty)) or float(raw_qty) <= 0.0:
+            return {
+                "ok": False,
+                "reason": f"INVALID_ORDER_QTY_FOR_CONCENTRATION:{sym}:{raw_qty!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        ord_qty = float(raw_qty)
+        px = prices.get(sym)
+        if px is None or not math.isfinite(px) or px <= 0.0:
+            return {
+                "ok": False,
+                "reason": f"MISSING_VALUATION_PRICE_FOR_ORDER:{sym}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        cur_qty = float(positions.get(sym, 0.0))
+        if side == "BUY":
+            proj_qty = cur_qty + ord_qty
+            proj_w = (proj_qty * px) / eq
+            if proj_w > max_weight_pct + eps:
+                projected_breaches[sym] = {
+                    "side": "BUY",
+                    "current_weight": round((cur_qty * px) / eq, 6),
+                    "projected_weight": round(proj_w, 6),
+                    "max_weight": max_weight_pct,
+                }
+        elif side == "SELL":
+            proj_qty = cur_qty - ord_qty
+            if proj_qty < -eps:
+                return {
+                    "ok": False,
+                    "reason": f"SELL_EXCEEDS_POSITION_FOR_CONCENTRATION:{sym}:{ord_qty}>{cur_qty}",
+                    "existing_breaches": existing_breaches,
+                    "projected_breaches": projected_breaches,
+                }
+            # Reducing sells are explicitly permitted even when cur_weight > max_weight_pct.
+        else:
+            return {
+                "ok": False,
+                "reason": f"INVALID_ORDER_SIDE_FOR_CONCENTRATION:{sym}:{side!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+
+    if projected_breaches:
+        return {
+            "ok": False,
+            "reason": f"CONCENTRATION_LIMIT_BREACH:{sorted(projected_breaches.keys())}",
+            "existing_breaches": existing_breaches,
+            "projected_breaches": projected_breaches,
+        }
+    return {
+        "ok": True,
+        "reason": None,
+        "existing_breaches": existing_breaches,
+        "projected_breaches": {},
+    }
 
 
 def _validate_fundamental_record(sym: str, record: Any) -> Optional[Dict[str, float]]:
@@ -1169,7 +1363,29 @@ def run_cycle(
     if selected and not held:
         state["rebal_pending"] = True
 
-    prices = {sym: float(closes[sym].dropna().iloc[-1]) for sym in set(selected + held) if sym in closes.columns and not closes[sym].dropna().empty}
+    # Hard price-freshness gate for EVERY selected and held ticker (never silently skip a holding)
+    required_price_syms = sorted(set(selected + held))
+    prices, price_failures = validate_fresh_prices(
+        required_price_syms,
+        closes,
+        now_utc,
+        max_staleness_sessions=MAX_PRICE_STALENESS_SESSIONS,
+    )
+    if price_failures:
+        reason = f"PRICE_FRESHNESS_GATE_FAILED: {len(price_failures)} symbol(s) failed validation"
+        state["last_price_gate_failure"] = {
+            "timestamp": now_utc.isoformat(),
+            "session_date": session_date,
+            "max_staleness_sessions": MAX_PRICE_STALENESS_SESSIONS,
+            "failures": price_failures,
+            "reason": reason,
+        }
+        state["rebal_pending"] = True
+        if not dry_run:
+            _save_state(state)
+        raise RuntimeError(f"Fail-Closed: {reason}: {price_failures}. Order planning and submission blocked.")
+    state["last_price_gate_failure"] = None
+
     sells, buys = compute_rebalance_orders(selected, effective_positions, prices, equity, settled_cash) if state.get("rebal_pending") else ([], [])
 
     # Conservative account-wide unresolved-order policy:
@@ -1184,6 +1400,30 @@ def run_cycle(
     else:
         planned_sells = list(sells)
         planned_buys = list(buys)
+
+    # Hard per-symbol concentration gate (checked independently of equal-weight targets/tolerances)
+    conc_check = check_concentration_limits(
+        effective_positions,
+        prices,
+        equity,
+        planned_sells + planned_buys,
+        max_weight_pct=MAX_POSITION_WEIGHT_PCT,
+    )
+    if not conc_check["ok"]:
+        reason = f"CONCENTRATION_GATE_FAILED: {conc_check['reason']}"
+        state["last_concentration_gate_failure"] = {
+            "timestamp": now_utc.isoformat(),
+            "session_date": session_date,
+            "max_weight_pct": MAX_POSITION_WEIGHT_PCT,
+            "existing_breaches": conc_check["existing_breaches"],
+            "projected_breaches": conc_check["projected_breaches"],
+            "reason": reason,
+        }
+        state["rebal_pending"] = True
+        if not dry_run:
+            _save_state(state)
+        raise RuntimeError(f"Fail-Closed: {reason}. Order submission blocked.")
+    state["last_concentration_gate_failure"] = None
 
     executed_orders = []
     failed_orders = []

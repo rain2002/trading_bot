@@ -81,9 +81,9 @@ def test_compute_rebalance_orders_sells_first_then_cash_capped_buys():
 # P0 Order Lifecycle, Reconciliation & Recovery Regression Tests (Mocked)
 # ---------------------------------------------------------------------------
 
-def _make_mock_panels(n_tickers: int = 15, n_days: int = 260):
+def _make_mock_panels(n_tickers: int = 15, n_days: int = 260, end_date: str = "2026-12-24"):
     rng = np.random.default_rng(7)
-    dates = pd.bdate_range("2025-01-01", periods=n_days, tz="UTC")
+    dates = pd.bdate_range(end=end_date, periods=n_days, tz="UTC")
     closes = {"SPY": pd.Series(np.linspace(400.0, 500.0, n_days), index=dates)}
     vols = {"SPY": pd.Series(np.full(n_days, 50_000_000.0), index=dates)}
     tickers = []
@@ -780,7 +780,7 @@ def test_cross_rebalance_monthly_rollover_defers_orders_until_prior_fills_reconc
     from datetime import datetime, timezone
 
     mod = _patch_paths(monkeypatch, tmp_path)
-    tickers, closes, vols = _make_mock_panels()
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-31")
     broker = _MockBroker()
     executor = _MockExecutor(broker)
     t0 = datetime(2026, 12, 31, 16, 0, 0, tzinfo=timezone.utc)
@@ -859,7 +859,7 @@ def test_partial_fill_in_rebalance_a_followed_by_b_retries_only_unfilled_exposur
     from datetime import datetime, timezone
 
     mod = _patch_paths(monkeypatch, tmp_path)
-    tickers, closes, vols = _make_mock_panels()
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-31")
     broker = _MockBroker()
     executor = _MockExecutor(broker)
     t0 = datetime(2026, 12, 31, 16, 0, 0, tzinfo=timezone.utc)
@@ -915,7 +915,7 @@ def test_sell_fill_in_rebalance_a_followed_by_b_no_duplicate_sell(tmp_path, monk
     from datetime import datetime, timezone
 
     mod = _patch_paths(monkeypatch, tmp_path)
-    tickers, closes, vols = _make_mock_panels()
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-31")
     closes["OLD_EXIT"] = pd.Series(50.0, index=closes.index)
     vols["OLD_EXIT"] = pd.Series(1_000_000.0, index=vols.index)
 
@@ -964,7 +964,7 @@ def test_restart_across_rebalance_change_before_position_catchup(tmp_path, monke
     from datetime import datetime, timezone
 
     mod = _patch_paths(monkeypatch, tmp_path)
-    tickers, closes, vols = _make_mock_panels()
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-31")
     broker1 = _MockBroker()
     exec1 = _MockExecutor(broker1)
     t0 = datetime(2026, 12, 31, 16, 0, 0, tzinfo=timezone.utc)
@@ -1024,7 +1024,7 @@ def test_normal_consecutive_rebalances_after_prior_fills_reconcile(tmp_path, mon
     from datetime import datetime, timezone
 
     mod = _patch_paths(monkeypatch, tmp_path)
-    tickers, closes, vols = _make_mock_panels()
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-15")
     broker = _MockBroker()
     executor = _MockExecutor(broker)
 
@@ -1054,11 +1054,12 @@ def test_normal_consecutive_rebalances_after_prior_fills_reconcile(tmp_path, mon
     assert mod._load_state()["rebal_pending"] is False
     assert executor.submitted == []
 
-    # Month 2: rollover succeeds cleanly because Month 1 fills are fully reconciled
+    # Month 2: rollover succeeds cleanly because Month 1 fills are fully reconciled (fresh Dec 31 panel)
+    _, closes_m2, vols_m2 = _make_mock_panels(end_date="2026-12-31")
     executor.submitted.clear()
     mod.run_cycle(
         skip_fundamentals=True, broker=broker, executor=executor,
-        closes_override=closes, vols_override=vols, universe_override=tickers,
+        closes_override=closes_m2, vols_override=vols_m2, universe_override=tickers,
         now_utc_override=datetime(2027, 1, 2, 16, 0, 0, tzinfo=timezone.utc),
     )
     st_m2 = mod._load_state()
@@ -2964,4 +2965,177 @@ def test_empty_fresh_risk_off_lowvol_ranking_never_falls_back_to_mom(tmp_path, m
     assert st["rebal_pending"] is True
     assert st["last_rebal_ym"] == "2026-11"
     assert st["last_ranking_gate_failure"]["mode"] == "LOWVOL"
+
+
+def test_price_freshness_gate_fresh_stale_weekend_and_invalid_values():
+    from datetime import datetime, timezone
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    # Friday 2026-12-25 bar is fresh on Friday, Saturday, Sunday, and Monday (1 trading session),
+    # and STALE on Tuesday (2 trading sessions).
+    dates = pd.bdate_range(end="2026-12-25", periods=5, tz="UTC")
+    closes = pd.DataFrame({"AAPL": [100.0, 101.0, 102.0, 103.0, 104.0]}, index=dates)
+
+    for dt in (
+        datetime(2026, 12, 25, 22, 0, tzinfo=timezone.utc),  # Fri (age 0)
+        datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc),  # Sat (age 0)
+        datetime(2026, 12, 27, 16, 0, tzinfo=timezone.utc),  # Sun (age 0)
+        datetime(2026, 12, 28, 14, 0, tzinfo=timezone.utc),  # Mon (age 1)
+    ):
+        px, fails = mod.validate_fresh_prices(["AAPL"], closes, dt, max_staleness_sessions=1)
+        assert fails == {}
+        assert px["AAPL"] == 104.0
+
+    # Tuesday (age 2 > 1) -> STALE
+    px_stale, fails_stale = mod.validate_fresh_prices(
+        ["AAPL"], closes, datetime(2026, 12, 29, 14, 0, tzinfo=timezone.utc), max_staleness_sessions=1
+    )
+    assert "AAPL" in fails_stale and "STALE_PRICE_DATE" in fails_stale["AAPL"]
+    assert "AAPL" not in px_stale
+
+    # Missing, NaN, inf, zero, negative, and future-dated prices rejected
+    bad_df = pd.DataFrame({
+        "NAN_SYM": [100.0, 101.0, 102.0, 103.0, float("nan")],
+        "INF_SYM": [100.0, 101.0, 102.0, 103.0, float("inf")],
+        "ZERO_SYM": [100.0, 101.0, 102.0, 103.0, 0.0],
+        "NEG_SYM": [100.0, 101.0, 102.0, 103.0, -5.0],
+    }, index=dates)
+    now_ok = datetime(2026, 12, 25, 22, 0, tzinfo=timezone.utc)
+    _, bad_fails = mod.validate_fresh_prices(
+        ["MISSING_SYM", "NAN_SYM", "INF_SYM", "ZERO_SYM", "NEG_SYM"], bad_df, now_ok
+    )
+    assert set(bad_fails.keys()) == {"MISSING_SYM", "NAN_SYM", "INF_SYM", "ZERO_SYM", "NEG_SYM"}
+
+    # Future bar date rejected
+    fut_dates = pd.bdate_range(end="2026-12-30", periods=5, tz="UTC")
+    fut_df = pd.DataFrame({"FUT": [100.0] * 5}, index=fut_dates)
+    _, fut_fails = mod.validate_fresh_prices(["FUT"], fut_df, now_ok)
+    assert "FUT" in fut_fails and "FUTURE_PRICE_DATE" in fut_fails["FUT"]
+
+
+def test_missing_selected_and_held_prices_block_orders_and_persist_failure(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-24")
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Missing HELD ticker price MUST block all orders (never silently skip a holding!)
+    broker_held = _MockBroker(positions={"OLD_MISSING": 50.0}, cash=50_000.0, equity=100_000.0)
+    exec_held = _MockExecutor(broker_held)
+    with pytest.raises(RuntimeError, match="PRICE_FRESHNESS_GATE_FAILED"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker_held, executor=exec_held,
+            closes_override=closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert exec_held.submitted == []
+    st_held = mod._load_state()
+    assert st_held["rebal_pending"] is True
+    assert "OLD_MISSING" in st_held["last_price_gate_failure"]["failures"]
+
+    # 2. Restart after price-gate failure stays blocked with zero orders when price is still missing
+    broker_restart = _MockBroker(positions={"OLD_MISSING": 50.0}, cash=50_000.0, equity=100_000.0)
+    exec_restart = _MockExecutor(broker_restart)
+    with pytest.raises(RuntimeError, match="PRICE_FRESHNESS_GATE_FAILED"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker_restart, executor=exec_restart,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 25, 17, 0, 0, tzinfo=timezone.utc),
+        )
+    assert exec_restart.submitted == []
+
+    # 3. Missing SELECTED ticker price (stale > 1 session) blocks all orders
+    sub_dir = tmp_path / "sel_stale"
+    sub_dir.mkdir(exist_ok=True)
+    mod = _patch_paths(monkeypatch, sub_dir)
+    stale_closes = closes.copy()
+    mom_ranked, _, _ = mod.compute_qc_long6_rankings(closes, vols, quality_meta=None)
+    sel_sym = mom_ranked[0]
+    stale_closes.iloc[-5:, stale_closes.columns.get_loc(sel_sym)] = float("nan")
+    broker_sel = _MockBroker()
+    exec_sel = _MockExecutor(broker_sel)
+    with pytest.raises(RuntimeError, match="PRICE_FRESHNESS_GATE_FAILED"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker_sel, executor=exec_sel,
+            closes_override=stale_closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=t0,
+        )
+    assert exec_sel.submitted == []
+    assert sel_sym in mod._load_state()["last_price_gate_failure"]["failures"]
+
+
+def test_concentration_gate_existing_breach_projected_buy_breach_and_reducing_sell(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    # 1. Existing position above 15% ceiling + BUY that would push higher -> BLOCKED
+    res_buy_breach = mod.check_concentration_limits(
+        positions={"AAPL": 100.0},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=[{"symbol": "AAPL", "side": "buy", "quantity": 60}],  # 160*100/100k = 16% > 15%
+        max_weight_pct=0.15,
+    )
+    assert res_buy_breach["ok"] is False
+    assert "AAPL" in res_buy_breach["projected_breaches"]
+
+    # 2. Existing position at 25% (breach) + SELL reducing exposure -> PERMITTED
+    res_sell_reduce = mod.check_concentration_limits(
+        positions={"AAPL": 250.0},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=[{"symbol": "AAPL", "side": "sell", "quantity": 100}],
+        max_weight_pct=0.15,
+    )
+    assert res_sell_reduce["ok"] is True
+    assert "AAPL" in res_sell_reduce["existing_breaches"]
+
+    # 3. Missing valuation data for held position or invalid equity -> BLOCKED (fail closed)
+    res_missing_px = mod.check_concentration_limits(
+        positions={"AAPL": 10.0},
+        prices={},
+        equity=100_000.0,
+        planned_orders=[],
+        max_weight_pct=0.15,
+    )
+    assert res_missing_px["ok"] is False
+    assert "MISSING_VALUATION_PRICE_FOR_HELD" in res_missing_px["reason"]
+
+    res_bad_eq = mod.check_concentration_limits(
+        positions={"AAPL": 10.0},
+        prices={"AAPL": 100.0},
+        equity=0.0,
+        planned_orders=[],
+        max_weight_pct=0.15,
+    )
+    assert res_bad_eq["ok"] is False
+
+    # 4. Price spike pushing existing position over ceiling: new BUY blocked if projected > 15%
+    res_spike = mod.check_concentration_limits(
+        positions={"AAPL": 100.0},
+        prices={"AAPL": 140.0},  # 14% already from price rise
+        equity=100_000.0,
+        planned_orders=[{"symbol": "AAPL", "side": "buy", "quantity": 10}],  # 110*140/100k = 15.4% > 15%
+        max_weight_pct=0.15,
+    )
+    assert res_spike["ok"] is False
+
+    # 5. End-to-end run_cycle blocks orders when concentration gate fails and persists reason
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-24")
+    monkeypatch.setattr(mod, "MAX_POSITION_WEIGHT_PCT", 0.05)  # force ceiling below equal-weight 9.5% buy
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="CONCENTRATION_GATE_FAILED"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert executor.submitted == []
+    st = mod._load_state()
+    assert st["rebal_pending"] is True
+    assert st["last_concentration_gate_failure"] is not None
 

@@ -80,7 +80,7 @@ def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(us_runner, "EQUITY_LOG_CSV", str(tmp_path / "us_eq.csv"))
 
     # 1. Coverage < 85% raises Fail-Closed
-    dates = pd.bdate_range("2025-01-01", periods=260)
+    dates = pd.bdate_range(end=datetime.now(timezone.utc).date(), periods=260)
     small_close = pd.DataFrame({"SPY": np.linspace(400, 500, 260), "AAPL": np.linspace(150, 200, 260)}, index=dates)
     small_vol = pd.DataFrame({"SPY": np.full(260, 1e6), "AAPL": np.full(260, 1e6)}, index=dates)
     with patch.object(us_runner, "load_active_us_universe", return_value=["AAPL", "MSFT", "NVDA", "GOOG"]), \
@@ -101,7 +101,8 @@ def test_us_runner_coverage_dry_run_and_partial_failure(tmp_path, monkeypatch):
 
     # 2. Dry run does NOT write state or equity log
     with patch.object(us_runner, "load_active_us_universe", return_value=tickers), \
-         patch.object(us_runner, "_download_panels", return_value=(full_close, full_vol)):
+         patch.object(us_runner, "_download_panels", return_value=(full_close, full_vol)), \
+         patch.dict("os.environ", {"PAPER_API_KEY": "", "PAPER_API_SECRET": "", "ALPACA_API_KEY": "", "ALPACA_KEY": ""}):
         res = us_runner.run_cycle(dry_run=True, skip_fundamentals=True)
         assert res["status"] == "DRY_RUN"
         assert not (tmp_path / "us_state.json").exists()
