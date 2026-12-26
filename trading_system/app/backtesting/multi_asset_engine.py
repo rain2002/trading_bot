@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Dict, List
+import math
 import pandas as pd
 from sqlalchemy.orm import Session
 from trading_system.app.common.logger import get_logger
@@ -8,6 +9,51 @@ import uuid
 import json
 
 logger = get_logger("MultiAssetBacktester")
+
+
+def _normalize_event_date(ts: object, *, label: str):
+    if pd.isna(ts):
+        raise ValueError(f"FAIL_CLOSED: Invalid {label} timestamp: {ts!r}")
+    try:
+        parsed = pd.Timestamp(ts)
+    except Exception as exc:
+        raise ValueError(f"FAIL_CLOSED: Invalid {label} timestamp: {ts!r}") from exc
+    if pd.isna(parsed):
+        raise ValueError(f"FAIL_CLOSED: Invalid {label} timestamp: {ts!r}")
+    return parsed.date()
+
+
+def _extract_event_action_value(
+    sym: str,
+    col: str,
+    rows: pd.DataFrame,
+    current_time: object,
+) -> float:
+    non_zero_values: List[float] = []
+    for raw_val in rows[col].tolist():
+        if pd.isna(raw_val):
+            continue
+        try:
+            val = float(raw_val)
+        except Exception as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: Invalid {col} value for {sym} on {current_time}: {raw_val!r}"
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"FAIL_CLOSED: Invalid {col} value for {sym} on {current_time}: {raw_val!r}"
+            )
+        if val > 0.0:
+            non_zero_values.append(val)
+
+    if not non_zero_values:
+        return 0.0
+    first = non_zero_values[0]
+    if any(not math.isclose(v, first, rel_tol=0.0, abs_tol=1e-12) for v in non_zero_values[1:]):
+        raise ValueError(
+            f"FAIL_CLOSED: Ambiguous {col} values for {sym} on {current_time}: {non_zero_values!r}"
+        )
+    return first
 
 class MultiAssetBacktester:
     """
@@ -36,6 +82,8 @@ class MultiAssetBacktester:
         for sym in symbols:
             df = self.data_provider.fetch_historical_data(sym, start_date, end_date)
             if not df.empty:
+                for ts in df.index.tolist():
+                    _normalize_event_date(ts, label=f"{sym} index")
                 universe_data[sym] = df
                 all_dates.update(df.index.tolist())
                 
@@ -45,10 +93,13 @@ class MultiAssetBacktester:
             
         # Sort the global market timeline
         timeline = sorted(list(all_dates))
+        applied_splits: Dict[tuple, float] = {}
+        applied_dividends: Dict[tuple, float] = {}
         
         # 2. Event loop stepping through the global timeline
         for t_idx in range(len(timeline)):
             current_time = timeline[t_idx]
+            current_event_date = _normalize_event_date(current_time, label="timeline event")
             
             # Build strictly point-in-time data dictionary for the entire universe
             point_in_time_universe = {}
@@ -57,19 +108,40 @@ class MultiAssetBacktester:
                 if not pit_df.empty:
                     point_in_time_universe[sym] = pit_df.copy()
                     
-            # Check for Corporate Actions (Splits/Dividends) that occurred TODAY and apply them to the portfolio
+            # Check for Corporate Actions (Splits/Dividends) whose effective date matches current_time
             today_splits = {}
             today_dividends = {}
             
             for sym, pit_df in point_in_time_universe.items():
-                if 'stock splits' in pit_df.columns:
-                    today_split = pit_df['stock splits'].iloc[-1]
-                    if today_split > 0:
-                        today_splits[sym] = today_split
-                if 'dividends' in pit_df.columns:
-                    today_div = pit_df['dividends'].iloc[-1]
-                    if today_div > 0:
-                        today_dividends[sym] = today_div
+                event_rows = pit_df[pit_df.index == current_time]
+                if event_rows.empty:
+                    continue
+                if 'stock splits' in event_rows.columns:
+                    today_split = _extract_event_action_value(sym, 'stock splits', event_rows, current_time)
+                    if today_split > 0.0:
+                        key = (sym, current_event_date)
+                        if key in applied_splits:
+                            if not math.isclose(applied_splits[key], today_split, rel_tol=0.0, abs_tol=1e-12):
+                                raise ValueError(
+                                    f"FAIL_CLOSED: Ambiguous stock splits on event date {current_event_date} "
+                                    f"for {sym}: {applied_splits[key]!r} vs {today_split!r}"
+                                )
+                        else:
+                            applied_splits[key] = today_split
+                            today_splits[sym] = today_split
+                if 'dividends' in event_rows.columns:
+                    today_div = _extract_event_action_value(sym, 'dividends', event_rows, current_time)
+                    if today_div > 0.0:
+                        key = (sym, current_event_date)
+                        if key in applied_dividends:
+                            if not math.isclose(applied_dividends[key], today_div, rel_tol=0.0, abs_tol=1e-12):
+                                raise ValueError(
+                                    f"FAIL_CLOSED: Ambiguous dividends on event date {current_event_date} "
+                                    f"for {sym}: {applied_dividends[key]!r} vs {today_div!r}"
+                                )
+                        else:
+                            applied_dividends[key] = today_div
+                            today_dividends[sym] = today_div
                         
             # Apply Splits
             if today_splits:
