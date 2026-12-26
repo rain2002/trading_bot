@@ -60,6 +60,19 @@ def _canonical_json_strict(value: Any, label: str) -> str:
 
 _PLACEHOLDER_COMMIT_HASHES = frozenset({"", "unknown", "none", "null", "n/a", "legacy-unknown"})
 
+REQUIRED_EVALUATION_CONFIG_KEYS = (
+    "annual_turnover",
+    "cost_bps_one_way",
+    "slippage_stress_multiplier",
+    "mc_paths",
+    "block_size",
+    "block_sizes",
+    "seed",
+    "order_costs_sha256",
+)
+
+TERMINAL_TRIAL_STATUSES = frozenset({"COMPLETED", "PASSED_WFA", "REJECTED", "FAILED"})
+
 
 def _require_nonempty_str(value: Any, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -74,10 +87,99 @@ def _require_verified_commit_hash(value: Any) -> str:
     return cleaned
 
 
+def _require_full_commit_sha(value: Any) -> str:
+    cleaned = _require_verified_commit_hash(value)
+    if len(cleaned) != 40 or any(c not in "0123456789abcdef" for c in cleaned):
+        raise ValueError(
+            f"FAIL_CLOSED: commit_hash must be a full 40-char lowercase hexadecimal Git SHA (got {value!r})."
+        )
+    return cleaned
+
+
 def _require_finite_float(value: Any, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
         raise ValueError(f"FAIL_CLOSED: {label} must be a finite number (got {value!r}).")
     return float(value)
+
+
+def compute_order_costs_sha256(order_costs: Optional[pd.Series]) -> Optional[str]:
+    """Deterministic SHA-256 hash binding an order-cost series' exact dates and finite values."""
+    if order_costs is None:
+        return None
+    if not isinstance(order_costs, pd.Series):
+        raise ValueError(f"FAIL_CLOSED: order_costs must be a pandas Series or None (got {type(order_costs).__name__}).")
+    if order_costs.index.has_duplicates:
+        raise ValueError("FAIL_CLOSED: order_costs index contains duplicate timestamps.")
+    ordered = order_costs.sort_index()
+    entries = []
+    for ts, val in ordered.items():
+        if pd.isna(val) or isinstance(val, bool) or not math.isfinite(float(val)):
+            raise ValueError(f"FAIL_CLOSED: order_costs contains missing or non-finite value at {ts!r}: {val!r}")
+        entries.append([str(ts), float(val)])
+    payload = json.dumps(entries, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def validate_evaluation_config(eval_cfg: Any) -> Dict[str, Any]:
+    """Validates the complete mandatory evaluation configuration schema."""
+    if not isinstance(eval_cfg, dict):
+        raise ValueError(f"FAIL_CLOSED: evaluation_config must be a dict (got {type(eval_cfg).__name__}).")
+    missing = [k for k in REQUIRED_EVALUATION_CONFIG_KEYS if k not in eval_cfg]
+    if missing:
+        raise ValueError(f"FAIL_CLOSED: evaluation_config missing mandatory keys: {missing}.")
+
+    annual_turnover = _require_finite_float(eval_cfg["annual_turnover"], "evaluation_config.annual_turnover")
+    if annual_turnover < 0.0:
+        raise ValueError("FAIL_CLOSED: evaluation_config.annual_turnover must be >= 0.")
+    cost_bps = _require_finite_float(eval_cfg["cost_bps_one_way"], "evaluation_config.cost_bps_one_way")
+    if cost_bps < 0.0:
+        raise ValueError("FAIL_CLOSED: evaluation_config.cost_bps_one_way must be >= 0.")
+    slippage_mult = _require_finite_float(
+        eval_cfg["slippage_stress_multiplier"], "evaluation_config.slippage_stress_multiplier"
+    )
+    if slippage_mult < 1.0:
+        raise ValueError("FAIL_CLOSED: evaluation_config.slippage_stress_multiplier must be >= 1.0.")
+
+    mc_paths = eval_cfg["mc_paths"]
+    if isinstance(mc_paths, bool) or not isinstance(mc_paths, int) or mc_paths < 1:
+        raise ValueError(f"FAIL_CLOSED: evaluation_config.mc_paths must be int >= 1 (got {mc_paths!r}).")
+
+    block_size = eval_cfg["block_size"]
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 2:
+        raise ValueError(f"FAIL_CLOSED: evaluation_config.block_size must be int >= 2 (got {block_size!r}).")
+
+    block_sizes_raw = eval_cfg["block_sizes"]
+    if block_sizes_raw is not None:
+        if not isinstance(block_sizes_raw, (list, tuple)) or len(block_sizes_raw) == 0:
+            raise ValueError("FAIL_CLOSED: evaluation_config.block_sizes must be None or a non-empty list/tuple of ints.")
+        norm_bs = []
+        for b in block_sizes_raw:
+            if isinstance(b, bool) or not isinstance(b, int) or b < 2:
+                raise ValueError(f"FAIL_CLOSED: evaluation_config.block_sizes contains invalid entry: {b!r}.")
+            norm_bs.append(int(b))
+        block_sizes_norm: Optional[List[int]] = norm_bs
+    else:
+        block_sizes_norm = None
+
+    seed_val = eval_cfg["seed"]
+    if isinstance(seed_val, bool) or not isinstance(seed_val, int):
+        raise ValueError(f"FAIL_CLOSED: evaluation_config.seed must be an int (got {seed_val!r}).")
+
+    oc_hash = eval_cfg["order_costs_sha256"]
+    if oc_hash is not None:
+        oc_hash = _validate_sha256_hex(oc_hash, "evaluation_config.order_costs_sha256")
+
+    return {
+        **eval_cfg,
+        "annual_turnover": annual_turnover,
+        "cost_bps_one_way": cost_bps,
+        "slippage_stress_multiplier": slippage_mult,
+        "mc_paths": int(mc_paths),
+        "block_size": int(block_size),
+        "block_sizes": block_sizes_norm,
+        "seed": int(seed_val),
+        "order_costs_sha256": oc_hash,
+    }
 
 
 def _validate_sha256_hex(fp: Any, label: str = "trial_fingerprint") -> str:
@@ -308,18 +410,17 @@ class ExperimentRegistry:
         exp: ExperimentRecord,
         *,
         require_evaluation_config: bool = False,
+        require_full_commit_sha: bool = False,
     ) -> Tuple[str, str, str, str, str]:
         _require_nonempty_str(exp.experiment_id, "experiment_id")
         _require_nonempty_str(exp.status, "status")
-        commit = _require_verified_commit_hash(exp.commit_hash or get_current_commit_hash() or "")
+        raw_commit = exp.commit_hash or get_current_commit_hash() or ""
+        commit = _require_full_commit_sha(raw_commit) if require_full_commit_sha else _require_verified_commit_hash(raw_commit)
         params_json = _canonical_json_strict(exp.params, "params")
         eval_cfg = {} if exp.evaluation_config is None else exp.evaluation_config
+        if require_evaluation_config:
+            eval_cfg = validate_evaluation_config(eval_cfg)
         eval_cfg_json = _canonical_json_strict(eval_cfg, "evaluation_config")
-        if require_evaluation_config and not eval_cfg:
-            raise ValueError(
-                "FAIL_CLOSED: evaluation_config must include material evaluation settings "
-                "(e.g., cost_bps_one_way, slippage_stress, validation window)."
-            )
         trial_fp = self.compute_trial_fingerprint(
             strategy_family=exp.strategy_family,
             hypothesis=exp.hypothesis,
@@ -339,11 +440,17 @@ class ExperimentRegistry:
     def register_trial(self, exp: ExperimentRecord, *, require_evaluation_config: bool = True) -> str:
         """
         Registers a distinct trial BEFORE evaluation (idempotent on trial_fingerprint).
-        Fails closed on missing/placeholder provenance or empty evaluation_config.
+        Enforces initial status == 'STARTED', full 40-char commit SHA, and complete
+        mandatory evaluation_config schema.
         """
+        if str(exp.status).strip() != "STARTED":
+            raise ValueError(
+                f"FAIL_CLOSED: New trials must be registered with status='STARTED' (got {exp.status!r})."
+            )
         trial_fp, legacy_fp, commit, params_json, eval_cfg_json = self._validate_and_fingerprint_exp(
             exp,
             require_evaluation_config=require_evaluation_config,
+            require_full_commit_sha=True,
         )
         conn = self._connect()
         try:
@@ -373,7 +480,7 @@ class ExperimentRegistry:
                     exp.train_end.strip(),
                     exp.oos_start.strip(),
                     exp.oos_end.strip(),
-                    exp.status.strip() or "STARTED",
+                    "STARTED",
                     float(exp.net_cagr),
                     float(exp.net_sharpe),
                     float(exp.max_drawdown),
@@ -403,11 +510,18 @@ class ExperimentRegistry:
         deflated_sharpe: float,
     ) -> None:
         """
-        Updates outcome columns ONLY for an already-registered trial.
+        Transitions a registered 'STARTED' trial to a terminal outcome status.
         Immutable provenance columns are never modified.
+        Repeated finalization is idempotent only if status and metrics match identically;
+        any conflicting re-finalization fails closed.
         """
         fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
         clean_status = _require_nonempty_str(status, "status")
+        if clean_status not in TERMINAL_TRIAL_STATUSES:
+            raise ValueError(
+                f"FAIL_CLOSED: Invalid terminal trial status {clean_status!r} "
+                f"(expected one of {sorted(TERMINAL_TRIAL_STATUSES)})."
+            )
         cagr_v = _require_finite_float(net_cagr, "net_cagr")
         sr_v = _require_finite_float(net_sharpe, "net_sharpe")
         dd_v = _require_finite_float(max_drawdown, "max_drawdown")
@@ -415,7 +529,31 @@ class ExperimentRegistry:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            cur = conn.execute(
+            existing = conn.execute(
+                "SELECT status, net_cagr, net_sharpe, max_drawdown, deflated_sharpe "
+                "FROM research_trials WHERE trial_fingerprint = ?",
+                (fp,),
+            ).fetchone()
+            if existing is None:
+                conn.execute("ROLLBACK;")
+                raise ValueError(f"FAIL_CLOSED: Cannot finalize unknown trial_fingerprint={fp}.")
+            if existing["status"] != "STARTED":
+                same = (
+                    existing["status"] == clean_status
+                    and math.isclose(float(existing["net_cagr"]), cagr_v, abs_tol=1e-12)
+                    and math.isclose(float(existing["net_sharpe"]), sr_v, abs_tol=1e-12)
+                    and math.isclose(float(existing["max_drawdown"]), dd_v, abs_tol=1e-12)
+                    and math.isclose(float(existing["deflated_sharpe"]), dsr_v, abs_tol=1e-12)
+                )
+                if same:
+                    conn.execute("COMMIT;")
+                    return
+                conn.execute("ROLLBACK;")
+                raise ValueError(
+                    f"FAIL_CLOSED: Trial {fp} is already finalized with status={existing['status']!r}; "
+                    f"refusing conflicting re-finalization to {clean_status!r}."
+                )
+            conn.execute(
                 """
                 UPDATE research_trials
                 SET status = ?, net_cagr = ?, net_sharpe = ?, max_drawdown = ?, deflated_sharpe = ?
@@ -423,9 +561,6 @@ class ExperimentRegistry:
                 """,
                 (clean_status, cagr_v, sr_v, dd_v, dsr_v, fp),
             )
-            if cur.rowcount != 1:
-                conn.execute("ROLLBACK;")
-                raise ValueError(f"FAIL_CLOSED: Cannot finalize unknown trial_fingerprint={fp}.")
             conn.execute("COMMIT;")
         except Exception:
             try:
@@ -1114,67 +1249,109 @@ def evaluate_net_robustness(
     block_sizes: Optional[Tuple[int, ...]] = None,
     order_costs: Optional[pd.Series] = None,
     seed: int = 42,
+    slippage_stress_multiplier: float = 1.5,
 ) -> RobustnessReport:
     """
     Evaluates net-of-cost performance (failing closed on incomplete `order_costs`),
-    50% slippage stress, Bailey-López de Prado Deflated Sharpe Ratio (bound to a
-    persisted trial in `registry` when provided, never silently falling back on
-    registry failure or accepting unregistered trials), and block-length sensitivity
-    Monte Carlo.
+    slippage stress, Bailey-López de Prado Deflated Sharpe Ratio (strictly bound to
+    a registered trial and persisted provenance in `registry` when provided), and
+    block-length sensitivity Monte Carlo.
     """
+    slip_mult = _require_finite_float(slippage_stress_multiplier, "slippage_stress_multiplier")
+    if slip_mult < 1.0:
+        raise ValueError(f"FAIL_CLOSED: slippage_stress_multiplier must be >= 1.0 (got {slip_mult!r}).")
+
     registry_trials = 0
     if registry is not None:
         if current_trial_fingerprint is None:
             raise ValueError(
-                "FAIL_CLOSED: current_trial_fingerprint is required when registry is provided; "
-                "register the trial via registry.register_trial() before calling evaluate_net_robustness()."
+                "FAIL_CLOSED: current_trial_fingerprint is required when registry is provided."
+            )
+        if trial_provenance is None:
+            raise ValueError(
+                "FAIL_CLOSED: trial_provenance is required when registry is provided."
             )
         current_trial_fingerprint = _validate_sha256_hex(current_trial_fingerprint, "current_trial_fingerprint")
-        # Verify the trial is already persisted in the append-only ledger (blocks unpersisted undercounting).
+        prov_commit = _require_full_commit_sha(trial_provenance.commit_hash or get_current_commit_hash() or "")
+        prov_eval_cfg = validate_evaluation_config(trial_provenance.evaluation_config)
+        prov_params_json = _canonical_json_strict(trial_provenance.params, "params")
+        prov_eval_cfg_json = _canonical_json_strict(prov_eval_cfg, "evaluation_config")
+
+        expected_fp = ExperimentRegistry.compute_trial_fingerprint(
+            strategy_family=trial_provenance.strategy_family,
+            hypothesis=trial_provenance.hypothesis,
+            params=trial_provenance.params,
+            seed=trial_provenance.seed,
+            data_vintage_hash=trial_provenance.data_vintage_hash,
+            commit_hash=prov_commit,
+            train_start=trial_provenance.train_start,
+            train_end=trial_provenance.train_end,
+            oos_start=trial_provenance.oos_start,
+            oos_end=trial_provenance.oos_end,
+            evaluation_config=prov_eval_cfg,
+        )
+        if expected_fp != current_trial_fingerprint:
+            raise ValueError(
+                f"FAIL_CLOSED: Supplied trial_fingerprint ({current_trial_fingerprint}) does not match "
+                f"trial_provenance fingerprint ({expected_fp})."
+            )
+
+        # Verify the trial is already persisted and compare provenance field-by-field against DB.
         trial_row = registry.get_trial(current_trial_fingerprint)
         if trial_row is None:
             raise ValueError(
                 f"FAIL_CLOSED: Trial {current_trial_fingerprint} is not registered in ExperimentRegistry. "
                 "Call registry.register_trial() before DSR evaluation."
             )
-        if trial_provenance is not None:
-            expected_fp = registry.compute_trial_fingerprint(
-                strategy_family=trial_provenance.strategy_family,
-                hypothesis=trial_provenance.hypothesis,
-                params=trial_provenance.params,
-                seed=trial_provenance.seed,
-                data_vintage_hash=trial_provenance.data_vintage_hash,
-                commit_hash=_require_verified_commit_hash(
-                    trial_provenance.commit_hash or get_current_commit_hash() or ""
-                ),
-                train_start=trial_provenance.train_start,
-                train_end=trial_provenance.train_end,
-                oos_start=trial_provenance.oos_start,
-                oos_end=trial_provenance.oos_end,
-                evaluation_config=trial_provenance.evaluation_config,
-            )
-            if expected_fp != current_trial_fingerprint:
+        persisted_checks = (
+            ("strategy_family", trial_provenance.strategy_family.strip(), trial_row["strategy_family"]),
+            ("hypothesis", trial_provenance.hypothesis.strip(), trial_row["hypothesis"]),
+            ("params_json", prov_params_json, trial_row["params_json"]),
+            ("evaluation_config_json", prov_eval_cfg_json, trial_row["evaluation_config_json"]),
+            ("seed", int(trial_provenance.seed), int(trial_row["seed"])),
+            ("data_vintage_hash", trial_provenance.data_vintage_hash.strip(), trial_row["data_vintage_hash"]),
+            ("commit_hash", prov_commit, trial_row["commit_hash"]),
+            ("train_start", trial_provenance.train_start.strip(), trial_row["train_start"]),
+            ("train_end", trial_provenance.train_end.strip(), trial_row["train_end"]),
+            ("oos_start", trial_provenance.oos_start.strip(), trial_row["oos_start"]),
+            ("oos_end", trial_provenance.oos_end.strip(), trial_row["oos_end"]),
+        )
+        for field_name, supplied_val, stored_val in persisted_checks:
+            if supplied_val != stored_val:
                 raise ValueError(
-                    f"FAIL_CLOSED: Supplied trial_fingerprint ({current_trial_fingerprint}) does not match "
-                    f"trial_provenance fingerprint ({expected_fp})."
+                    f"FAIL_CLOSED: Provenance mismatch against persisted trial record for '{field_name}': "
+                    f"supplied={supplied_val!r}, persisted={stored_val!r}."
                 )
-        # Bind persisted evaluation_config numeric settings to actual call arguments when declared.
-        persisted_cfg = json.loads(trial_row.get("evaluation_config_json") or "{}")
-        actual_cfg_map = {
-            "annual_turnover": float(annual_turnover),
-            "cost_bps_one_way": float(cost_bps_one_way),
-            "mc_paths": float(mc_paths),
-            "block_size": float(block_size),
-            "seed": float(seed),
-        }
-        for key, actual_val in actual_cfg_map.items():
-            if key in persisted_cfg:
-                expected_val = float(persisted_cfg[key])
-                if not math.isclose(expected_val, actual_val, rel_tol=0.0, abs_tol=1e-9):
-                    raise ValueError(
-                        f"FAIL_CLOSED: Evaluation setting mismatch for '{key}': "
-                        f"registered={expected_val!r}, actual={actual_val!r}."
-                    )
+
+        # Compare EVERY actual evaluation setting and order_costs provenance against registered config.
+        persisted_cfg = validate_evaluation_config(json.loads(trial_row["evaluation_config_json"]))
+        actual_numeric = (
+            ("annual_turnover", float(annual_turnover)),
+            ("cost_bps_one_way", float(cost_bps_one_way)),
+            ("slippage_stress_multiplier", float(slip_mult)),
+            ("mc_paths", float(mc_paths)),
+            ("block_size", float(block_size)),
+            ("seed", float(seed)),
+        )
+        for key, actual_val in actual_numeric:
+            if not math.isclose(float(persisted_cfg[key]), actual_val, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError(
+                    f"FAIL_CLOSED: Evaluation setting mismatch for '{key}': "
+                    f"registered={persisted_cfg[key]!r}, actual={actual_val!r}."
+                )
+        actual_block_sizes = list(block_sizes) if block_sizes is not None else None
+        if persisted_cfg["block_sizes"] != actual_block_sizes:
+            raise ValueError(
+                f"FAIL_CLOSED: Evaluation setting mismatch for 'block_sizes': "
+                f"registered={persisted_cfg['block_sizes']!r}, actual={actual_block_sizes!r}."
+            )
+        actual_oc_hash = compute_order_costs_sha256(order_costs)
+        if persisted_cfg["order_costs_sha256"] != actual_oc_hash:
+            raise ValueError(
+                f"FAIL_CLOSED: order_costs provenance mismatch: "
+                f"registered={persisted_cfg['order_costs_sha256']!r}, actual={actual_oc_hash!r}."
+            )
+
         # Let registry access errors propagate (never silently fall back to a smaller count).
         registry_trials = registry.unique_trial_count()
         if registry_trials < 1:
@@ -1194,11 +1371,11 @@ def evaluate_net_robustness(
             raise ValueError("FAIL_CLOSED: order_costs contains missing or non-finite values for return dates.")
         aligned_costs = aligned_costs.astype(float)
         net_rets = rets - aligned_costs
-        stressed_rets = rets - (aligned_costs * 1.5)
+        stressed_rets = rets - (aligned_costs * slip_mult)
     else:
         daily_cost = (annual_turnover * 2.0 * (cost_bps_one_way / 10000.0)) / 252.0
         net_rets = rets - daily_cost
-        stressed_rets = rets - (daily_cost * 1.5)
+        stressed_rets = rets - (daily_cost * slip_mult)
 
     n_years = len(net_rets) / 252.0
     cum = float((1.0 + net_rets).prod())
