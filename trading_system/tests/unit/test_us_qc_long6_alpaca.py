@@ -1275,6 +1275,7 @@ def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path
 
     # Explicit human-authorized recovery completes migration and preserves audit history
     st_pending = mod._load_state()
+    monkeypatch.setenv("QC_LONG6_RECOVERY_OPERATORS", "operator-1")
     # Unauthorized operator or missing confirm MUST be rejected
     with pytest.raises(RuntimeError, match="explicit confirmation"):
         mod.authorize_manual_recovery(
@@ -1282,11 +1283,9 @@ def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path
             authorized_by="operator-1",
             approval_ref="INC-2026-1225",
             broker=b2,
-            positions={"STK00": 10.0},
             trades_csv_path=str(tmp_path / "trades.csv"),
             now_utc=t0,
             confirm=False,
-            allowed_operators=["operator-1"],
         )
     with pytest.raises(RuntimeError, match="not authorized"):
         mod.authorize_manual_recovery(
@@ -1294,22 +1293,18 @@ def test_legacy_bootstrap_restart_and_repeated_migration_are_idempotent(tmp_path
             authorized_by="intruder",
             approval_ref="INC-2026-1225",
             broker=b2,
-            positions={"STK00": 10.0},
             trades_csv_path=str(tmp_path / "trades.csv"),
             now_utc=t0,
             confirm=True,
-            allowed_operators=["operator-1"],
         )
     mod.authorize_manual_recovery(
         st_pending,
         authorized_by="operator-1",
         approval_ref="INC-2026-1225",
         broker=b2,
-        positions={"STK00": 10.0},
         trades_csv_path=str(tmp_path / "trades.csv"),
         now_utc=t0,
         confirm=True,
-        allowed_operators=["operator-1"],
     )
     st_after = mod._load_state()
     assert orig_snap["last_rebal_ym"] == "2026-12"
@@ -3627,44 +3622,74 @@ def test_authorize_manual_recovery_auth_checks_and_failure_audit_preservation(tm
         }],
     )
 
+    # 0. Caller-supplied positions and allowed_operators overrides are NOT accepted by signature
+    with pytest.raises(TypeError):
+        mod.authorize_manual_recovery(
+            mod._load_state(), authorized_by="op1", approval_ref="INC-100",
+            broker=broker_ok, positions={"STK00": 10.0}, trades_csv_path=trades_path,
+            now_utc=t0, confirm=True,
+        )
+    with pytest.raises(TypeError):
+        mod.authorize_manual_recovery(
+            mod._load_state(), authorized_by="op1", approval_ref="INC-100",
+            broker=broker_ok, allowed_operators=["op1"], trades_csv_path=trades_path,
+            now_utc=t0, confirm=True,
+        )
+
     # 1. Empty allowlist (no env var) fails closed
     monkeypatch.delenv("QC_LONG6_RECOVERY_OPERATORS", raising=False)
     with pytest.raises(RuntimeError, match="not authorized"):
         mod.authorize_manual_recovery(
             mod._load_state(), authorized_by="op1", approval_ref="INC-100",
-            broker=broker_ok, positions=None, trades_csv_path=trades_path, now_utc=t0, confirm=True,
+            broker=broker_ok, trades_csv_path=trades_path, now_utc=t0, confirm=True,
         )
+
+    monkeypatch.setenv("QC_LONG6_RECOVERY_OPERATORS", "op1")
 
     # 2. Invalid/missing approval_ref fails closed
     for bad_ref in ("", "x", "bad ref with spaces"):
         with pytest.raises(RuntimeError, match="approval_ref"):
             mod.authorize_manual_recovery(
                 mod._load_state(), authorized_by="op1", approval_ref=bad_ref,
-                broker=broker_ok, positions=None, trades_csv_path=trades_path,
-                now_utc=t0, confirm=True, allowed_operators=["op1"],
+                broker=broker_ok, trades_csv_path=trades_path, now_utc=t0, confirm=True,
             )
 
-    # 3. Unauthenticated / mock AlpacaBrokerAdapter fails closed
+    # 3. Unauthenticated / mock AlpacaBrokerAdapter fails closed AND is audited
     unauth = AlpacaBrokerAdapter(api_key="mock", api_secret="mock")
     with pytest.raises(RuntimeError, match="unauthenticated or mock"):
         mod.authorize_manual_recovery(
             mod._load_state(), authorized_by="op1", approval_ref="INC-100",
-            broker=unauth, positions=None, trades_csv_path=trades_path,
-            now_utc=t0, confirm=True, allowed_operators=["op1"],
+            broker=unauth, trades_csv_path=trades_path, now_utc=t0, confirm=True,
         )
+    assert mod._load_state()["recovery_authorization_history"][-1]["outcome"] == "FAILED_PENDING_MANUAL_REVIEW"
 
-    # 4. Reconciliation failure preserves PENDING_MANUAL_REVIEW and records audit outcome
+    # 4. Broker position retrieval failure is audited and preserves PENDING_MANUAL_REVIEW
+    class _FailPositionsBroker(_MockBroker):
+        def get_positions(self):
+            raise RuntimeError("Alpaca positions 503")
+
+    with pytest.raises(RuntimeError, match="positions 503"):
+        mod.authorize_manual_recovery(
+            mod._load_state(), authorized_by="op1", approval_ref="INC-102",
+            broker=_FailPositionsBroker(), trades_csv_path=trades_path, now_utc=t0, confirm=True,
+        )
+    st_pos_fail = mod._load_state()
+    assert st_pos_fail["migration_status"] == "PENDING_MANUAL_REVIEW"
+    assert st_pos_fail["recovery_authorization_history"][-1]["outcome"] == "FAILED_PENDING_MANUAL_REVIEW"
+    assert st_pos_fail["recovery_authorization_history"][-1]["approval_ref"] == "INC-102"
+
+    # 5. Reconciliation failure preserves PENDING_MANUAL_REVIEW and records audit outcome
     broker_incomplete = _MockBroker(positions={}, recent_orders=[])
     with pytest.raises(RuntimeError, match="LEGACY_ORDER_MISSING_FROM_BROKER_HISTORY"):
         mod.authorize_manual_recovery(
             mod._load_state(), authorized_by="op1", approval_ref="INC-101",
-            broker=broker_incomplete, positions=None, trades_csv_path=trades_path,
-            now_utc=t0, confirm=True, allowed_operators=["op1"],
+            broker=broker_incomplete, trades_csv_path=trades_path, now_utc=t0, confirm=True,
         )
     st_failed = mod._load_state()
     assert st_failed["migration_status"] == "PENDING_MANUAL_REVIEW"
     assert st_failed["recovery_authorization_history"][-1]["outcome"] == "FAILED_PENDING_MANUAL_REVIEW"
     assert st_failed["recovery_authorization_history"][-1]["approval_ref"] == "INC-101"
+    assert len(st_failed["recovery_authorization_history"]) == 3
 
 
 def test_read_legacy_trades_csv_strict_validation(tmp_path):

@@ -50,7 +50,6 @@ def main() -> None:
         authorized_by=args.authorized_by,
         approval_ref=args.approval_ref,
         broker=broker,
-        positions=None,  # Always pull authoritative positions directly from authenticated broker.
         trades_csv_path=TRADES_CSV,
         now_utc=datetime.now(timezone.utc),
         confirm=args.confirm,

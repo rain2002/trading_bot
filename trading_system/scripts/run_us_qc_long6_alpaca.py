@@ -1141,42 +1141,38 @@ def authorize_manual_recovery(
     authorized_by: str,
     approval_ref: str,
     broker: Any,
-    positions: Any = None,
     trades_csv_path: str,
     now_utc: datetime,
     confirm: bool = False,
-    allowed_operators: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Explicit, separately authorized human recovery path to resolve a state in
     PENDING_MANUAL_REVIEW.
 
-    Requirements:
-    - Explicit confirmation (`confirm=True`).
-    - Operator must belong to the explicit allowlist (`allowed_operators` or
-      `QC_LONG6_RECOVERY_OPERATORS` env var); empty allowlist fails closed.
-    - Valid approval reference matching `_APPROVAL_REF_RE`.
-    - Authenticated Alpaca PAPER broker (`base_url == PAPER_BASE_URL`,
-      `is_connected() is True`, non-mock/non-empty `api_key` if attribute present).
-    - Records operator identity, approval reference, timestamp, prior migration
-      evidence, and recovery outcome in `recovery_authorization_history`.
-    - Never accepts unauthenticated/incomplete broker history; if reconciliation
-      fails, preserves `PENDING_MANUAL_REVIEW` and records failure outcome.
+    Safety guarantees (enforced here, not left to callers):
+    - No caller-supplied `positions` override: always pulls authoritative positions
+      directly from the authenticated Alpaca PAPER broker.
+    - No caller-supplied `allowed_operators` override: always reads the explicit
+      allowlist from `QC_LONG6_RECOVERY_OPERATORS` (empty/invalid fails closed).
+    - Explicit confirmation (`confirm=True`) and `_APPROVAL_REF_RE`-validated `approval_ref`.
+    - Creates and persists an `IN_PROGRESS` audit entry BEFORE broker auth check,
+      position retrieval, order-history retrieval, CSV parsing, or reconciliation.
+    - Records `FAILED_PENDING_MANUAL_REVIEW` and preserves `PENDING_MANUAL_REVIEW`
+      plus prior `migration_evidence` / `recovery_authorization_history` on any failure.
+    - If audit persistence itself fails, raises without claiming the attempt was
+      recorded or succeeded.
     """
     if confirm is not True:
         raise RuntimeError("Fail-Closed: Manual recovery requires explicit confirmation (confirm=True).")
     if not isinstance(authorized_by, str) or not authorized_by.strip():
         raise RuntimeError("Fail-Closed: Manual recovery requires non-empty authorized_by.")
     operator = authorized_by.strip()
-    if allowed_operators is None:
-        env_allow = os.getenv("QC_LONG6_RECOVERY_OPERATORS", "")
-        allow_set = {x.strip() for x in env_allow.split(",") if x.strip()}
-    else:
-        allow_set = {str(x).strip() for x in allowed_operators if str(x).strip()}
+    env_allow = os.getenv("QC_LONG6_RECOVERY_OPERATORS", "")
+    allow_set = {x.strip() for x in env_allow.split(",") if x.strip()}
     if not allow_set or operator not in allow_set:
         raise RuntimeError(
             f"Fail-Closed: Operator {operator!r} is not authorized for manual recovery "
-            f"(explicit allowlist required)."
+            f"(explicit QC_LONG6_RECOVERY_OPERATORS allowlist required)."
         )
     if not isinstance(approval_ref, str) or not _APPROVAL_REF_RE.match(approval_ref.strip()):
         raise RuntimeError(f"Fail-Closed: Invalid or missing approval_ref: {approval_ref!r}.")
@@ -1185,19 +1181,8 @@ def authorize_manual_recovery(
             f"Fail-Closed: authorize_manual_recovery() requires migration_status='PENDING_MANUAL_REVIEW' "
             f"(got {state.get('migration_status')!r})."
         )
-    # Require authenticated PAPER_ONLY broker access
-    if str(getattr(broker, "base_url", "")).rstrip("/") != PAPER_BASE_URL:
-        raise RuntimeError(
-            f"Fail-Closed: Manual recovery requires PAPER_ONLY broker endpoint (got {getattr(broker, 'base_url', None)!r})."
-        )
-    if hasattr(broker, "api_key") and (not broker.api_key or broker.api_key == "mock"):
-        raise RuntimeError("Fail-Closed: Manual recovery rejects unauthenticated or mock broker credentials.")
-    if not hasattr(broker, "is_connected") or broker.is_connected() is not True:
-        raise RuntimeError("Fail-Closed: Manual recovery requires authenticated connected Alpaca Paper broker.")
 
-    # Prefer live broker positions directly; validate if explicitly supplied (e.g. unit test).
-    auth_positions = broker.get_positions() if positions is None else positions
-
+    # Persist IN_PROGRESS audit record BEFORE broker auth, position fetch, or reconciliation.
     audit_entry: Dict[str, Any] = {
         "authorized_by": operator,
         "approval_ref": approval_ref.strip(),
@@ -1208,7 +1193,21 @@ def authorize_manual_recovery(
     history = list(state.get("recovery_authorization_history") or [])
     history.append(audit_entry)
     state["recovery_authorization_history"] = history
+    _save_state(state)
+
     try:
+        # Require authenticated PAPER_ONLY broker access
+        if str(getattr(broker, "base_url", "")).rstrip("/") != PAPER_BASE_URL:
+            raise RuntimeError(
+                f"Fail-Closed: Manual recovery requires PAPER_ONLY broker endpoint "
+                f"(got {getattr(broker, 'base_url', None)!r})."
+            )
+        if hasattr(broker, "api_key") and (not broker.api_key or broker.api_key == "mock"):
+            raise RuntimeError("Fail-Closed: Manual recovery rejects unauthenticated or mock broker credentials.")
+        if not hasattr(broker, "is_connected") or broker.is_connected() is not True:
+            raise RuntimeError("Fail-Closed: Manual recovery requires authenticated connected Alpaca Paper broker.")
+
+        auth_positions = broker.get_positions()
         result = bootstrap_legacy_state(state, broker, auth_positions, trades_csv_path, now_utc)
     except Exception as exc:
         audit_entry["outcome"] = "FAILED_PENDING_MANUAL_REVIEW"
