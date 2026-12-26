@@ -107,99 +107,32 @@ MAX_PRICE_STALENESS_SESSIONS = 1
 MAX_POSITION_WEIGHT_PCT = 0.15
 
 
-def _easter_sunday(year: int) -> date:
-    """Anonymous Gregorian algorithm for Easter Sunday (used for Good Friday)."""
-    a = year % 19
-    b = year // 100
-    c = year % 100
-    d = b // 4
-    e = b % 4
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i = c // 4
-    k = c % 4
-    l = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l) // 451
-    month = (h + l - 7 * m + 114) // 31
-    day = ((h + l - 7 * m + 114) % 31) + 1
-    return date(year, month, day)
+_XNYS_CALENDAR: Any = None
 
 
-def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
-    first = date(year, month, 1)
-    offset = (weekday - first.weekday()) % 7
-    return first + timedelta(days=offset + 7 * (n - 1))
-
-
-def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
-    next_month = date(year + (month // 12), (month % 12) + 1, 1)
-    last = next_month - timedelta(days=1)
-    offset = (last.weekday() - weekday) % 7
-    return last - timedelta(days=offset)
-
-
-def _observed_nyse_holiday(d: date, allow_prior_friday: bool = True) -> Optional[date]:
-    if d.weekday() == 5:  # Saturday
-        return d - timedelta(days=1) if allow_prior_friday else None
-    if d.weekday() == 6:  # Sunday
-        return d + timedelta(days=1)
-    return d
-
-
-def _xnys_holidays_for_year(year: int) -> set:
-    """Standard full-day NYSE (XNYS) holidays per NYSE Rule 7.2."""
-    holidays: set = set()
-    # New Year's Day (Jan 1; Saturday Jan 1 is NOT observed on prior Dec 31)
-    ny = _observed_nyse_holiday(date(year, 1, 1), allow_prior_friday=False)
-    if ny is not None:
-        holidays.add(ny)
-    # MLK Day (3rd Monday in January)
-    holidays.add(_nth_weekday_of_month(year, 1, 0, 3))
-    # Presidents' Day (3rd Monday in February)
-    holidays.add(_nth_weekday_of_month(year, 2, 0, 3))
-    # Good Friday
-    holidays.add(_easter_sunday(year) - timedelta(days=2))
-    # Memorial Day (last Monday in May)
-    holidays.add(_last_weekday_of_month(year, 5, 0))
-    # Juneteenth (June 19, observed; NYSE holiday starting 2022)
-    if year >= 2022:
-        jt = _observed_nyse_holiday(date(year, 6, 19))
-        if jt is not None:
-            holidays.add(jt)
-    # Independence Day (July 4, observed)
-    ind = _observed_nyse_holiday(date(year, 7, 4))
-    if ind is not None:
-        holidays.add(ind)
-    # Labor Day (1st Monday in September)
-    holidays.add(_nth_weekday_of_month(year, 9, 0, 1))
-    # Thanksgiving Day (4th Thursday in November)
-    holidays.add(_nth_weekday_of_month(year, 11, 3, 4))
-    # Christmas Day (December 25, observed)
-    xmas = _observed_nyse_holiday(date(year, 12, 25))
-    if xmas is not None:
-        holidays.add(xmas)
-    return holidays
+def _get_xnys_calendar() -> Any:
+    """Lazily load authoritative XNYS calendar from exchange-calendars."""
+    global _XNYS_CALENDAR
+    if _XNYS_CALENDAR is None:
+        import exchange_calendars as xcals
+        _XNYS_CALENDAR = xcals.get_calendar("XNYS")
+    return _XNYS_CALENDAR
 
 
 def is_xnys_session(d: date) -> bool:
-    """Return True iff calendar date `d` is a scheduled full-day XNYS trading session."""
-    if d.weekday() >= 5:
-        return False
-    return d not in _xnys_holidays_for_year(d.year)
+    """Return True iff calendar date `d` is an official XNYS trading session."""
+    cal = _get_xnys_calendar()
+    return bool(cal.is_session(pd.Timestamp(d)))
 
 
 def count_xnys_sessions_between(bar_date: date, ref_date: date) -> int:
-    """Count XNYS trading sessions strictly after `bar_date` up to and including `ref_date`."""
+    """Count official XNYS trading sessions strictly after `bar_date` up to and including `ref_date`."""
     if ref_date <= bar_date:
         return 0
-    count = 0
-    cur = bar_date + timedelta(days=1)
-    while cur <= ref_date:
-        if is_xnys_session(cur):
-            count += 1
-        cur += timedelta(days=1)
-    return count
+    cal = _get_xnys_calendar()
+    start = pd.Timestamp(bar_date + timedelta(days=1))
+    end = pd.Timestamp(ref_date)
+    return int(len(cal.sessions_in_range(start, end)))
 
 
 def validate_fresh_prices(
@@ -407,9 +340,26 @@ def check_concentration_limits(
             "projected_breaches": projected_breaches,
         }
 
+    # Aggregate planned orders per normalized symbol before evaluating exposure.
+    agg_buys: Dict[str, float] = {}
+    agg_sells: Dict[str, float] = {}
     for order in planned_orders:
-        sym = str(order.get("symbol") or "").replace(".", "-").upper()
-        side = str(order.get("side") or "").upper()
+        if not isinstance(order, dict):
+            return {
+                "ok": False,
+                "reason": f"MALFORMED_ORDER_FOR_CONCENTRATION:{type(order).__name__}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        sym = str(order.get("symbol") or "").replace(".", "-").strip().upper()
+        side = str(order.get("side") or "").strip().upper()
+        if not sym:
+            return {
+                "ok": False,
+                "reason": "EMPTY_SYMBOL_IN_ORDER_FOR_CONCENTRATION",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
         raw_qty = order.get("quantity", 0)
         if isinstance(raw_qty, bool):
             return {
@@ -442,8 +392,29 @@ def check_concentration_limits(
                 "existing_breaches": existing_breaches,
                 "projected_breaches": projected_breaches,
             }
-        cur_qty = norm_positions.get(sym, 0.0)
         if side == "BUY":
+            agg_buys[sym] = agg_buys.get(sym, 0.0) + ord_qty
+        elif side == "SELL":
+            agg_sells[sym] = agg_sells.get(sym, 0.0) + ord_qty
+        else:
+            return {
+                "ok": False,
+                "reason": f"INVALID_ORDER_SIDE_FOR_CONCENTRATION:{sym}:{side!r}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+
+    for sym in sorted(set(agg_buys.keys()) | set(agg_sells.keys())):
+        if sym in agg_buys and sym in agg_sells:
+            return {
+                "ok": False,
+                "reason": f"CONTRADICTORY_BUY_AND_SELL_ORDERS:{sym}",
+                "existing_breaches": existing_breaches,
+                "projected_breaches": projected_breaches,
+            }
+        px = prices[sym]
+        cur_qty = norm_positions.get(sym, 0.0)
+        if sym in agg_buys:
             if existing_breaches:
                 return {
                     "ok": False,
@@ -454,7 +425,7 @@ def check_concentration_limits(
                     "existing_breaches": existing_breaches,
                     "projected_breaches": projected_breaches,
                 }
-            proj_qty = cur_qty + ord_qty
+            proj_qty = cur_qty + agg_buys[sym]
             proj_w = (proj_qty * px) / eq
             if proj_w > max_weight_pct + eps:
                 projected_breaches[sym] = {
@@ -463,12 +434,12 @@ def check_concentration_limits(
                     "projected_weight": round(proj_w, 6),
                     "max_weight": max_weight_pct,
                 }
-        elif side == "SELL":
-            proj_qty = cur_qty - ord_qty
+        else:
+            proj_qty = cur_qty - agg_sells[sym]
             if proj_qty < -eps:
                 return {
                     "ok": False,
-                    "reason": f"SELL_EXCEEDS_POSITION_FOR_CONCENTRATION:{sym}:{ord_qty}>{cur_qty}",
+                    "reason": f"SELL_EXCEEDS_POSITION_FOR_CONCENTRATION:{sym}:{agg_sells[sym]}>{cur_qty}",
                     "existing_breaches": existing_breaches,
                     "projected_breaches": projected_breaches,
                 }
@@ -482,13 +453,6 @@ def check_concentration_limits(
                     "existing_breaches": existing_breaches,
                     "projected_breaches": projected_breaches,
                 }
-        else:
-            return {
-                "ok": False,
-                "reason": f"INVALID_ORDER_SIDE_FOR_CONCENTRATION:{sym}:{side!r}",
-                "existing_breaches": existing_breaches,
-                "projected_breaches": projected_breaches,
-            }
 
     if projected_breaches:
         return {
@@ -1584,8 +1548,8 @@ def run_cycle(
     if selected and not held:
         state["rebal_pending"] = True
 
-    # Hard price-freshness gate for EVERY selected and held ticker (never silently skip a holding)
-    required_price_syms = sorted(set(selected + held))
+    # Hard price-freshness gate for EVERY selected and held ticker PLUS SPY (macro regime sensor)
+    required_price_syms = sorted(set(selected + held + ["SPY"]))
     prices, price_failures = validate_fresh_prices(
         required_price_syms,
         closes,

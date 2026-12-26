@@ -3274,3 +3274,148 @@ def test_concentration_strict_breach_blocking_invalid_quantities_and_spy(tmp_pat
         assert spy_exec.submitted == []
         assert mod._load_state()["rebal_pending"] is True
 
+
+def test_concentration_aggregates_orders_by_normalized_symbol():
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    # 1. Two individually acceptable BUY orders (8% + 8% = 16% > 15%) -> REJECTED
+    r_two_buys = mod.check_concentration_limits(
+        positions={},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=[
+            {"symbol": "AAPL", "side": "buy", "quantity": 80},
+            {"symbol": "AAPL", "side": "buy", "quantity": 80},
+        ],
+        max_weight_pct=0.15,
+    )
+    assert r_two_buys["ok"] is False
+    assert "AAPL" in r_two_buys["projected_breaches"]
+    assert r_two_buys["projected_breaches"]["AAPL"]["projected_weight"] == 0.16
+
+    # 2. Duplicate symbols with different formatting (BRK.B + brk-b = 16% > 15%) -> REJECTED
+    r_fmt_dup = mod.check_concentration_limits(
+        positions={},
+        prices={"BRK-B": 100.0},
+        equity=100_000.0,
+        planned_orders=[
+            {"symbol": "BRK.B", "side": "buy", "quantity": 80},
+            {"symbol": "brk-b", "side": "buy", "quantity": 80},
+        ],
+        max_weight_pct=0.15,
+    )
+    assert r_fmt_dup["ok"] is False
+    assert "BRK-B" in r_fmt_dup["projected_breaches"]
+
+    # 3. Multiple SELL orders whose aggregate exceeds holding (60 + 60 = 120 > 100) -> REJECTED
+    r_over_sell = mod.check_concentration_limits(
+        positions={"AAPL": 100.0},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=[
+            {"symbol": "AAPL", "side": "sell", "quantity": 60},
+            {"symbol": "AAPL", "side": "sell", "quantity": 60},
+        ],
+        max_weight_pct=0.15,
+    )
+    assert r_over_sell["ok"] is False
+    assert "SELL_EXCEEDS_POSITION_FOR_CONCENTRATION" in r_over_sell["reason"]
+
+    # 4. Multiple reducing SELL orders on a breached symbol (250 - 50 - 50 = 150 >= 0) -> PERMITTED
+    r_valid_sells = mod.check_concentration_limits(
+        positions={"AAPL": 250.0},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=[
+            {"symbol": "AAPL", "side": "sell", "quantity": 50},
+            {"symbol": "AAPL", "side": "sell", "quantity": 50},
+        ],
+        max_weight_pct=0.15,
+    )
+    assert r_valid_sells["ok"] is True
+
+    # 5. Mixed BUY/SELL orders for the same normalized symbol -> REJECTED as contradictory
+    r_mixed = mod.check_concentration_limits(
+        positions={"BRK-B": 50.0},
+        prices={"BRK-B": 100.0},
+        equity=100_000.0,
+        planned_orders=[
+            {"symbol": "BRK.B", "side": "buy", "quantity": 10},
+            {"symbol": "brk-b", "side": "sell", "quantity": 10},
+        ],
+        max_weight_pct=0.15,
+    )
+    assert r_mixed["ok"] is False
+    assert "CONTRADICTORY_BUY_AND_SELL_ORDERS" in r_mixed["reason"]
+
+    # 6. Malformed order entry -> REJECTED
+    r_malformed = mod.check_concentration_limits(
+        positions={},
+        prices={"AAPL": 100.0},
+        equity=100_000.0,
+        planned_orders=["not-a-dict"],
+        max_weight_pct=0.15,
+    )
+    assert r_malformed["ok"] is False
+
+
+def test_exchange_calendars_xnys_good_friday_and_exceptional_closure():
+    from datetime import date
+    import trading_system.scripts.run_us_qc_long6_alpaca as mod
+
+    # Official exchange-calendars XNYS closures including Good Friday & exceptional closure
+    assert mod.is_xnys_session(date(2026, 4, 3)) is False   # Good Friday 2026
+    assert mod.is_xnys_session(date(2025, 1, 9)) is False   # Jimmy Carter National Day of Mourning (exceptional closure)
+    assert mod.is_xnys_session(date(2026, 12, 25)) is False # Christmas 2026
+    assert mod.is_xnys_session(date(2026, 11, 26)) is False # Thanksgiving 2026
+    assert mod.is_xnys_session(date(2026, 7, 3)) is False   # July 4th observed 2026
+    assert mod.is_xnys_session(date(2026, 12, 24)) is True  # Normal session
+
+
+def test_spy_freshness_failure_blocks_orders_and_persists_reason(tmp_path, monkeypatch):
+    import pytest
+    from datetime import datetime, timezone
+
+    mod = _patch_paths(monkeypatch, tmp_path)
+    tickers, closes, vols = _make_mock_panels(end_date="2026-12-24")
+    t0 = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+
+    # Trailing NaN on SPY -> blocked with zero orders, failure persisted, rebal_pending=True
+    bad_spy_closes = closes.copy()
+    bad_spy_closes.iloc[-1, bad_spy_closes.columns.get_loc("SPY")] = float("nan")
+    broker = _MockBroker()
+    executor = _MockExecutor(broker)
+    with pytest.raises(RuntimeError, match="PRICE_FRESHNESS_GATE_FAILED.*SPY"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=broker, executor=executor,
+            closes_override=bad_spy_closes, vols_override=vols, universe_override=tickers, now_utc_override=t0,
+        )
+    assert executor.submitted == []
+    st = mod._load_state()
+    assert st["rebal_pending"] is True
+    assert "SPY" in st["last_price_gate_failure"]["failures"]
+
+    # Stale SPY (reference date 2026-12-29 > 1 session after 2026-12-24) -> blocked with zero orders
+    b2 = _MockBroker()
+    e2 = _MockExecutor(b2)
+    with pytest.raises(RuntimeError, match="PRICE_FRESHNESS_GATE_FAILED.*SPY"):
+        mod.run_cycle(
+            skip_fundamentals=True, broker=b2, executor=e2,
+            closes_override=closes, vols_override=vols, universe_override=tickers,
+            now_utc_override=datetime(2026, 12, 29, 16, 0, 0, tzinfo=timezone.utc),
+        )
+    assert e2.submitted == []
+
+
+def test_alpaca_workflow_dependency_and_fail_closed_state_restore():
+    from pathlib import Path
+
+    wf_path = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "paper_us_qc_long6_alpaca.yml"
+    content = wf_path.read_text(encoding="utf-8")
+    assert "exchange-calendars" in content
+    assert "|| true" not in content
+    assert "set -euo pipefail" in content
+    assert "git ls-remote --exit-code --heads origin state-shadow-us" in content
+    assert 'if [ "$RC" -eq 2 ]' in content
+    assert "exit 1" in content
+
