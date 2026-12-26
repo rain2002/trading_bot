@@ -11,7 +11,9 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 import sqlite3
+import subprocess
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -94,6 +96,50 @@ def _require_full_commit_sha(value: Any) -> str:
             f"FAIL_CLOSED: commit_hash must be a full 40-char lowercase hexadecimal Git SHA (got {value!r})."
         )
     return cleaned
+
+
+def _verify_git_commit_exists(commit_sha: Any, repo_dir: Optional[str] = None) -> str:
+    """
+    Validates that `commit_sha` is a full 40-char lowercase hex SHA AND resolves to
+    an actual Git commit object in `repo_dir` (refusing shallow-clone downgrades).
+    """
+    sha = _require_full_commit_sha(commit_sha)
+    target_dir = repo_dir or os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    try:
+        proc = subprocess.run(
+            ["git", "-C", target_dir, "cat-file", "-t", sha],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception as exc:
+        raise ValueError(f"FAIL_CLOSED: Unable to verify commit_hash {sha} in Git repository: {exc}") from exc
+
+    if proc.returncode == 0:
+        obj_type = proc.stdout.strip()
+        if obj_type != "commit":
+            raise ValueError(
+                f"FAIL_CLOSED: commit_hash {sha} resolves to Git object type {obj_type!r}, not 'commit'."
+            )
+        return sha
+
+    # Check explicitly for shallow clone; never silently downgrade to format-only verification.
+    try:
+        sh = subprocess.run(
+            ["git", "-C", target_dir, "rev-parse", "--is-shallow-repository"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        is_shallow = sh.returncode == 0 and sh.stdout.strip().lower() == "true"
+    except Exception:
+        is_shallow = False
+    if is_shallow:
+        raise ValueError(
+            f"FAIL_CLOSED: Commit {sha} could not be resolved in shallow Git repository ({target_dir}); "
+            "refusing to downgrade to format-only verification."
+        )
+    raise ValueError(f"FAIL_CLOSED: Commit {sha} does not exist in Git repository ({target_dir}).")
 
 
 def _require_finite_float(value: Any, label: str) -> float:
@@ -191,8 +237,9 @@ def _validate_sha256_hex(fp: Any, label: str = "trial_fingerprint") -> str:
 class ExperimentRegistry:
     """SQLite-backed reproducible experiment and append-only research trial ledger."""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, repo_dir: Optional[str] = None):
         self.db_path = db_path
+        self.repo_dir = repo_dir
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -273,10 +320,33 @@ class ExperimentRegistry:
                     net_sharpe REAL NOT NULL,
                     max_drawdown REAL NOT NULL,
                     deflated_sharpe REAL NOT NULL,
+                    created_at TEXT NOT NULL,
+                    provenance_quality TEXT NOT NULL DEFAULT 'VERIFIED'
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS research_trial_events (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trial_fingerprint TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    previous_status TEXT,
+                    new_status TEXT NOT NULL,
+                    net_cagr REAL,
+                    net_sharpe REAL,
+                    max_drawdown REAL,
+                    deflated_sharpe REAL,
                     created_at TEXT NOT NULL
                 );
                 """
             )
+            # Idempotent migration: add provenance_quality to pre-existing research_trials table.
+            rt_cols = {r["name"] for r in conn.execute("PRAGMA table_info(research_trials)").fetchall()}
+            if "provenance_quality" not in rt_cols:
+                conn.execute(
+                    "ALTER TABLE research_trials ADD COLUMN provenance_quality TEXT NOT NULL DEFAULT 'LEGACY_UNVERIFIED';"
+                )
             # Idempotent migration: add trial_fingerprint column to legacy experiments table if missing.
             exp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()}
             if "trial_fingerprint" not in exp_cols:
@@ -317,8 +387,8 @@ class ExperimentRegistry:
                         strategy_family, params_json, evaluation_config_json, seed,
                         data_vintage_hash, commit_hash, train_start, train_end,
                         oos_start, oos_end, status, net_cagr, net_sharpe,
-                        max_drawdown, deflated_sharpe, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        max_drawdown, deflated_sharpe, created_at, provenance_quality
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         trial_fp,
@@ -341,6 +411,7 @@ class ExperimentRegistry:
                         float(row["max_drawdown"]),
                         float(row["deflated_sharpe"]),
                         row["created_at"],
+                        "LEGACY_UNVERIFIED",
                     ),
                 )
             conn.execute("COMMIT;")
@@ -411,11 +482,17 @@ class ExperimentRegistry:
         *,
         require_evaluation_config: bool = False,
         require_full_commit_sha: bool = False,
+        verify_git_commit: bool = False,
     ) -> Tuple[str, str, str, str, str]:
         _require_nonempty_str(exp.experiment_id, "experiment_id")
         _require_nonempty_str(exp.status, "status")
         raw_commit = exp.commit_hash or get_current_commit_hash() or ""
-        commit = _require_full_commit_sha(raw_commit) if require_full_commit_sha else _require_verified_commit_hash(raw_commit)
+        if verify_git_commit:
+            commit = _verify_git_commit_exists(raw_commit, repo_dir=self.repo_dir)
+        elif require_full_commit_sha:
+            commit = _require_full_commit_sha(raw_commit)
+        else:
+            commit = _require_verified_commit_hash(raw_commit)
         params_json = _canonical_json_strict(exp.params, "params")
         eval_cfg = {} if exp.evaluation_config is None else exp.evaluation_config
         if require_evaluation_config:
@@ -451,19 +528,20 @@ class ExperimentRegistry:
             exp,
             require_evaluation_config=require_evaluation_config,
             require_full_commit_sha=True,
+            verify_git_commit=True,
         )
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO research_trials (
                     trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
                     strategy_family, params_json, evaluation_config_json, seed,
                     data_vintage_hash, commit_hash, train_start, train_end,
                     oos_start, oos_end, status, net_cagr, net_sharpe,
-                    max_drawdown, deflated_sharpe, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_drawdown, deflated_sharpe, created_at, provenance_quality
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trial_fp,
@@ -486,8 +564,29 @@ class ExperimentRegistry:
                     float(exp.max_drawdown),
                     float(exp.deflated_sharpe),
                     exp.created_at,
+                    "VERIFIED",
                 ),
             )
+            if cur.rowcount == 1:
+                conn.execute(
+                    """
+                    INSERT INTO research_trial_events (
+                        trial_fingerprint, event_type, previous_status, new_status,
+                        net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        trial_fp,
+                        "REGISTERED",
+                        None,
+                        "STARTED",
+                        float(exp.net_cagr),
+                        float(exp.net_sharpe),
+                        float(exp.max_drawdown),
+                        float(exp.deflated_sharpe),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
             conn.execute("COMMIT;")
             return trial_fp
         except Exception:
@@ -560,6 +659,25 @@ class ExperimentRegistry:
                 WHERE trial_fingerprint = ?
                 """,
                 (clean_status, cagr_v, sr_v, dd_v, dsr_v, fp),
+            )
+            conn.execute(
+                """
+                INSERT INTO research_trial_events (
+                    trial_fingerprint, event_type, previous_status, new_status,
+                    net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fp,
+                    "FINALIZED",
+                    existing["status"],
+                    clean_status,
+                    cagr_v,
+                    sr_v,
+                    dd_v,
+                    dsr_v,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
             )
             conn.execute("COMMIT;")
         except Exception:
@@ -652,8 +770,8 @@ class ExperimentRegistry:
                     strategy_family, params_json, evaluation_config_json, seed,
                     data_vintage_hash, commit_hash, train_start, train_end,
                     oos_start, oos_end, status, net_cagr, net_sharpe,
-                    max_drawdown, deflated_sharpe, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_drawdown, deflated_sharpe, created_at, provenance_quality
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LEGACY_UNVERIFIED')
                 """,
                 (
                     trial_fp,
@@ -714,8 +832,8 @@ class ExperimentRegistry:
                     strategy_family, params_json, evaluation_config_json, seed,
                     data_vintage_hash, commit_hash, train_start, train_end,
                     oos_start, oos_end, status, net_cagr, net_sharpe,
-                    max_drawdown, deflated_sharpe, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_drawdown, deflated_sharpe, created_at, provenance_quality
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LEGACY_UNVERIFIED')
                 """,
                 (
                     trial_fp,
@@ -785,10 +903,37 @@ class ExperimentRegistry:
             conn.close()
 
     def unique_trial_count(self) -> int:
-        """Authoritative count of distinct research trials (including REJECTED trials)."""
+        """Authoritative count of distinct research trials (including REJECTED and LEGACY_UNVERIFIED trials)."""
         conn = self._connect()
         try:
             return int(conn.execute("SELECT COUNT(*) AS c FROM research_trials").fetchone()["c"])
+        finally:
+            conn.close()
+
+    def verified_trial_count(self) -> int:
+        """Count of distinct research trials with verified provenance (excludes LEGACY_UNVERIFIED)."""
+        conn = self._connect()
+        try:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM research_trials WHERE provenance_quality = 'VERIFIED'"
+                ).fetchone()["c"]
+            )
+        finally:
+            conn.close()
+
+    def list_trial_events(self, trial_fingerprint: Optional[str] = None) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if trial_fingerprint is not None:
+                fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+                rows = conn.execute(
+                    "SELECT * FROM research_trial_events WHERE trial_fingerprint = ? ORDER BY event_id ASC",
+                    (fp,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM research_trial_events ORDER BY event_id ASC").fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()
 
@@ -1193,6 +1338,7 @@ class RobustnessReport:
     reasons: List[str] = field(default_factory=list)
     mc_block_sensitivity: Dict[int, float] = field(default_factory=dict)
     effective_trial_count: int = 1
+    is_authoritative_dsr: bool = False
 
 
 def compute_deflated_sharpe_ratio(daily_returns: pd.Series, trial_count: int = 1) -> float:
@@ -1250,17 +1396,27 @@ def evaluate_net_robustness(
     order_costs: Optional[pd.Series] = None,
     seed: int = 42,
     slippage_stress_multiplier: float = 1.5,
+    require_authoritative: bool = False,
 ) -> RobustnessReport:
     """
     Evaluates net-of-cost performance (failing closed on incomplete `order_costs`),
     slippage stress, Bailey-López de Prado Deflated Sharpe Ratio (strictly bound to
     a registered trial and persisted provenance in `registry` when provided), and
     block-length sensitivity Monte Carlo.
+
+    Standalone calls (`registry=None`) always return `is_authoritative_dsr=False`
+    so exploratory calculations cannot be mistaken for authoritative approval results.
     """
     slip_mult = _require_finite_float(slippage_stress_multiplier, "slippage_stress_multiplier")
     if slip_mult < 1.0:
         raise ValueError(f"FAIL_CLOSED: slippage_stress_multiplier must be >= 1.0 (got {slip_mult!r}).")
 
+    if require_authoritative and registry is None:
+        raise ValueError(
+            "FAIL_CLOSED: Authoritative DSR evaluation requires a persisted ExperimentRegistry."
+        )
+
+    is_authoritative = registry is not None
     registry_trials = 0
     if registry is not None:
         if current_trial_fingerprint is None:
@@ -1272,7 +1428,10 @@ def evaluate_net_robustness(
                 "FAIL_CLOSED: trial_provenance is required when registry is provided."
             )
         current_trial_fingerprint = _validate_sha256_hex(current_trial_fingerprint, "current_trial_fingerprint")
-        prov_commit = _require_full_commit_sha(trial_provenance.commit_hash or get_current_commit_hash() or "")
+        prov_commit = _verify_git_commit_exists(
+            trial_provenance.commit_hash or get_current_commit_hash() or "",
+            repo_dir=getattr(registry, "repo_dir", None),
+        )
         prov_eval_cfg = validate_evaluation_config(trial_provenance.evaluation_config)
         prov_params_json = _canonical_json_strict(trial_provenance.params, "params")
         prov_eval_cfg_json = _canonical_json_strict(prov_eval_cfg, "evaluation_config")
@@ -1362,7 +1521,8 @@ def evaluate_net_robustness(
     rets = daily_returns.dropna().astype(float)
     if len(rets) < 60:
         return RobustnessReport(
-            0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, False, ["INSUFFICIENT_SAMPLE"], effective_trial_count=eff_trials
+            0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, False, ["INSUFFICIENT_SAMPLE"],
+            effective_trial_count=eff_trials, is_authoritative_dsr=is_authoritative,
         )
 
     if order_costs is not None:
@@ -1438,6 +1598,7 @@ def evaluate_net_robustness(
         reasons=reasons,
         mc_block_sensitivity=sensitivity,
         effective_trial_count=eff_trials,
+        is_authoritative_dsr=is_authoritative,
     )
 
 

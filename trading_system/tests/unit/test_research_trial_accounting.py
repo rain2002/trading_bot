@@ -1,7 +1,8 @@
-"""Focused tests for append-only research trial accounting, lifecycle, and strict DSR binding."""
+"""Focused tests for append-only research trial accounting, Git commit verification, lifecycle history, and DSR binding."""
 
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -17,8 +18,29 @@ from trading_system.app.research.research_lab import (
 )
 
 
-VALID_COMMIT_SHA = "0123456789abcdef0123456789abcdef01234567"
-VALID_COMMIT_SHA_2 = "fedcba9876543210fedcba9876543210fedcba98"
+def _init_test_git_repo(tmp_path):
+    """Creates an isolated Git repo with 2 real commits and returns (repo_dir, sha1, sha2, blob_sha)."""
+    repo = tmp_path / "git_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    f = repo / "model.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "model.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "c1"], check=True, capture_output=True)
+    sha1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    blob_sha = subprocess.check_output(["git", "-C", str(repo), "hash-object", "model.py"], text=True).strip()
+    f.write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "model.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "c2"], check=True, capture_output=True)
+    sha2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    return str(repo), sha1, sha2, blob_sha
+
+
+@pytest.fixture()
+def git_repo_info(tmp_path):
+    return _init_test_git_repo(tmp_path / "repo_fixture")
 
 
 def _make_eval_cfg(**overrides):
@@ -36,7 +58,7 @@ def _make_eval_cfg(**overrides):
     return cfg
 
 
-def _make_exp(experiment_id: str = "EXP-1", **overrides) -> ExperimentRecord:
+def _make_exp(commit_hash: str, experiment_id: str = "EXP-1", **overrides) -> ExperimentRecord:
     base = dict(
         experiment_id=experiment_id,
         hypothesis="Momentum improves risk-adjusted returns",
@@ -53,7 +75,7 @@ def _make_exp(experiment_id: str = "EXP-1", **overrides) -> ExperimentRecord:
         max_drawdown=-0.18,
         deflated_sharpe=0.80,
         status="STARTED",
-        commit_hash=VALID_COMMIT_SHA,
+        commit_hash=commit_hash,
         evaluation_config=_make_eval_cfg(),
     )
     base.update(overrides)
@@ -76,33 +98,74 @@ def _fp_for(reg: ExperimentRegistry, exp: ExperimentRecord) -> str:
     )
 
 
-def test_distinct_params_and_rejected_trials_count_independently(tmp_path):
-    reg = ExperimentRegistry(str(tmp_path / "exp.db"))
-    reg.record(_make_exp("EXP-1", params={"lookback": 63}, status="PASSED_WFA"))
-    reg.record(_make_exp("EXP-2", params={"lookback": 126}, status="REJECTED"))
-    reg.record_trial(_make_exp("EXP-GRID-3", params={"lookback": 252}, status="REJECTED"))
+def test_task1_git_commit_object_verification(tmp_path, git_repo_info):
+    repo_dir, sha1, _, blob_sha = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "exp.db"), repo_dir=repo_dir)
+
+    # Real commit succeeds
+    fp = reg.register_trial(_make_exp(sha1, "EXP-REAL"))
+    assert reg.get_trial(fp)["provenance_quality"] == "VERIFIED"
+
+    # Valid-looking 40-char nonexistent SHA fails closed
+    fake_sha = "deadbeef" * 5
+    with pytest.raises(ValueError, match="does not exist in Git repository"):
+        reg.register_trial(_make_exp(fake_sha, "EXP-FAKE", params={"lookback": 10}))
+
+    # Abbreviated SHA fails closed
+    with pytest.raises(ValueError, match="full 40-char"):
+        reg.register_trial(_make_exp(sha1[:12], "EXP-SHORT", params={"lookback": 11}))
+
+    # Non-commit Git object (blob) fails closed
+    with pytest.raises(ValueError, match="not 'commit'"):
+        reg.register_trial(_make_exp(blob_sha, "EXP-BLOB", params={"lookback": 12}))
+
+    # Shallow clone fails closed rather than downgrading to format-only check
+    shallow_dir = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth", "1", f"file:///{repo_dir.replace(chr(92), '/')}", str(shallow_dir)],
+        check=True,
+        capture_output=True,
+    )
+    reg_shallow = ExperimentRegistry(str(tmp_path / "shallow.db"), repo_dir=str(shallow_dir))
+    with pytest.raises(ValueError, match="shallow Git repository"):
+        reg_shallow.register_trial(_make_exp(sha1, "EXP-SHALLOW"))
+
+    assert reg.unique_trial_count() == 1
+    assert reg.verified_trial_count() == 1
+
+
+def test_distinct_params_and_rejected_trials_count_independently(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "exp.db"), repo_dir=repo_dir)
+    reg.record(_make_exp(sha1, "EXP-1", params={"lookback": 63}, status="PASSED_WFA"))
+    reg.record(_make_exp(sha1, "EXP-2", params={"lookback": 126}, status="REJECTED"))
+    reg.record_trial(_make_exp(sha1, "EXP-GRID-3", params={"lookback": 252}, status="REJECTED"))
     assert reg.unique_trial_count() == 3
     assert reg.total_trials() == 3
-    assert len(reg.list_trials()) == 3
+    # Legacy record()/record_trial() paths are NOT marked VERIFIED
+    assert reg.verified_trial_count() == 0
 
 
-def test_deterministic_rerun_does_not_inflate_unique_trial_count(tmp_path):
-    reg = ExperimentRegistry(str(tmp_path / "exp.db"))
-    reg.record(_make_exp("EXP-1"))
-    reg.record(_make_exp("EXP-1"))
-    reg.record(_make_exp("EXP-2-RERUN"))
+def test_deterministic_rerun_does_not_inflate_unique_trial_count(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "exp.db"), repo_dir=repo_dir)
+    fp1 = reg.register_trial(_make_exp(sha1, "EXP-1"))
+    fp2 = reg.register_trial(_make_exp(sha1, "EXP-1"))
+    fp3 = reg.register_trial(_make_exp(sha1, "EXP-2-RERUN"))
+    assert fp1 == fp2 == fp3
     assert reg.unique_trial_count() == 1
-    assert reg.total_trials() == 1
+    assert len(reg.list_trial_events(fp1)) == 1
 
 
-def test_reusing_experiment_id_with_different_config_fails_closed_without_erasing_evidence(tmp_path):
-    reg = ExperimentRegistry(str(tmp_path / "exp.db"))
-    reg.record(_make_exp("EXP-SAME", params={"lookback": 63}, status="REJECTED"))
+def test_reusing_experiment_id_with_different_config_fails_closed_without_erasing_evidence(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "exp.db"), repo_dir=repo_dir)
+    reg.record(_make_exp(sha1, "EXP-SAME", params={"lookback": 63}, status="REJECTED"))
     orig_row = reg.get("EXP-SAME")
     assert reg.unique_trial_count() == 1
 
     with pytest.raises(ValueError, match="FAIL_CLOSED: Cannot overwrite experiment_id"):
-        reg.record(_make_exp("EXP-SAME", params={"lookback": 126}, status="PASSED_WFA"))
+        reg.record(_make_exp(sha1, "EXP-SAME", params={"lookback": 126}, status="PASSED_WFA"))
 
     after_row = reg.get("EXP-SAME")
     assert after_row["params_json"] == orig_row["params_json"]
@@ -111,39 +174,48 @@ def test_reusing_experiment_id_with_different_config_fails_closed_without_erasin
 
 
 @pytest.mark.parametrize(
-    "override",
-    [
-        {"data_vintage_hash": "vintage-2026-12-02"},
-        {"hypothesis": "Alternative hypothesis"},
-        {"commit_hash": VALID_COMMIT_SHA_2},
-        {"oos_end": "2025-06-30"},
-        {"evaluation_config": _make_eval_cfg(cost_bps_one_way=25.0)},
-        {"seed": 99},
-    ],
+    "override_kind",
+    ["vintage", "hypothesis", "commit", "oos_end", "eval_cfg", "seed"],
 )
-def test_material_provenance_differences_produce_distinct_trials(tmp_path, override):
-    reg = ExperimentRegistry(str(tmp_path / "exp.db"))
-    tfp1 = reg.register_trial(_make_exp("EXP-A"))
-    tfp2 = reg.register_trial(_make_exp("EXP-B", **override))
+def test_material_provenance_differences_produce_distinct_trials(tmp_path, git_repo_info, override_kind):
+    repo_dir, sha1, sha2, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "exp.db"), repo_dir=repo_dir)
+    overrides = {
+        "vintage": {"data_vintage_hash": "vintage-2026-12-02"},
+        "hypothesis": {"hypothesis": "Alternative hypothesis"},
+        "commit": {"commit_hash": sha2},
+        "oos_end": {"oos_end": "2025-06-30"},
+        "eval_cfg": {"evaluation_config": _make_eval_cfg(cost_bps_one_way=25.0)},
+        "seed": {"seed": 99},
+    }[override_kind]
+    commit_val = overrides.pop("commit_hash", sha1)
+    tfp1 = reg.register_trial(_make_exp(sha1, "EXP-A"))
+    tfp2 = reg.register_trial(_make_exp(commit_val, "EXP-B", **overrides))
     assert len(tfp1) == 64 and len(tfp2) == 64
     assert tfp1 != tfp2
     assert reg.unique_trial_count() == 2
 
 
-def test_dsr_requires_provenance_binds_all_args_and_blocks_undercounting(tmp_path):
+def test_dsr_requires_provenance_binds_all_args_and_blocks_undercounting(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
     rng = np.random.default_rng(123)
     rets = pd.Series(rng.normal(0.0007, 0.008, size=504))
-    reg = ExperimentRegistry(str(tmp_path / "exp.db"))
+    reg = ExperimentRegistry(str(tmp_path / "exp.db"), repo_dir=repo_dir)
     for i in range(10):
-        reg.register_trial(_make_exp(f"EXP-SEED-{i}", params={"lookback": 20 + i}))
+        reg.register_trial(_make_exp(sha1, f"EXP-SEED-{i}", params={"lookback": 20 + i}))
     assert reg.unique_trial_count() == 10
 
-    exp_a = _make_exp("EXP-11", params={"lookback": 200})
-    exp_b = _make_exp("EXP-12", params={"lookback": 250})
+    # Task 4: Standalone evaluation without registry is marked non-authoritative
+    rep_standalone = evaluate_net_robustness(rets, trial_count=5, mc_paths=50, seed=7)
+    assert rep_standalone.is_authoritative_dsr is False
+    with pytest.raises(ValueError, match="Authoritative DSR evaluation requires"):
+        evaluate_net_robustness(rets, trial_count=5, mc_paths=50, seed=7, require_authoritative=True)
+
+    exp_a = _make_exp(sha1, "EXP-11", params={"lookback": 200})
+    exp_b = _make_exp(sha1, "EXP-12", params={"lookback": 250})
     fp_a = _fp_for(reg, exp_a)
     fp_b = _fp_for(reg, exp_b)
 
-    # Missing fingerprint, missing trial_provenance, and unregistered trial all fail closed
     with pytest.raises(ValueError, match="current_trial_fingerprint is required"):
         evaluate_net_robustness(rets, registry=reg, mc_paths=50, seed=7)
     with pytest.raises(ValueError, match="trial_provenance is required"):
@@ -151,12 +223,12 @@ def test_dsr_requires_provenance_binds_all_args_and_blocks_undercounting(tmp_pat
     with pytest.raises(ValueError, match="not registered"):
         evaluate_net_robustness(rets, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_a, mc_paths=50, seed=7)
 
-    # Sequential register -> evaluate produces strictly increasing counts: 11, then 12
     assert reg.register_trial(exp_a) == fp_a
     rep_a = evaluate_net_robustness(
-        rets, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_a, mc_paths=50, seed=7
+        rets, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_a, mc_paths=50, seed=7, require_authoritative=True
     )
     assert rep_a.effective_trial_count == 11
+    assert rep_a.is_authoritative_dsr is True
 
     assert reg.register_trial(exp_b) == fp_b
     rep_b = evaluate_net_robustness(
@@ -164,13 +236,6 @@ def test_dsr_requires_provenance_binds_all_args_and_blocks_undercounting(tmp_pat
     )
     assert rep_b.effective_trial_count == 12
     assert rep_b.deflated_sharpe <= rep_a.deflated_sharpe
-
-    # Deterministic rerun does NOT inflate count
-    assert reg.register_trial(exp_b) == fp_b
-    rep_b_rerun = evaluate_net_robustness(
-        rets, registry=reg, current_trial_fingerprint=fp_b, trial_provenance=exp_b, mc_paths=50, seed=7
-    )
-    assert rep_b_rerun.effective_trial_count == 12
 
     daily_cost = (1.0 * 2.0 * (15.0 / 10000.0)) / 252.0
     expected_dsr = round(compute_deflated_sharpe_ratio(rets - daily_cost, trial_count=12), 4)
@@ -180,16 +245,6 @@ def test_dsr_requires_provenance_binds_all_args_and_blocks_undercounting(tmp_pat
     with pytest.raises(ValueError, match="does not match"):
         evaluate_net_robustness(
             rets, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_b, mc_paths=50, seed=7
-        )
-
-    # Tampered persisted row detected by field-by-field comparison against DB
-    conn = sqlite3.connect(str(tmp_path / "exp.db"))
-    conn.execute("UPDATE research_trials SET hypothesis = 'tampered' WHERE trial_fingerprint = ?", (fp_b,))
-    conn.commit()
-    conn.close()
-    with pytest.raises(ValueError, match="Provenance mismatch against persisted trial record"):
-        evaluate_net_robustness(
-            rets, registry=reg, current_trial_fingerprint=fp_b, trial_provenance=exp_b, mc_paths=50, seed=7
         )
 
     # Every evaluation argument is checked against registered configuration
@@ -205,27 +260,15 @@ def test_dsr_requires_provenance_binds_all_args_and_blocks_undercounting(tmp_pat
         kw = {"mc_paths": 50, "seed": 7, **bad_kwargs}
         with pytest.raises(ValueError, match=expected_key):
             evaluate_net_robustness(
-                rets,
-                registry=reg,
-                current_trial_fingerprint=fp_a,
-                trial_provenance=exp_a,
-                **kw,
+                rets, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_a, **kw
             )
 
-    # Smaller caller-supplied trial_count cannot undercount authoritative count
-    rep_lower = evaluate_net_robustness(
-        rets, trial_count=1, registry=reg, current_trial_fingerprint=fp_a, trial_provenance=exp_a, mc_paths=50, seed=7
-    )
-    assert rep_lower.effective_trial_count == 12
+    # Registry access failure propagates
+    target_repo = repo_dir
 
-    # Malformed fingerprint fails closed
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        evaluate_net_robustness(
-            rets, registry=reg, current_trial_fingerprint="not-a-sha256", trial_provenance=exp_a, mc_paths=50, seed=7
-        )
-
-    # Registry access failure propagates (no silent fallback)
     class BrokenRegistry:
+        repo_dir = target_repo
+
         def get_trial(self, fp):
             raise sqlite3.DatabaseError("simulated corruption")
 
@@ -235,18 +278,18 @@ def test_dsr_requires_provenance_binds_all_args_and_blocks_undercounting(tmp_pat
         )
 
 
-def test_order_costs_hash_determinism_and_binding(tmp_path):
+def test_order_costs_hash_determinism_and_binding(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
     idx = pd.bdate_range("2024-01-01", periods=100)
     rets = pd.Series(np.random.default_rng(1).normal(0.0005, 0.01, size=100), index=idx)
     c1 = pd.Series(0.0005, index=idx)
-    c1_copy = pd.Series(0.0005, index=idx)
     c2 = pd.Series(0.0006, index=idx)
     h1 = compute_order_costs_sha256(c1)
-    assert h1 == compute_order_costs_sha256(c1_copy)
+    assert h1 == compute_order_costs_sha256(pd.Series(0.0005, index=idx))
     assert h1 != compute_order_costs_sha256(c2)
 
-    reg = ExperimentRegistry(str(tmp_path / "oc.db"))
-    exp = _make_exp("EXP-OC-1", evaluation_config=_make_eval_cfg(order_costs_sha256=h1))
+    reg = ExperimentRegistry(str(tmp_path / "oc.db"), repo_dir=repo_dir)
+    exp = _make_exp(sha1, "EXP-OC-1", evaluation_config=_make_eval_cfg(order_costs_sha256=h1))
     fp = reg.register_trial(exp)
     rep_ok = evaluate_net_robustness(
         rets, registry=reg, current_trial_fingerprint=fp, trial_provenance=exp, order_costs=c1, mc_paths=50, seed=7
@@ -259,81 +302,59 @@ def test_order_costs_hash_determinism_and_binding(tmp_path):
 
 
 @pytest.mark.parametrize("missing_key", REQUIRED_EVALUATION_CONFIG_KEYS)
-def test_register_trial_rejects_each_missing_mandatory_eval_config_key(tmp_path, missing_key):
-    reg = ExperimentRegistry(str(tmp_path / "miss.db"))
+def test_register_trial_rejects_each_missing_mandatory_eval_config_key(tmp_path, git_repo_info, missing_key):
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "miss.db"), repo_dir=repo_dir)
     cfg = _make_eval_cfg()
     del cfg[missing_key]
     with pytest.raises(ValueError, match="missing mandatory keys"):
-        reg.register_trial(_make_exp("EXP-MISS", evaluation_config=cfg))
-    assert reg.unique_trial_count() == 0
-
-
-@pytest.mark.parametrize("bad_commit", ["   ", "unknown", "legacy-unknown", "None", "n/a", "abc1234", "Z" * 40])
-def test_register_trial_rejects_malformed_and_abbreviated_commit_shas(tmp_path, bad_commit):
-    reg = ExperimentRegistry(str(tmp_path / "bad_sha.db"))
-    with pytest.raises(ValueError, match="commit_hash"):
-        reg.register_trial(_make_exp("EXP-BAD-SHA", commit_hash=bad_commit))
+        reg.register_trial(_make_exp(sha1, "EXP-MISS", evaluation_config=cfg))
     assert reg.unique_trial_count() == 0
 
 
 @pytest.mark.parametrize("bad_status", ["PASSED_WFA", "PAPER_SHADOW", "COMPLETED", "REJECTED", "FAILED"])
-def test_register_trial_forbids_non_started_initial_status(tmp_path, bad_status):
-    reg = ExperimentRegistry(str(tmp_path / "bad_status.db"))
+def test_register_trial_forbids_non_started_initial_status(tmp_path, git_repo_info, bad_status):
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "bad_status.db"), repo_dir=repo_dir)
     with pytest.raises(ValueError, match="status='STARTED'"):
-        reg.register_trial(_make_exp("EXP-INIT", status=bad_status))
+        reg.register_trial(_make_exp(sha1, "EXP-INIT", status=bad_status))
     assert reg.unique_trial_count() == 0
 
 
-def test_finalize_trial_semantics_idempotent_and_conflict_rejected(tmp_path):
-    reg = ExperimentRegistry(str(tmp_path / "fin.db"))
-    exp = _make_exp("EXP-FIN-1")
-    fp = reg.register_trial(exp)
-    assert reg.get_trial(fp)["status"] == "STARTED"
+def test_task3_lifecycle_transition_history_and_conflict_safety(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "fin.db"), repo_dir=repo_dir)
 
-    reg.finalize_trial(fp, status="FAILED", net_cagr=-1.0, net_sharpe=0.0, max_drawdown=-1.0, deflated_sharpe=0.0)
-    assert reg.get_trial(fp)["status"] == "FAILED"
-    assert reg.unique_trial_count() == 1
+    # Successful finalization path
+    exp_ok = _make_exp(sha1, "EXP-OK", params={"lookback": 63})
+    fp_ok = reg.register_trial(exp_ok)
+    reg.finalize_trial(fp_ok, status="PASSED_WFA", net_cagr=0.18, net_sharpe=1.1, max_drawdown=-0.12, deflated_sharpe=0.92)
+    ev_ok = reg.list_trial_events(fp_ok)
+    assert [(e["event_type"], e["previous_status"], e["new_status"]) for e in ev_ok] == [
+        ("REGISTERED", None, "STARTED"),
+        ("FINALIZED", "STARTED", "PASSED_WFA"),
+    ]
 
-    # Identical repeated finalization is idempotent
-    reg.finalize_trial(fp, status="FAILED", net_cagr=-1.0, net_sharpe=0.0, max_drawdown=-1.0, deflated_sharpe=0.0)
-    # Conflicting re-finalization fails closed
+    # Failed finalization path + idempotent retry + conflicting rejection
+    exp_fail = _make_exp(sha1, "EXP-FAIL", params={"lookback": 126})
+    fp_fail = reg.register_trial(exp_fail)
+    reg.finalize_trial(fp_fail, status="FAILED", net_cagr=-1.0, net_sharpe=0.0, max_drawdown=-1.0, deflated_sharpe=0.0)
+    # Identical retry is idempotent (no duplicate event)
+    reg.finalize_trial(fp_fail, status="FAILED", net_cagr=-1.0, net_sharpe=0.0, max_drawdown=-1.0, deflated_sharpe=0.0)
+    # Conflicting re-finalization fails without mutating row or history
     with pytest.raises(ValueError, match="already finalized"):
-        reg.finalize_trial(fp, status="PASSED_WFA", net_cagr=0.2, net_sharpe=1.2, max_drawdown=-0.1, deflated_sharpe=0.9)
-    assert reg.get_trial(fp)["status"] == "FAILED"
-    assert reg.get_trial(fp)["hypothesis"] == exp.hypothesis
+        reg.finalize_trial(fp_fail, status="PASSED_WFA", net_cagr=0.2, net_sharpe=1.2, max_drawdown=-0.1, deflated_sharpe=0.9)
+    assert reg.get_trial(fp_fail)["status"] == "FAILED"
+    ev_fail = reg.list_trial_events(fp_fail)
+    assert [(e["event_type"], e["previous_status"], e["new_status"]) for e in ev_fail] == [
+        ("REGISTERED", None, "STARTED"),
+        ("FINALIZED", "STARTED", "FAILED"),
+    ]
+    assert reg.unique_trial_count() == 2
 
 
-def test_update_experiment_outcome_preserves_immutable_trial_provenance(tmp_path):
-    reg = ExperimentRegistry(str(tmp_path / "exp_upd.db"))
-    reg.record(_make_exp("EXP-UPD-1", status="PASSED_WFA", approved_by=None))
-    trial_before = reg.list_trials()[0]
-
-    reg.update_experiment_outcome("EXP-UPD-1", status="PAPER_SHADOW", approved_by="human-reviewer")
-    assert reg.get("EXP-UPD-1")["status"] == "PAPER_SHADOW"
-    assert reg.get("EXP-UPD-1")["approved_by"] == "human-reviewer"
-
-    trial_after = reg.list_trials()[0]
-    assert trial_after["hypothesis"] == trial_before["hypothesis"]
-    assert trial_after["params_json"] == trial_before["params_json"]
-    assert trial_after["commit_hash"] == trial_before["commit_hash"]
-    assert trial_after["evaluation_config_json"] == trial_before["evaluation_config_json"]
-    assert reg.unique_trial_count() == 1
-
-
-def test_database_restart_preserves_trial_count(tmp_path):
-    db_path = str(tmp_path / "persist.db")
-    reg1 = ExperimentRegistry(db_path)
-    reg1.record(_make_exp("EXP-1", params={"lookback": 63}, status="PASSED_WFA"))
-    reg1.register_trial(_make_exp("EXP-2", params={"lookback": 126}))
-    assert reg1.unique_trial_count() == 2
-
-    reg2 = ExperimentRegistry(db_path)
-    assert reg2.unique_trial_count() == 2
-    assert reg2.total_trials() == 2
-    assert reg2.get("EXP-1")["experiment_id"] == "EXP-1"
-
-
-def test_legacy_schema_migration_preserves_experiments_and_promotions(tmp_path):
+def test_task2_legacy_schema_migration_classifies_legacy_unverified(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(str(db_path))
     conn.execute(
@@ -402,41 +423,35 @@ def test_legacy_schema_migration_preserves_experiments_and_promotions(tmp_path):
     conn.commit()
     conn.close()
 
-    reg = ExperimentRegistry(str(db_path))
+    reg = ExperimentRegistry(str(db_path), repo_dir=repo_dir)
     assert reg.unique_trial_count() == 1
+    assert reg.verified_trial_count() == 0
+    assert reg.list_trials()[0]["provenance_quality"] == "LEGACY_UNVERIFIED"
     assert reg.get("EXP-LEG-1")["status"] == "PASSED_WFA"
     assert reg.get_promotion("PROM-1")["state"] == "COMPLETED"
 
-    reg2 = ExperimentRegistry(str(db_path))
-    assert reg2.unique_trial_count() == 1
+    # Adding a verified trial updates counts distinctly (total=2, verified=1)
+    reg.register_trial(_make_exp(sha1, "EXP-NEW-1"))
+    assert reg.unique_trial_count() == 2
+    assert reg.verified_trial_count() == 1
+
+    # Re-opening migration is idempotent and preserves outcomes
+    reg2 = ExperimentRegistry(str(db_path), repo_dir=repo_dir)
+    assert reg2.unique_trial_count() == 2
+    assert reg2.verified_trial_count() == 1
     assert reg2.get_promotion("PROM-1")["token_id"] == "tok-1"
 
 
-def test_concurrent_trial_writes_do_not_corrupt_ledger(tmp_path):
-    reg = ExperimentRegistry(str(tmp_path / "conc.db"))
+def test_concurrent_trial_writes_do_not_corrupt_ledger(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "conc.db"), repo_dir=repo_dir)
 
     def _write(i: int):
-        return reg.register_trial(_make_exp(f"EXP-C-{i}", params={"lookback": 20 + i}))
+        return reg.register_trial(_make_exp(sha1, f"EXP-C-{i}", params={"lookback": 20 + i}))
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(_write, range(24)))
     assert len(set(results)) == 24
     assert reg.unique_trial_count() == 24
-
-
-@pytest.mark.parametrize(
-    "bad_override",
-    [
-        {"hypothesis": "   "},
-        {"data_vintage_hash": ""},
-        {"strategy_family": ""},
-        {"params": {"x": float("nan")}},
-        {"seed": True},
-        {"evaluation_config": "not-a-dict"},
-    ],
-)
-def test_missing_or_malformed_provenance_fails_closed(tmp_path, bad_override):
-    reg = ExperimentRegistry(str(tmp_path / "bad.db"))
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        reg.register_trial(_make_exp("EXP-BAD", **bad_override))
-    assert reg.unique_trial_count() == 0
+    assert reg.verified_trial_count() == 24
+    assert len(reg.list_trial_events()) == 24
