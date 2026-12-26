@@ -442,6 +442,348 @@ def _run_persist_script(persist_sec: str, ws: Path, repo_url: str, restored_sha:
     return subprocess.run([bash, "-c", script], cwd=str(ws), env=env, capture_output=True, text=True)
 
 
+def _real_git() -> str:
+    git = shutil.which("git")
+    assert git, "git must be installed"
+    return git
+
+
+def _make_git_shim(
+    shim_dir: Path,
+    log_file: Path,
+    fail_clone: bool = False,
+    advance_before_push: tuple = None,
+) -> Path:
+    """Create a bash git wrapper that records invocations and optionally injects faults."""
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    real_git_posix = Path(_real_git()).as_posix()
+    log_posix = log_file.as_posix()
+    adv_block = ""
+    if advance_before_push is not None:
+        bare_posix, branch, rel, content = advance_before_push
+        adv_dir_posix = (shim_dir / "_adv_clone").as_posix()
+        adv_block = f"""
+if [ "$1" = "push" ] && [ ! -f "{shim_dir.as_posix()}/.advanced" ]; then
+  touch "{shim_dir.as_posix()}/.advanced"
+  "{real_git_posix}" clone --branch "{branch}" "{bare_posix}" "{adv_dir_posix}" >/dev/null 2>&1
+  "{real_git_posix}" -C "{adv_dir_posix}" config user.name other
+  "{real_git_posix}" -C "{adv_dir_posix}" config user.email other@example.com
+  mkdir -p "$(dirname "{adv_dir_posix}/{rel}")"
+  printf '%s' '{content}' > "{adv_dir_posix}/{rel}"
+  "{real_git_posix}" -C "{adv_dir_posix}" add .
+  "{real_git_posix}" -C "{adv_dir_posix}" commit -m "concurrent remote update" >/dev/null 2>&1
+  "{real_git_posix}" -C "{adv_dir_posix}" push origin "{branch}" >/dev/null 2>&1
+fi
+"""
+    clone_block = ""
+    if fail_clone:
+        clone_block = """
+if [ "$1" = "clone" ]; then
+  echo "fatal: simulated clone failure after ls-remote" >&2
+  exit 128
+fi
+"""
+    shim = shim_dir / "git"
+    shim.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{log_posix}"
+{clone_block}{adv_block}exec "{real_git_posix}" "$@"
+""",
+        encoding="utf-8",
+    )
+    os.chmod(shim, 0o755)
+    return shim_dir
+
+
+def _run_persist_script_with_env(
+    persist_sec: str,
+    ws: Path,
+    repo_url: str,
+    restored_sha: str,
+    tmp_clone_dir: Path,
+    extra_path: Path = None,
+):
+    bash = _find_bash()
+    if not bash:
+        pytest.skip("bash not available on host")
+    script = _extract_run_block(persist_sec)
+    url_posix = repo_url.replace("\\", "/") if not repo_url.startswith("file://") else repo_url
+    clone_posix = tmp_clone_dir.as_posix()
+    script = re.sub(r'REPO_URL="[^"]+"', f'REPO_URL="{url_posix}"', script)
+    script = script.replace("/tmp/state_repo", clone_posix)
+    script = script.replace("/tmp/us_state_repo", clone_posix)
+    script = script.replace("${{ github.workspace }}", ws.as_posix())
+    script = script.replace("git config --global", "true #")
+    shim_prefix = ""
+    if extra_path is not None:
+        shim_file = (extra_path / "git").as_posix()
+        shim_prefix = f"git() {{ bash '{shim_file}' \"$@\"; }}\nexport -f git\n"
+    script = (
+        shim_prefix
+        + "cd '"
+        + ws.as_posix()
+        + "'\n"
+        + script.replace("git config user.name", "true #").replace("git config user.email", "true #")
+    )
+    env = os.environ.copy()
+    env["RESTORED_SHA"] = restored_sha
+    env["GIT_AUTHOR_NAME"] = "ci-test"
+    env["GIT_AUTHOR_EMAIL"] = "ci@example.com"
+    env["GIT_COMMITTER_NAME"] = "ci-test"
+    env["GIT_COMMITTER_EMAIL"] = "ci@example.com"
+    return subprocess.run([bash, "-c", script], cwd=str(ws), env=env, capture_output=True, text=True)
+
+
+def _assert_no_force_push_logged(log_file: Path) -> None:
+    assert log_file.is_file(), f"Git shim log missing: {log_file} (shim was not invoked)"
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert lines, f"Git shim log is empty: {log_file}"
+    for line in lines:
+        tokens = line.split()
+        if tokens and tokens[0] == "push":
+            for bad_flag in ("--force", "-f", "--force-with-lease"):
+                assert bad_flag not in tokens, f"Forbidden force-push flag {bad_flag!r} in: {line}"
+
+
+def _prepare_persist_ws(tmp_path: Path, workflow_kind: str, tag: str, state_payload: str = '{"v": 2}\n') -> Path:
+    ws = tmp_path / f"ws_{workflow_kind}_{tag}"
+    data = ws / "trading_system" / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    if workflow_kind == "daily":
+        (data / "etf_gold_state.json").write_text(state_payload, encoding="utf-8")
+        (data / "etf_gold_orders.db").write_bytes(b"sqlite-placeholder")
+    else:
+        (data / "us_qc_long6_state.json").write_text(state_payload, encoding="utf-8")
+    return ws
+
+
+def _workflow_persist_cfg(workflow_kind: str):
+    if workflow_kind == "daily":
+        _, _, persist_sec = _daily_sections()
+        return persist_sec, "state", "trading_system/data/etf_gold_state.json", {
+            "trading_system/data/etf_gold_state.json": '{"v": 1}\n',
+            "trading_system/data/etf_gold_orders.db": "sqlite-placeholder",
+        }
+    _, _, persist_sec = _us_sections()
+    return persist_sec, "state-shadow-us", "trading_system/data/us_qc_long6_state.json", {
+        "trading_system/data/us_qc_long6_state.json": '{"v": 1}\n',
+    }
+
+
+@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
+def test_persist_push_rejected_when_remote_advances_after_sha_check(tmp_path, workflow_kind):
+    persist_sec, branch, state_rel, initial_files = _workflow_persist_cfg(workflow_kind)
+    ws = _prepare_persist_ws(tmp_path, workflow_kind, "race_push", '{"v": 2}\n')
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo", branch, initial_files)
+    repo_url = bare.resolve().as_uri()
+    log_file = tmp_path / "git_calls.log"
+    shim_dir = _make_git_shim(
+        tmp_path / "shim",
+        log_file,
+        advance_before_push=(bare.resolve().as_uri(), branch, state_rel, '{"v": 999}\n'),
+    )
+    res = _run_persist_script_with_env(persist_sec, ws, repo_url, seed_sha, tmp_path / "clone", extra_path=shim_dir)
+    assert res.returncode != 0, f"Expected non-fast-forward rejection; stdout={res.stdout}"
+    _assert_no_force_push_logged(log_file)
+    remote_content = subprocess.check_output(
+        ["git", "-C", str(bare), "show", f"{branch}:{state_rel}"], text=True
+    )
+    assert remote_content == '{"v": 999}\n'
+
+
+@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
+def test_persist_clone_failure_does_not_create_replacement_repo(tmp_path, workflow_kind):
+    persist_sec, branch, _, initial_files = _workflow_persist_cfg(workflow_kind)
+    ws = _prepare_persist_ws(tmp_path, workflow_kind, "clone_fail")
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo", branch, initial_files)
+    repo_url = bare.resolve().as_uri()
+    log_file = tmp_path / "git_calls.log"
+    shim_dir = _make_git_shim(tmp_path / "shim", log_file, fail_clone=True)
+    clone_dir = tmp_path / "clone_target"
+    res = _run_persist_script_with_env(persist_sec, ws, repo_url, seed_sha, clone_dir, extra_path=shim_dir)
+    assert res.returncode != 0
+    assert not (clone_dir / ".git").exists(), "Replacement repository must not be created after clone failure"
+    _assert_no_force_push_logged(log_file)
+    remote_after = subprocess.check_output(
+        ["git", "-C", str(bare), "rev-parse", f"refs/heads/{branch}"], text=True
+    ).strip()
+    assert remote_after == seed_sha
+
+
+@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
+def test_persist_fresh_init_when_branch_genuinely_absent(tmp_path, workflow_kind):
+    persist_sec, branch, state_rel, _ = _workflow_persist_cfg(workflow_kind)
+    ws = _prepare_persist_ws(tmp_path, workflow_kind, "fresh_init", '{"fresh": true}\n')
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo", branch, initial_files=None)
+    assert seed_sha == ""
+    repo_url = bare.resolve().as_uri()
+    log_file = tmp_path / "git_calls.log"
+    shim_dir = _make_git_shim(tmp_path / "shim", log_file)
+    res = _run_persist_script_with_env(persist_sec, ws, repo_url, "", tmp_path / "clone_fresh", extra_path=shim_dir)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    _assert_no_force_push_logged(log_file)
+    remote_content = subprocess.check_output(
+        ["git", "-C", str(bare), "show", f"{branch}:{state_rel}"], text=True
+    )
+    assert remote_content == '{"fresh": true}\n'
+
+
+@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
+def test_persist_aborts_when_branch_appears_or_disappears_after_restore(tmp_path, workflow_kind):
+    persist_sec, branch, state_rel, initial_files = _workflow_persist_cfg(workflow_kind)
+    ws = _prepare_persist_ws(tmp_path, workflow_kind, "appear_disappear")
+
+    # Branch appeared after empty restore
+    bare_exist, exist_sha = _init_bare_state_repo(tmp_path / "repo_exist", branch, initial_files)
+    r_appear = _run_persist_script_with_env(
+        persist_sec, ws, bare_exist.resolve().as_uri(), "", tmp_path / "clone_appear"
+    )
+    assert r_appear.returncode != 0
+    assert "appeared after restore" in (r_appear.stdout + r_appear.stderr)
+    assert (
+        subprocess.check_output(["git", "-C", str(bare_exist), "rev-parse", f"refs/heads/{branch}"], text=True).strip()
+        == exist_sha
+    )
+
+    # Branch disappeared after non-empty restore
+    bare_gone, _ = _init_bare_state_repo(tmp_path / "repo_gone", branch, initial_files=None)
+    r_gone = _run_persist_script_with_env(
+        persist_sec, ws, bare_gone.resolve().as_uri(), exist_sha, tmp_path / "clone_gone"
+    )
+    assert r_gone.returncode != 0
+    assert "disappeared since restore" in (r_gone.stdout + r_gone.stderr)
+    ls_gone = subprocess.run(
+        ["git", "-C", str(bare_gone), "rev-parse", "--verify", f"refs/heads/{branch}"], capture_output=True
+    )
+    assert ls_gone.returncode != 0, "Disappeared branch must not be recreated"
+
+
+@pytest.mark.parametrize("workflow_kind", ["daily", "us"])
+def test_persist_hook_rejection_fails_visibly_without_overwrite(tmp_path, workflow_kind):
+    persist_sec, branch, state_rel, initial_files = _workflow_persist_cfg(workflow_kind)
+    ws = _prepare_persist_ws(tmp_path, workflow_kind, "hook_reject", '{"overwrite": true}\n')
+    bare, seed_sha = _init_bare_state_repo(tmp_path / "repo_hook", branch, initial_files)
+    hook = bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'REJECTED_BY_HOOK' >&2\nexit 1\n", encoding="utf-8")
+    os.chmod(hook, 0o755)
+    log_file = tmp_path / "git_calls.log"
+    shim_dir = _make_git_shim(tmp_path / "shim", log_file)
+    res = _run_persist_script_with_env(
+        persist_sec, ws, bare.resolve().as_uri(), seed_sha, tmp_path / "clone_hook", extra_path=shim_dir
+    )
+    assert res.returncode != 0
+    assert "REJECTED_BY_HOOK" in (res.stdout + res.stderr)
+    _assert_no_force_push_logged(log_file)
+    remote_after = subprocess.check_output(
+        ["git", "-C", str(bare), "rev-parse", f"refs/heads/{branch}"], text=True
+    ).strip()
+    assert remote_after == seed_sha
+    assert "continue-on-error" not in persist_sec
+
+
+def _run_restore_chained_with_bot_sentinel(restore_sec: str, bare: Path, branch: str, ws: Path, tmp_path: Path):
+    bash = _find_bash()
+    if not bash:
+        pytest.skip("bash not available on host")
+    # Seed workspace as a git repo whose origin points to the temp bare repo
+    subprocess.run(["git", "init", str(ws)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "remote", "add", "origin", bare.resolve().as_uri()], check=True)
+    py_dir = Path(sys.executable).parent
+    py_shim_dir = tmp_path / "py_shim"
+    py_shim_dir.mkdir(parents=True, exist_ok=True)
+    py_shim = py_shim_dir / "python"
+    py_shim.write_text(f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8")
+    os.chmod(py_shim, 0o755)
+
+    gh_out = tmp_path / "github_output.txt"
+    sentinel = tmp_path / "BOT_EXECUTED"
+    restore_script = _extract_run_block(restore_sec)
+    # Chain restore step directly with bot sentinel via `&&` (no continue-on-error)
+    chained = (
+        f"cd '{ws.as_posix()}'\n"
+        f"(\n{restore_script}\n) && touch '{sentinel.as_posix()}'\n"
+    )
+    env = os.environ.copy()
+    env["GITHUB_OUTPUT"] = gh_out.as_posix()
+    env["PATH"] = f"{py_shim_dir}{os.pathsep}{py_dir}{os.pathsep}{env.get('PATH', '')}"
+    res = subprocess.run([bash, "-c", chained], cwd=str(ws), env=env, capture_output=True, text=True)
+    return res, sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["missing_required_state", "invalid_json", "corrupt_sqlite", "invalid_trades_csv"],
+)
+def test_daily_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
+    restore_sec, between_sec, _ = _daily_sections()
+    assert "continue-on-error" not in restore_sec
+    assert "continue-on-error" not in between_sec
+
+    seed_src = tmp_path / "seed_src"
+    data = _write_valid_india_fixture(seed_src)
+    if failure_mode == "missing_required_state":
+        (data / "cro_state.json").unlink()
+    elif failure_mode == "invalid_json":
+        (data / "manager_state.json").write_text('{"broken": ', encoding="utf-8")
+    elif failure_mode == "corrupt_sqlite":
+        (data / "etf_gold_orders.db").write_bytes(b"corrupt-db-bytes")
+    elif failure_mode == "invalid_trades_csv":
+        (data / "etf_gold_trades.csv").write_text("bad,header\n1,2\n", encoding="utf-8")
+
+    # Commit fixture bytes (preserving binary SQLite) to bare state repo
+    bare = tmp_path / "remote_restore.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", str(seed_src)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_src), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(seed_src), "config", "user.email", "t@e"], check=True)
+    subprocess.run(["git", "-C", str(seed_src), "checkout", "-b", "state"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_src), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed_src), "commit", "-m", "bad state"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_src), "remote", "add", "origin", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(seed_src), "push", "origin", "state"], check=True, capture_output=True)
+
+    ws = tmp_path / "ws_restore"
+    ws.mkdir()
+    res, bot_ran = _run_restore_chained_with_bot_sentinel(restore_sec, bare, "state", ws, tmp_path)
+    assert res.returncode != 0, f"Expected restore failure for {failure_mode}"
+    assert not bot_ran, f"Bot must NOT execute after restore failure ({failure_mode})"
+
+
+@pytest.mark.parametrize("failure_mode", ["missing_required_state", "invalid_json", "missing_trades_csv"])
+def test_us_restore_failure_blocks_bot_execution(tmp_path, failure_mode):
+    restore_sec, run_sec, _ = _us_sections()
+    assert "continue-on-error" not in restore_sec
+    assert "continue-on-error" not in run_sec
+
+    files = {
+        "trading_system/data/us_qc_long6_state.json": json.dumps(
+            {
+                "schema_version": 2,
+                "migration_status": "MIGRATED",
+                "strategy_id": "QC_US_LONG6_ALPACA_PAPER",
+                "last_rebal_ym": "2026-12",
+                "risk_off": False,
+                "rebal_pending": False,
+                "hwm": 100000.0,
+            }
+        ),
+        "trading_system/data/us_qc_long6_trades.csv": "timestamp,session_date,mode,symbol,side,quantity,price_hint,status,order_id\n",
+    }
+    if failure_mode == "missing_required_state":
+        del files["trading_system/data/us_qc_long6_state.json"]
+    elif failure_mode == "invalid_json":
+        files["trading_system/data/us_qc_long6_state.json"] = "{not-json"
+    elif failure_mode == "missing_trades_csv":
+        del files["trading_system/data/us_qc_long6_trades.csv"]
+
+    bare, _ = _init_bare_state_repo(tmp_path / "us_restore_repo", "state-shadow-us", files)
+    ws = tmp_path / "us_ws_restore"
+    ws.mkdir()
+    res, bot_ran = _run_restore_chained_with_bot_sentinel(restore_sec, bare, "state-shadow-us", ws, tmp_path)
+    assert res.returncode != 0, f"Expected US restore failure for {failure_mode}"
+    assert not bot_ran, f"US bot must NOT execute after restore failure ({failure_mode})"
+
+
 def test_daily_persist_blocks_stale_overwrite_and_permits_matching_sha(tmp_path):
     _, _, persist_sec = _daily_sections()
     ws = tmp_path / "ws"
