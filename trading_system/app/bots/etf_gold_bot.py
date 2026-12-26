@@ -643,12 +643,13 @@ class ETFGoldsPaperRunner:
 
         fills = receipt.get("fills")
         if fills:
+            validated_fill_ids = [validate_trade_fill_id(f.get("fill_id")) for f in fills]
             total_applied = 0
-            for f in fills:
+            for f, clean_fill_id in zip(fills, validated_fill_ids):
                 total_applied += self._apply_single_fill(
                     sym=sym,
                     side=side,
-                    fill_id=validate_trade_fill_id(f.get("fill_id")),
+                    fill_id=clean_fill_id,
                     order_id=str(receipt["order_id"]),
                     qty=abs(float(f["fill_qty"])),
                     fill_px=float(f["fill_price"]),

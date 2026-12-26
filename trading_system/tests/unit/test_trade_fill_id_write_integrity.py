@@ -217,3 +217,91 @@ def test_bots_partial_fills_and_restart_recovery_preserve_valid_ids(tmp_path, bo
     assert bot._apply_order_fill(sym, "BUY", cum_receipt, now_dt) == 1
     assert bot._apply_order_fill(sym, "BUY", cum_receipt, now_dt) == 0
     assert "ORD-CUM-1#cum" in bot.state["applied_fill_ids"]
+
+
+@pytest.mark.parametrize("bad_second_id", [None, "", "   ", "nan", "None"])
+@pytest.mark.parametrize("bot_kind", ["etf", "bond"])
+def test_multi_fill_receipt_validates_all_ids_atomically_before_mutation(tmp_path, bot_kind, bad_second_id):
+    bot = _make_etf_bot(tmp_path) if bot_kind == "etf" else _make_bond_bot(tmp_path)
+    sym = "GOLDBEES.NS" if bot_kind == "etf" else "LIQUIDBEES.NS"
+    px = 100.0 if bot_kind == "etf" else 1000.0
+    now_dt = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc)
+    cash_before = bot.state["cash"]
+    positions_before = dict(bot.state["positions"])
+
+    mixed_receipt = {
+        "order_id": "ORD-MIX-1",
+        "fills": [
+            {"fill_id": "ORD-MIX-1#valid-first", "fill_qty": 2.0, "fill_price": px, "fill_fees": 0.2},
+            {"fill_id": bad_second_id, "fill_qty": 3.0, "fill_price": px, "fill_fees": 0.3},
+        ],
+    }
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        bot._apply_order_fill(sym, "BUY", mixed_receipt, now_dt)
+
+    # First valid fill must NOT have mutated state or written a CSV row
+    assert bot.state["cash"] == cash_before
+    assert bot.state["positions"] == positions_before
+    assert not bot.state.get("applied_fill_ids")
+    assert not (tmp_path / f"{bot_kind}_trades.csv").exists()
+
+
+@pytest.mark.parametrize("bot_kind", ["etf", "bond"])
+def test_real_restart_recovery_does_not_reapply_persisted_partial_fills(tmp_path, bot_kind):
+    import logging
+    from trading_system.app.bots.recovery_integrity import ensure_journal_integrity_and_replay
+
+    bot = _make_etf_bot(tmp_path) if bot_kind == "etf" else _make_bond_bot(tmp_path)
+    sym = "GOLDBEES.NS" if bot_kind == "etf" else "LIQUIDBEES.NS"
+    px = 100.0 if bot_kind == "etf" else 1000.0
+    prefix = "ETF" if bot_kind == "etf" else "BOND"
+    now_dt = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc)
+
+    # Submit a real partial-fill order sequence through the SQLite order journal
+    receipt1 = bot.order_journal.submit_order(
+        {
+            "client_order_id": f"{prefix}-RESTART-1",
+            "symbol": sym,
+            "quantity": 5,
+            "price_hint": px,
+            "fee_bps": 10.0,
+            "flat_fee": 0.0,
+            "max_fill_ratio": 0.4,
+        }
+    )
+    assert receipt1["fills"]
+    applied1 = bot._apply_order_fill(sym, "BUY", receipt1, now_dt, is_incremental=False)
+    assert applied1 > 0
+    receipt2 = bot.order_journal.submit_order(
+        {
+            "client_order_id": f"{prefix}-RESTART-1",
+            "symbol": sym,
+            "quantity": 5,
+            "price_hint": px,
+            "fee_bps": 10.0,
+            "flat_fee": 0.0,
+            "max_fill_ratio": 1.0,
+        }
+    )
+    applied2 = bot._apply_order_fill(sym, "BUY", receipt2, now_dt, is_incremental=True)
+    assert applied1 + applied2 == 5
+    bot._save_state()
+
+    cash_saved = bot.state["cash"]
+    positions_saved = dict(bot.state["positions"])
+    applied_ids_saved = list(bot.state["applied_fill_ids"])
+    with open(bot.trades_file, "r", encoding="utf-8", newline="") as fh:
+        rows_saved = list(csv.DictReader(fh))
+    assert len(rows_saved) == len(applied_ids_saved)
+    assert all(r["fill_id"].strip() for r in rows_saved)
+
+    # Fresh runner instance over the exact same persisted files executes real startup recovery
+    restarted = _make_etf_bot(tmp_path) if bot_kind == "etf" else _make_bond_bot(tmp_path)
+    ensure_journal_integrity_and_replay(restarted, bot_prefix=prefix, logger=logging.getLogger("test_restart"))
+
+    assert restarted.state["cash"] == cash_saved
+    assert restarted.state["positions"] == positions_saved
+    assert restarted.state["applied_fill_ids"] == applied_ids_saved
+    with open(restarted.trades_file, "r", encoding="utf-8", newline="") as fh:
+        rows_after = list(csv.DictReader(fh))
+    assert rows_after == rows_saved
