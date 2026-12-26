@@ -47,6 +47,7 @@ jobs:
           mkdir -p trading_system/data
           git ls-remote --exit-code --heads origin state-shadow-us >/dev/null && RC=0 || RC=$?
           if [ "$RC" -eq 2 ]; then
+            echo "restored_sha=" >> "$GITHUB_OUTPUT"
             echo "Confirmed state-shadow-us branch does not exist on origin; initializing fresh state."
           elif [ "$RC" -ne 0 ]; then
             echo "::error::Failed to query origin for state-shadow-us (git ls-remote exit $RC). Refusing to run with fresh state."
@@ -54,6 +55,9 @@ jobs:
           else
             git fetch origin +refs/heads/state-shadow-us:refs/remotes/origin/state-shadow-us
             git show-ref --verify --quiet refs/remotes/origin/state-shadow-us
+            RESTORED_SHA="$(git rev-parse refs/remotes/origin/state-shadow-us)"
+            echo "restored_sha=${RESTORED_SHA}" >> "$GITHUB_OUTPUT"
+            echo "Captured origin/state-shadow-us SHA: ${RESTORED_SHA}"
             for f in \
               trading_system/data/us_qc_long6_state.json \
               trading_system/data/us_qc_long6_trades.csv; do
@@ -130,14 +134,20 @@ jobs:
 
       - name: "Persist State to state-shadow-us Branch"
         if: always() && steps.restore_state.outcome == 'success'
+        env:
+          RESTORED_SHA: ${{ steps.restore_state.outputs.restored_sha }}
         run: |
           set -euo pipefail
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
           rm -rf /tmp/us_state_repo
-          git ls-remote --exit-code --heads "$REPO_URL" state-shadow-us >/dev/null && RC=0 || RC=$?
+          LS_OUT="$(git ls-remote --exit-code --heads "$REPO_URL" state-shadow-us 2>/dev/null)" && RC=0 || RC=$?
           if [ "$RC" -eq 2 ]; then
+            if [ -n "${RESTORED_SHA}" ]; then
+              echo "::error::Remote state-shadow-us disappeared since restore (expected ${RESTORED_SHA}). Aborting persistence."
+              exit 1
+            fi
             echo "Confirmed state-shadow-us branch does not exist on remote; initializing fresh state branch."
             mkdir -p /tmp/us_state_repo
             cd /tmp/us_state_repo
@@ -148,8 +158,22 @@ jobs:
             echo "::error::Failed to query remote for state-shadow-us (git ls-remote exit $RC). Refusing to initialize replacement state repo."
             exit 1
           else
+            CURRENT_REMOTE_SHA="$(printf '%s\n' "$LS_OUT" | awk 'NR==1 {print $1}')"
+            if [ -z "${RESTORED_SHA}" ]; then
+              echo "::error::Remote state-shadow-us appeared after restore (remote=${CURRENT_REMOTE_SHA}). Refusing to overwrite newer state."
+              exit 1
+            fi
+            if [ "${CURRENT_REMOTE_SHA}" != "${RESTORED_SHA}" ]; then
+              echo "::error::Stale-state overwrite blocked (restored=${RESTORED_SHA}, remote=${CURRENT_REMOTE_SHA})."
+              exit 1
+            fi
             git clone --depth 1 --branch state-shadow-us "$REPO_URL" /tmp/us_state_repo
-            echo "Cloned existing state-shadow-us branch."
+            CLONED_SHA="$(git -C /tmp/us_state_repo rev-parse HEAD)"
+            if [ "${CLONED_SHA}" != "${RESTORED_SHA}" ]; then
+              echo "::error::Cloned state-shadow-us HEAD changed during clone (restored=${RESTORED_SHA}, cloned=${CLONED_SHA})."
+              exit 1
+            fi
+            echo "Cloned existing state-shadow-us branch at verified SHA ${CLONED_SHA}."
           fi
           cd /tmp/us_state_repo
           mkdir -p trading_system/data
