@@ -88,6 +88,7 @@ def _setup_env(tmp_path):
         passed=True,
         reasons=[],
         mc_block_sensitivity={5: -0.15, 10: -0.18},
+        is_authoritative_dsr=True,
     )
     return exp_reg, sig_reg, issuer, _mint_jwt, rep, t0
 

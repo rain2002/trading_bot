@@ -455,3 +455,123 @@ def test_concurrent_trial_writes_do_not_corrupt_ledger(tmp_path, git_repo_info):
     assert reg.unique_trial_count() == 24
     assert reg.verified_trial_count() == 24
     assert len(reg.list_trial_events()) == 24
+
+
+def test_legacy_unverified_rejected_from_authoritative_dsr_and_no_silent_upgrade(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    rets = pd.Series(np.random.default_rng(7).normal(0.0005, 0.008, size=252))
+    reg = ExperimentRegistry(str(tmp_path / "leg_dsr.db"), repo_dir=repo_dir)
+
+    exp = _make_exp(sha1, "EXP-LEG-NO-UPGRADE")
+    tfp = reg.record_trial(exp)
+    assert reg.get_trial(tfp)["provenance_quality"] == "LEGACY_UNVERIFIED"
+    assert reg.unique_trial_count() == 1
+    assert reg.verified_trial_count() == 0
+
+    # LEGACY_IMPORTED event recorded on legacy insert path
+    ev = reg.list_trial_events(tfp)
+    assert len(ev) == 1 and ev[0]["event_type"] == "LEGACY_IMPORTED"
+
+    # Authoritative DSR evaluation MUST reject LEGACY_UNVERIFIED trial
+    with pytest.raises(ValueError, match="LEGACY_UNVERIFIED"):
+        evaluate_net_robustness(
+            rets, registry=reg, current_trial_fingerprint=tfp, trial_provenance=exp, mc_paths=50, seed=7
+        )
+
+    # register_trial() MUST NOT silently upgrade existing LEGACY_UNVERIFIED evidence to VERIFIED
+    with pytest.raises(ValueError, match="refusing silent upgrade"):
+        reg.register_trial(exp)
+    assert reg.get_trial(tfp)["provenance_quality"] == "LEGACY_UNVERIFIED"
+
+
+def test_trial_events_append_only_triggers_block_update_and_delete(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    db_path = str(tmp_path / "trig.db")
+    reg = ExperimentRegistry(db_path, repo_dir=repo_dir)
+    fp = reg.register_trial(_make_exp(sha1, "EXP-TRIG"))
+    assert len(reg.list_trial_events(fp)) == 1
+
+    conn = sqlite3.connect(db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE research_trial_events SET new_status = 'PASSED_WFA' WHERE trial_fingerprint = ?", (fp,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM research_trial_events WHERE trial_fingerprint = ?", (fp,))
+    finally:
+        conn.close()
+
+    # Reopen confirms event history survived intact
+    reg2 = ExperimentRegistry(db_path, repo_dir=repo_dir)
+    assert len(reg2.list_trial_events(fp)) == 1
+    assert reg2.list_trial_events(fp)[0]["new_status"] == "STARTED"
+
+
+def test_promotion_boundary_rejects_non_authoritative_dsr_report(tmp_path, git_repo_info):
+    from trading_system.app.research.research_lab import RobustnessReport, promote_candidate_to_paper_shadow
+
+    repo_dir, sha1, _, _ = git_repo_info
+    reg = ExperimentRegistry(str(tmp_path / "prom_gate.db"), repo_dir=repo_dir)
+    reg.record(_make_exp(sha1, "EXP-PROM-GATE", status="PASSED_WFA"))
+    non_auth_report = RobustnessReport(
+        net_cagr=0.25,
+        net_sharpe=1.50,
+        net_sortino=2.0,
+        max_drawdown=-0.10,
+        stressed_cagr=0.18,
+        mc_5th_pct_dd=-0.15,
+        deflated_sharpe=0.95,
+        passed=True,
+        reasons=[],
+        mc_block_sensitivity={5: -0.12, 10: -0.15},
+        effective_trial_count=1,
+        is_authoritative_dsr=False,
+    )
+    ok, msg = promote_candidate_to_paper_shadow(
+        reg,
+        "EXP-PROM-GATE",
+        non_auth_report,
+        "ETF_AND_GOLD",
+        signal_registry=object(),
+        signal_id="SIG-1",
+        version="v1",
+        requester_identity="dummy-jwt",
+        approval_token=object(),
+    )
+    assert ok is False
+    assert "is_authoritative_dsr=True" in msg
+
+
+def test_persisted_provenance_tampering_and_restart_and_malformed_inputs(tmp_path, git_repo_info):
+    repo_dir, sha1, _, _ = git_repo_info
+    db_path = str(tmp_path / "tamper.db")
+    rets = pd.Series(np.random.default_rng(11).normal(0.0006, 0.008, size=252))
+    reg = ExperimentRegistry(db_path, repo_dir=repo_dir)
+    exp = _make_exp(sha1, "EXP-TAMP")
+    fp = reg.register_trial(exp)
+
+    # Restart preserves exact counts and event log
+    reg_reopen = ExperimentRegistry(db_path, repo_dir=repo_dir)
+    assert reg_reopen.unique_trial_count() == 1
+    assert reg_reopen.verified_trial_count() == 1
+    assert len(reg_reopen.list_trial_events(fp)) == 1
+
+    # Tamper persisted row directly in SQLite
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE research_trials SET hypothesis = 'tampered' WHERE trial_fingerprint = ?", (fp,))
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="Provenance mismatch against persisted trial record"):
+        evaluate_net_robustness(
+            rets, registry=reg_reopen, current_trial_fingerprint=fp, trial_provenance=exp, mc_paths=50, seed=7
+        )
+
+    # Malformed provenance rejected before touching DB
+    for bad in (
+        {"hypothesis": "   "},
+        {"data_vintage_hash": ""},
+        {"params": {"x": float("nan")}},
+        {"seed": True},
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            reg_reopen.register_trial(_make_exp(sha1, "EXP-BAD", **bad))
+    assert reg_reopen.unique_trial_count() == 1

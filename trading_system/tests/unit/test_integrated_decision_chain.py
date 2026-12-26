@@ -107,10 +107,58 @@ def test_connected_decision_chain_from_research_to_paper_execution(tmp_path):
     wfa_res = wfa.run_walk_forward_backtest(
         dates, [{"k": 1.0}], lambda idx, p: strat_rets.loc[idx] * p["k"], train_bars=252, oos_bars=63
     )
-    rep = evaluate_net_robustness(wfa_res["oos_returns"], mc_paths=100)
-    assert rep.passed is True
+    import subprocess
+
+    full_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 
     reg = ExperimentRegistry(str(tmp_path / "exp.db"))
+    trial_exp = ExperimentRecord(
+        experiment_id="CHAIN-EXP-1",
+        hypothesis="Connected chain validation",
+        strategy_family="macro_asset_allocation",
+        params={"k": 1.0},
+        seed=77,
+        data_vintage_hash="v1",
+        train_start="2021-01-01",
+        train_end="2024-05-31",
+        oos_start="2022-01-01",
+        oos_end="2024-05-31",
+        net_cagr=0.0,
+        net_sharpe=0.0,
+        max_drawdown=0.0,
+        deflated_sharpe=0.0,
+        status="STARTED",
+        commit_hash=full_commit,
+        evaluation_config={
+            "annual_turnover": 1.0,
+            "cost_bps_one_way": 15.0,
+            "slippage_stress_multiplier": 1.5,
+            "mc_paths": 100,
+            "block_size": 10,
+            "block_sizes": None,
+            "seed": 42,
+            "order_costs_sha256": None,
+        },
+    )
+    tfp = reg.register_trial(trial_exp)
+    rep = evaluate_net_robustness(
+        wfa_res["oos_returns"],
+        registry=reg,
+        current_trial_fingerprint=tfp,
+        trial_provenance=trial_exp,
+        mc_paths=100,
+        require_authoritative=True,
+    )
+    assert rep.passed is True
+    assert rep.is_authoritative_dsr is True
+    reg.finalize_trial(
+        tfp,
+        status="PASSED_WFA",
+        net_cagr=rep.net_cagr,
+        net_sharpe=rep.net_sharpe,
+        max_drawdown=rep.max_drawdown,
+        deflated_sharpe=rep.deflated_sharpe,
+    )
     reg.record(
         ExperimentRecord(
             experiment_id="CHAIN-EXP-1",
@@ -128,6 +176,8 @@ def test_connected_decision_chain_from_research_to_paper_execution(tmp_path):
             max_drawdown=rep.max_drawdown,
             deflated_sharpe=rep.deflated_sharpe,
             status="PASSED_WFA",
+            commit_hash=trial_exp.commit_hash,
+            evaluation_config=trial_exp.evaluation_config,
         )
     )
 

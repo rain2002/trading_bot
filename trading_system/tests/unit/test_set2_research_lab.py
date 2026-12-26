@@ -111,7 +111,62 @@ def test_task11_and_task12_robustness_and_human_approved_promotion(tmp_path):
     rep_bad = evaluate_net_robustness(weak_rets, mc_paths=200)
     assert rep_bad.passed is False
 
+    import subprocess
+
+    full_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
     reg = ExperimentRegistry(str(tmp_path / "exp.db"))
+    trial_exp = ExperimentRecord(
+        experiment_id="EXP-PROMOTE-1",
+        hypothesis="Risk parity challenger",
+        strategy_family="macro_asset_allocation",
+        params={"lookback": 60},
+        seed=99,
+        data_vintage_hash="v1",
+        train_start="2020-01-01",
+        train_end="2023-12-31",
+        oos_start="2024-01-01",
+        oos_end="2024-12-31",
+        net_cagr=0.0,
+        net_sharpe=0.0,
+        max_drawdown=0.0,
+        deflated_sharpe=0.0,
+        status="STARTED",
+        commit_hash=full_commit,
+        evaluation_config={
+            "annual_turnover": 1.0,
+            "cost_bps_one_way": 10.0,
+            "slippage_stress_multiplier": 1.5,
+            "mc_paths": 200,
+            "block_size": 10,
+            "block_sizes": None,
+            "seed": 42,
+            "order_costs_sha256": None,
+        },
+    )
+    tfp = reg.register_trial(trial_exp)
+    rep_good = evaluate_net_robustness(
+        strong_rets,
+        annual_turnover=1.0,
+        cost_bps_one_way=10.0,
+        trial_count=5,
+        registry=reg,
+        current_trial_fingerprint=tfp,
+        trial_provenance=trial_exp,
+        mc_paths=200,
+        require_authoritative=True,
+    )
+    assert rep_good.passed is True
+    assert rep_good.is_authoritative_dsr is True
+    assert rep_good.net_sharpe > 0.75
+    reg.finalize_trial(
+        tfp,
+        status="PASSED_WFA",
+        net_cagr=rep_good.net_cagr,
+        net_sharpe=rep_good.net_sharpe,
+        max_drawdown=rep_good.max_drawdown,
+        deflated_sharpe=rep_good.deflated_sharpe,
+    )
     reg.record(
         ExperimentRecord(
             experiment_id="EXP-PROMOTE-1",
@@ -129,6 +184,8 @@ def test_task11_and_task12_robustness_and_human_approved_promotion(tmp_path):
             max_drawdown=rep_good.max_drawdown,
             deflated_sharpe=rep_good.deflated_sharpe,
             status="PASSED_WFA",
+            commit_hash=trial_exp.commit_hash,
+            evaluation_config=trial_exp.evaluation_config,
         )
     )
 

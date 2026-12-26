@@ -341,6 +341,24 @@ class ExperimentRegistry:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_research_trial_events_no_update
+                BEFORE UPDATE ON research_trial_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'FAIL_CLOSED: research_trial_events is append-only (UPDATE forbidden).');
+                END;
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_research_trial_events_no_delete
+                BEFORE DELETE ON research_trial_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'FAIL_CLOSED: research_trial_events is append-only (DELETE forbidden).');
+                END;
+                """
+            )
             # Idempotent migration: add provenance_quality to pre-existing research_trials table.
             rt_cols = {r["name"] for r in conn.execute("PRAGMA table_info(research_trials)").fetchall()}
             if "provenance_quality" not in rt_cols:
@@ -533,6 +551,16 @@ class ExperimentRegistry:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            existing_trial = conn.execute(
+                "SELECT provenance_quality FROM research_trials WHERE trial_fingerprint = ?",
+                (trial_fp,),
+            ).fetchone()
+            if existing_trial is not None and existing_trial["provenance_quality"] != "VERIFIED":
+                conn.execute("ROLLBACK;")
+                raise ValueError(
+                    f"FAIL_CLOSED: Trial {trial_fp} already exists with provenance_quality="
+                    f"{existing_trial['provenance_quality']!r}; refusing silent upgrade to 'VERIFIED'."
+                )
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO research_trials (
@@ -763,7 +791,7 @@ class ExperimentRegistry:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO research_trials (
                     trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
@@ -796,6 +824,26 @@ class ExperimentRegistry:
                     exp.created_at,
                 ),
             )
+            if cur.rowcount == 1:
+                conn.execute(
+                    """
+                    INSERT INTO research_trial_events (
+                        trial_fingerprint, event_type, previous_status, new_status,
+                        net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        trial_fp,
+                        "LEGACY_IMPORTED",
+                        None,
+                        exp.status.strip(),
+                        float(exp.net_cagr),
+                        float(exp.net_sharpe),
+                        float(exp.max_drawdown),
+                        float(exp.deflated_sharpe),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
             conn.execute("COMMIT;")
             return trial_fp
         except Exception:
@@ -825,7 +873,7 @@ class ExperimentRegistry:
                         f"trial fingerprint (existing={existing_tfp}, new={trial_fp})."
                     )
             # Always append to immutable research_trials ledger (idempotent on trial_fingerprint).
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO research_trials (
                     trial_fingerprint, legacy_fingerprint, experiment_id, hypothesis,
@@ -858,6 +906,26 @@ class ExperimentRegistry:
                     exp.created_at,
                 ),
             )
+            if cur.rowcount == 1:
+                conn.execute(
+                    """
+                    INSERT INTO research_trial_events (
+                        trial_fingerprint, event_type, previous_status, new_status,
+                        net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        trial_fp,
+                        "LEGACY_IMPORTED",
+                        None,
+                        exp.status.strip(),
+                        float(exp.net_cagr),
+                        float(exp.net_sharpe),
+                        float(exp.max_drawdown),
+                        float(exp.deflated_sharpe),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
             if existing is None:
                 conn.execute(
                     """
@@ -1462,6 +1530,12 @@ def evaluate_net_robustness(
                 f"FAIL_CLOSED: Trial {current_trial_fingerprint} is not registered in ExperimentRegistry. "
                 "Call registry.register_trial() before DSR evaluation."
             )
+        if str(trial_row.get("provenance_quality")) != "VERIFIED":
+            raise ValueError(
+                f"FAIL_CLOSED: Trial {current_trial_fingerprint} has provenance_quality="
+                f"{trial_row.get('provenance_quality')!r}; only 'VERIFIED' trials may be used "
+                "for authoritative DSR evaluation."
+            )
         persisted_checks = (
             ("strategy_family", trial_provenance.strategy_family.strip(), trial_row["strategy_family"]),
             ("hypothesis", trial_provenance.hypothesis.strip(), trial_row["hypothesis"]),
@@ -1880,6 +1954,12 @@ def promote_candidate_to_paper_shadow(
         )
     if not robustness.passed:
         return False, f"REJECTED_ROBUSTNESS: {'; '.join(robustness.reasons)}"
+    if not getattr(robustness, "is_authoritative_dsr", False):
+        return (
+            False,
+            "FAIL_CLOSED: Authoritative registry-backed DSR evidence (is_authoritative_dsr=True) "
+            "is required before promotion to PAPER_SHADOW.",
+        )
 
     beats, bm_msg = compare_against_benchmark(
         robustness.net_cagr, robustness.net_sharpe, robustness.max_drawdown, benchmark_name
