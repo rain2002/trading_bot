@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sqlite3
+import struct
 import subprocess
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -74,6 +75,235 @@ REQUIRED_EVALUATION_CONFIG_KEYS = (
 )
 
 TERMINAL_TRIAL_STATUSES = frozenset({"COMPLETED", "PASSED_WFA", "REJECTED", "FAILED"})
+PERMITTED_TRIAL_STATUSES = frozenset({"STARTED"}) | TERMINAL_TRIAL_STATUSES
+PROMOTION_ONLY_EXPERIMENT_STATUSES = frozenset({"PAPER_SHADOW"})
+SUPPORTED_INTENT_MARKETS = frozenset({"US", "INDIA"})
+
+_RESEARCH_TRIALS_SCHEMA_VERSION = 2
+_TRIAL_METRIC_COLS = ("net_cagr", "net_sharpe", "max_drawdown", "deflated_sharpe")
+_TRIAL_COLUMNS = (
+    "trial_fingerprint",
+    "legacy_fingerprint",
+    "experiment_id",
+    "hypothesis",
+    "strategy_family",
+    "params_json",
+    "evaluation_config_json",
+    "seed",
+    "data_vintage_hash",
+    "commit_hash",
+    "train_start",
+    "train_end",
+    "oos_start",
+    "oos_end",
+    "status",
+    "net_cagr",
+    "net_sharpe",
+    "max_drawdown",
+    "deflated_sharpe",
+    "created_at",
+    "provenance_quality",
+)
+
+_RESEARCH_TRIALS_V2_COLUMNS_SQL = """
+    trial_fingerprint TEXT PRIMARY KEY NOT NULL,
+    legacy_fingerprint TEXT NOT NULL,
+    experiment_id TEXT NOT NULL,
+    hypothesis TEXT NOT NULL,
+    strategy_family TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    evaluation_config_json TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    data_vintage_hash TEXT NOT NULL,
+    commit_hash TEXT NOT NULL,
+    train_start TEXT NOT NULL,
+    train_end TEXT NOT NULL,
+    oos_start TEXT NOT NULL,
+    oos_end TEXT NOT NULL,
+    status TEXT NOT NULL,
+    net_cagr REAL,
+    net_sharpe REAL,
+    max_drawdown REAL,
+    deflated_sharpe REAL,
+    created_at TEXT NOT NULL,
+    provenance_quality TEXT NOT NULL DEFAULT 'VERIFIED',
+    CONSTRAINT chk_research_trials_status_and_metrics CHECK (
+        (
+            status = 'FAILED'
+            AND net_cagr IS NULL
+            AND net_sharpe IS NULL
+            AND max_drawdown IS NULL
+            AND deflated_sharpe IS NULL
+        )
+        OR (
+            status IN ('STARTED', 'COMPLETED', 'PASSED_WFA', 'REJECTED')
+            AND net_cagr IS NOT NULL
+            AND net_sharpe IS NOT NULL
+            AND max_drawdown IS NOT NULL
+            AND deflated_sharpe IS NOT NULL
+            AND typeof(net_cagr) IN ('real', 'integer')
+            AND typeof(net_sharpe) IN ('real', 'integer')
+            AND typeof(max_drawdown) IN ('real', 'integer')
+            AND typeof(deflated_sharpe) IN ('real', 'integer')
+            AND net_cagr = net_cagr AND abs(net_cagr) < 1e999
+            AND net_sharpe = net_sharpe AND abs(net_sharpe) < 1e999
+            AND max_drawdown = max_drawdown AND abs(max_drawdown) < 1e999
+            AND deflated_sharpe = deflated_sharpe AND abs(deflated_sharpe) < 1e999
+        )
+    )
+"""
+
+_FINALIZATION_INTENT_INDEX_NAME = "idx_research_trial_events_intent_id_unique"
+_FINALIZATION_INTENT_INDEX_DDL = (
+    f"CREATE UNIQUE INDEX IF NOT EXISTS {_FINALIZATION_INTENT_INDEX_NAME} "
+    "ON research_trial_events(finalization_intent_id) "
+    "WHERE finalization_intent_id IS NOT NULL;"
+)
+
+
+def _normalize_metric_for_hash(value: Any, label: str) -> float:
+    f = _require_finite_float(value, label)
+    return 0.0 if f == 0.0 else f
+
+
+def _validate_trial_status_and_metrics(
+    status: str,
+    net_cagr: Optional[float],
+    net_sharpe: Optional[float],
+    max_drawdown: Optional[float],
+    deflated_sharpe: Optional[float],
+    *,
+    allowed_statuses: Any = PERMITTED_TRIAL_STATUSES,
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    clean_status = _require_nonempty_str(status, "status")
+    if clean_status not in allowed_statuses:
+        raise ValueError(
+            f"FAIL_CLOSED: Invalid trial status {clean_status!r} "
+            f"(expected one of {sorted(allowed_statuses)})."
+        )
+    raw = (
+        ("net_cagr", net_cagr),
+        ("net_sharpe", net_sharpe),
+        ("max_drawdown", max_drawdown),
+        ("deflated_sharpe", deflated_sharpe),
+    )
+    if clean_status == "FAILED":
+        non_null = [name for name, val in raw if val is not None]
+        if non_null:
+            raise ValueError(
+                f"FAIL_CLOSED: FAILED trials must have NULL for all four metrics (got non-NULL: {non_null})."
+            )
+        return (None, None, None, None)
+    return tuple(_require_finite_float(val, name) for name, val in raw)  # type: ignore[return-value]
+
+
+def _metrics_equal(
+    status: str,
+    existing: Tuple[Any, Any, Any, Any],
+    supplied: Tuple[Optional[float], Optional[float], Optional[float], Optional[float]],
+) -> bool:
+    if status == "FAILED":
+        return all(e is None and s is None for e, s in zip(existing, supplied))
+    for e, s in zip(existing, supplied):
+        if e is None or s is None:
+            return False
+        if not math.isclose(float(e), float(s), abs_tol=1e-12):
+            return False
+    return True
+
+
+def _typed_value_token(val: Any) -> Tuple[str, Any]:
+    """Preserves SQLite storage class and exact IEEE-754 bit pattern for REALs."""
+    if val is None:
+        return ("null", None)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return ("integer", int(val))
+    if isinstance(val, float):
+        return ("real", struct.pack("!d", val).hex())
+    if isinstance(val, str):
+        return ("text", val)
+    if isinstance(val, (bytes, bytearray)):
+        return ("blob", bytes(val).hex())
+    raise ValueError(f"FAIL_CLOSED: Unsupported SQLite value type for snapshot: {type(val).__name__}.")
+
+
+def _typed_row_snapshot(rows: List[sqlite3.Row], col_names: Tuple[str, ...]) -> List[Tuple[Tuple[str, Any], ...]]:
+    return [tuple(_typed_value_token(row[c]) for c in col_names) for row in rows]
+
+
+def compute_trial_result_sha256(
+    *,
+    status: str,
+    net_cagr: Optional[float],
+    net_sharpe: Optional[float],
+    max_drawdown: Optional[float],
+    deflated_sharpe: Optional[float],
+) -> str:
+    """Deterministic SHA-256 over canonical terminal trial status and 4 metrics (NULLs for FAILED)."""
+    clean_status = _require_nonempty_str(status, "status")
+    cagr_v, sr_v, dd_v, dsr_v = _validate_trial_status_and_metrics(
+        clean_status,
+        net_cagr,
+        net_sharpe,
+        max_drawdown,
+        deflated_sharpe,
+        allowed_statuses=TERMINAL_TRIAL_STATUSES,
+    )
+    payload = {
+        "schema": "trial_result_v1",
+        "status": clean_status,
+        "net_cagr": None if cagr_v is None else (0.0 if cagr_v == 0.0 else cagr_v),
+        "net_sharpe": None if sr_v is None else (0.0 if sr_v == 0.0 else sr_v),
+        "max_drawdown": None if dd_v is None else (0.0 if dd_v == 0.0 else dd_v),
+        "deflated_sharpe": None if dsr_v is None else (0.0 if dsr_v == 0.0 else dsr_v),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_finalization_intent_id(
+    *,
+    market: str,
+    run_id: str,
+    attempt_id: str,
+    trial_fingerprint: str,
+    status: str,
+    net_cagr: Optional[float],
+    net_sharpe: Optional[float],
+    max_drawdown: Optional[float],
+    deflated_sharpe: Optional[float],
+) -> str:
+    """
+    Deterministic cooperative intent identity binding (market, run_id, attempt_id,
+    trial_fingerprint, result_sha256). Note: SHA-256 is content/identity binding only,
+    NOT cryptographic authentication against a malicious direct database writer.
+    """
+    clean_market = _require_nonempty_str(market, "market")
+    if clean_market not in SUPPORTED_INTENT_MARKETS:
+        raise ValueError(
+            f"FAIL_CLOSED: Unsupported market {clean_market!r} "
+            f"(expected one of {sorted(SUPPORTED_INTENT_MARKETS)})."
+        )
+    clean_run_id = _require_nonempty_str(run_id, "run_id")
+    clean_attempt_id = _require_nonempty_str(attempt_id, "attempt_id")
+    clean_fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+    result_sha256 = compute_trial_result_sha256(
+        status=status,
+        net_cagr=net_cagr,
+        net_sharpe=net_sharpe,
+        max_drawdown=max_drawdown,
+        deflated_sharpe=deflated_sharpe,
+    )
+    payload = {
+        "schema": "finalization_intent_v1",
+        "market": clean_market,
+        "run_id": clean_run_id,
+        "attempt_id": clean_attempt_id,
+        "trial_fingerprint": clean_fp,
+        "result_sha256": result_sha256,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _require_nonempty_str(value: Any, label: str) -> str:
@@ -234,6 +464,167 @@ def _validate_sha256_hex(fp: Any, label: str = "trial_fingerprint") -> str:
     return fp
 
 
+def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
+    """Crash-safe JSON persistence via sibling temp file, fsync, and atomic os.replace()."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+class FinalizationIntentStore:
+    """
+    Minimal durable write-ahead intent store for cooperative finalization recovery.
+
+    Records an immutable pending finalization intent to disk BEFORE calling
+    ExperimentRegistry.finalize_trial(), and marks it COMMITTED only after the
+    SQLite transaction commits. Does NOT claim cross-store atomicity between the
+    JSON file and SQLite; instead, reconcile_with_registry() deterministically
+    classifies crash windows and fails closed on conflicting/ambiguous states.
+    """
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+
+    def _load(self) -> Dict[str, Any]:
+        if not os.path.exists(self.path):
+            return {"schema": "finalization_intent_store_v1", "pending": {}, "committed": {}}
+        with open(self.path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != "finalization_intent_store_v1"
+            or not isinstance(data.get("pending"), dict)
+            or not isinstance(data.get("committed"), dict)
+        ):
+            raise ValueError(f"FAIL_CLOSED: Malformed finalization intent store at {self.path!r}.")
+        return data
+
+    def record_pending_intent(
+        self,
+        *,
+        market: str,
+        run_id: str,
+        attempt_id: str,
+        trial_fingerprint: str,
+        status: str,
+        net_cagr: Optional[float],
+        net_sharpe: Optional[float],
+        max_drawdown: Optional[float],
+        deflated_sharpe: Optional[float],
+    ) -> str:
+        """Durably persists the pending intent BEFORE finalize_trial() is attempted."""
+        fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+        cagr_v, sr_v, dd_v, dsr_v = _validate_trial_status_and_metrics(
+            status, net_cagr, net_sharpe, max_drawdown, deflated_sharpe,
+            allowed_statuses=TERMINAL_TRIAL_STATUSES,
+        )
+        intent_id = compute_finalization_intent_id(
+            market=market,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            trial_fingerprint=fp,
+            status=status,
+            net_cagr=cagr_v,
+            net_sharpe=sr_v,
+            max_drawdown=dd_v,
+            deflated_sharpe=dsr_v,
+        )
+        entry = {
+            "intent_id": intent_id,
+            "market": market.strip(),
+            "run_id": run_id.strip(),
+            "attempt_id": attempt_id.strip(),
+            "trial_fingerprint": fp,
+            "status": status.strip(),
+            "metrics": [cagr_v, sr_v, dd_v, dsr_v],
+        }
+        store = self._load()
+        if fp in store["committed"]:
+            if store["committed"][fp] != entry:
+                raise ValueError(
+                    f"FAIL_CLOSED: Conflicting committed intent already exists for {fp}."
+                )
+            return intent_id
+        if fp in store["pending"] and store["pending"][fp] != entry:
+            raise ValueError(
+                f"FAIL_CLOSED: Conflicting pending intent already exists for {fp}."
+            )
+        store["pending"][fp] = entry
+        _atomic_write_json(self.path, store)
+        return intent_id
+
+    def mark_committed(self, trial_fingerprint: str, intent_id: str) -> None:
+        """Moves a matching pending intent to committed after DB commit succeeds."""
+        fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+        iid = _validate_sha256_hex(intent_id, "intent_id")
+        store = self._load()
+        if fp in store["committed"]:
+            if store["committed"][fp]["intent_id"] != iid:
+                raise ValueError(f"FAIL_CLOSED: Conflicting committed intent for {fp}.")
+            return
+        if fp not in store["pending"] or store["pending"][fp]["intent_id"] != iid:
+            raise ValueError(f"FAIL_CLOSED: Missing or mismatched pending intent for {fp}.")
+        store["committed"][fp] = store["pending"].pop(fp)
+        _atomic_write_json(self.path, store)
+
+    def get_entry(self, trial_fingerprint: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+        store = self._load()
+        if fp in store["pending"]:
+            return ("PENDING", dict(store["pending"][fp]))
+        if fp in store["committed"]:
+            return ("COMMITTED", dict(store["committed"][fp]))
+        return (None, None)
+
+    def reconcile_with_registry(
+        self,
+        registry: "ExperimentRegistry",
+        trial_fingerprint: str,
+    ) -> str:
+        """
+        Deterministically classifies crash/restart state for a trial:
+        - 'NO_INTENT': no intent recorded.
+        - 'PENDING_DB_NOT_COMMITTED': intent persisted, DB still STARTED (never auto-FAILED).
+        - 'COMMITTED_MANIFEST_CLOSURE_INCOMPLETE': DB finalized with exact matching intent_id,
+          but manifest still shows pending (safe to call mark_committed()).
+        - 'COMMITTED_CLOSED': both DB and manifest agree on committed intent_id.
+        Raises ValueError('FAIL_CLOSED: ...') on external finalization or conflicting state.
+        """
+        state_kind, entry = self.get_entry(trial_fingerprint)
+        if state_kind is None or entry is None:
+            return "NO_INTENT"
+        metrics = tuple(entry["metrics"])
+        db_state = registry.recover_finalization_state(
+            trial_fingerprint,
+            expected_intent_id=entry["intent_id"],
+            expected_status=entry["status"],
+            expected_metrics=(metrics[0], metrics[1], metrics[2], metrics[3]),
+        )
+        if state_kind == "PENDING":
+            if db_state == "PENDING_STARTED":
+                return "PENDING_DB_NOT_COMMITTED"
+            return "COMMITTED_MANIFEST_CLOSURE_INCOMPLETE"
+        if db_state != "COMMITTED_RUNNER_OWNED":
+            raise ValueError(
+                f"FAIL_CLOSED: Manifest marks {trial_fingerprint} COMMITTED but DB is {db_state!r}."
+            )
+        return "COMMITTED_CLOSED"
+
+
 class ExperimentRegistry:
     """SQLite-backed reproducible experiment and append-only research trial ledger."""
 
@@ -299,30 +690,8 @@ class ExperimentRegistry:
                 """
             )
             conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS research_trials (
-                    trial_fingerprint TEXT PRIMARY KEY,
-                    legacy_fingerprint TEXT NOT NULL,
-                    experiment_id TEXT NOT NULL,
-                    hypothesis TEXT NOT NULL,
-                    strategy_family TEXT NOT NULL,
-                    params_json TEXT NOT NULL,
-                    evaluation_config_json TEXT NOT NULL,
-                    seed INTEGER NOT NULL,
-                    data_vintage_hash TEXT NOT NULL,
-                    commit_hash TEXT NOT NULL,
-                    train_start TEXT NOT NULL,
-                    train_end TEXT NOT NULL,
-                    oos_start TEXT NOT NULL,
-                    oos_end TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    net_cagr REAL NOT NULL,
-                    net_sharpe REAL NOT NULL,
-                    max_drawdown REAL NOT NULL,
-                    deflated_sharpe REAL NOT NULL,
-                    created_at TEXT NOT NULL,
-                    provenance_quality TEXT NOT NULL DEFAULT 'VERIFIED'
-                );
+                f"""
+                CREATE TABLE IF NOT EXISTS research_trials ({_RESEARCH_TRIALS_V2_COLUMNS_SQL});
                 """
             )
             conn.execute(
@@ -337,7 +706,8 @@ class ExperimentRegistry:
                     net_sharpe REAL,
                     max_drawdown REAL,
                     deflated_sharpe REAL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    finalization_intent_id TEXT
                 );
                 """
             )
@@ -370,11 +740,58 @@ class ExperimentRegistry:
             if "trial_fingerprint" not in exp_cols:
                 conn.execute("ALTER TABLE experiments ADD COLUMN trial_fingerprint TEXT;")
 
-            # Idempotently backfill ONLY legacy experiments rows missing a stored trial_fingerprint.
+            # Detect v2 schema state from ACTUAL database structure (never user_version alone).
+            rt_info = conn.execute("PRAGMA table_info(research_trials)").fetchall()
+            rt_sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='research_trials'"
+            ).fetchone()
+            rt_sql = rt_sql_row["sql"] if rt_sql_row and rt_sql_row["sql"] else ""
+            has_v2_rt = (
+                "chk_research_trials_status_and_metrics" in rt_sql
+                and all(r["notnull"] == 0 for r in rt_info if r["name"] in _TRIAL_METRIC_COLS)
+                and all(r["notnull"] == 1 for r in rt_info if r["name"] in ("trial_fingerprint", "experiment_id"))
+            )
+            ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(research_trial_events)").fetchall()}
+            has_intent_col = "finalization_intent_id" in ev_cols
+            has_intent_idx = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                    (_FINALIZATION_INTENT_INDEX_NAME,),
+                ).fetchone()
+                is not None
+            )
+
+            # Complete READ-ONLY preflight BEFORE any DDL rebuild or backfill mutation.
+            self._run_migration_preflight(conn)
+
+            if not (has_v2_rt and has_intent_col and has_intent_idx):
+                self._migrate_to_v2_schema(
+                    conn,
+                    has_v2_rt=has_v2_rt,
+                    has_intent_col=has_intent_col,
+                    has_intent_idx=has_intent_idx,
+                )
+
+            # Idempotently backfill ONLY eligible legacy experiments rows missing a stored trial_fingerprint.
             legacy_rows = conn.execute(
                 "SELECT * FROM experiments WHERE trial_fingerprint IS NULL OR trial_fingerprint = ''"
             ).fetchall()
             for row in legacy_rows:
+                row_status = str(row["status"]).strip() if isinstance(row["status"], str) else ""
+                if row_status in PROMOTION_ONLY_EXPERIMENT_STATUSES:
+                    # Preserve promotion-only PAPER_SHADOW rows untouched in experiments;
+                    # do not fabricate research_trials or research_trial_events rows.
+                    continue
+                if row_status == "FAILED":
+                    raise ValueError(
+                        f"FAIL_CLOSED: Legacy experiments row experiment_id={row['experiment_id']!r} "
+                        "has status='FAILED' with non-NULL metrics; explicit human remediation required."
+                    )
+                if row_status not in PERMITTED_TRIAL_STATUSES:
+                    raise ValueError(
+                        f"FAIL_CLOSED: Legacy experiments row experiment_id={row['experiment_id']!r} "
+                        f"has unsupported status={row['status']!r}."
+                    )
                 try:
                     params = json.loads(row["params_json"])
                     commit_val = (row["commit_hash"] or "").strip() or "legacy-unknown"
@@ -393,9 +810,10 @@ class ExperimentRegistry:
                     )
                 except Exception:
                     continue
+                exp_id_exact = row["experiment_id"]
                 self._verify_existing_trial_association(
                     conn,
-                    experiment_id=str(row["experiment_id"]).strip(),
+                    experiment_id=exp_id_exact,
                     trial_fp=trial_fp,
                     legacy_fp=row["fingerprint"],
                     hypothesis=row["hypothesis"],
@@ -413,7 +831,7 @@ class ExperimentRegistry:
                 if not row["trial_fingerprint"]:
                     conn.execute(
                         "UPDATE experiments SET trial_fingerprint = ? WHERE experiment_id = ?",
-                        (trial_fp, row["experiment_id"]),
+                        (trial_fp, exp_id_exact),
                     )
                 cur = conn.execute(
                     """
@@ -428,7 +846,7 @@ class ExperimentRegistry:
                     (
                         trial_fp,
                         row["fingerprint"],
-                        row["experiment_id"],
+                        exp_id_exact,
                         row["hypothesis"],
                         row["strategy_family"],
                         row["params_json"],
@@ -440,7 +858,7 @@ class ExperimentRegistry:
                         row["train_end"],
                         row["oos_start"],
                         row["oos_end"],
-                        row["status"],
+                        row_status,
                         float(row["net_cagr"]),
                         float(row["net_sharpe"]),
                         float(row["max_drawdown"]),
@@ -454,14 +872,15 @@ class ExperimentRegistry:
                         """
                         INSERT INTO research_trial_events (
                             trial_fingerprint, event_type, previous_status, new_status,
-                            net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            net_cagr, net_sharpe, max_drawdown, deflated_sharpe,
+                            created_at, finalization_intent_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                         """,
                         (
                             trial_fp,
                             "LEGACY_IMPORTED",
                             None,
-                            row["status"],
+                            row_status,
                             float(row["net_cagr"]),
                             float(row["net_sharpe"]),
                             float(row["max_drawdown"]),
@@ -478,6 +897,301 @@ class ExperimentRegistry:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _run_migration_preflight(conn: sqlite3.Connection) -> None:
+        """
+        Read-only preflight executed inside BEGIN IMMEDIATE before any DDL or backfill write.
+        Never normalizes, rewrites, fabricates, or deletes historical records.
+        """
+        # 1. Exact Python canonical experiment_id check (Policy A: reject NULL, empty,
+        #    all-whitespace including Unicode, and leading/trailing whitespace; preserve internal).
+        for table_name in ("experiments", "research_trials"):
+            for (exp_id,) in conn.execute(f"SELECT experiment_id FROM {table_name}").fetchall():
+                cleaned = _require_nonempty_str(exp_id, f"{table_name}.experiment_id")
+                if exp_id != cleaned:
+                    raise ValueError(
+                        f"FAIL_CLOSED: Non-canonical surrounding whitespace in "
+                        f"{table_name}.experiment_id: {exp_id!r}."
+                    )
+
+        # 2. Global 1-to-1 association checks (preserving valid one-sided legacy & trial-only rows).
+        dup_exp_fp = conn.execute(
+            """
+            SELECT trial_fingerprint, COUNT(*) AS c
+            FROM experiments
+            WHERE trial_fingerprint IS NOT NULL AND trial_fingerprint != ''
+            GROUP BY trial_fingerprint HAVING c > 1
+            """
+        ).fetchall()
+        if dup_exp_fp:
+            raise ValueError(
+                f"FAIL_CLOSED: Duplicate non-empty trial_fingerprint in experiments: "
+                f"{[r['trial_fingerprint'] for r in dup_exp_fp]}."
+            )
+
+        dup_rt_exp = conn.execute(
+            """
+            SELECT experiment_id, COUNT(*) AS c
+            FROM research_trials
+            GROUP BY experiment_id HAVING c > 1
+            """
+        ).fetchall()
+        if dup_rt_exp:
+            raise ValueError(
+                f"FAIL_CLOSED: Duplicate experiment_id in research_trials: "
+                f"{[r['experiment_id'] for r in dup_rt_exp]}."
+            )
+
+        bad_rt_fp = conn.execute(
+            """
+            SELECT experiment_id, trial_fingerprint
+            FROM research_trials
+            WHERE trial_fingerprint IS NULL OR trial_fingerprint = ''
+            """
+        ).fetchall()
+        if bad_rt_fp:
+            raise ValueError(
+                f"FAIL_CLOSED: NULL or empty trial_fingerprint in research_trials: "
+                f"{[r['experiment_id'] for r in bad_rt_fp]}."
+            )
+
+        dup_rt_fp = conn.execute(
+            """
+            SELECT trial_fingerprint, COUNT(*) AS c
+            FROM research_trials
+            WHERE trial_fingerprint IS NOT NULL AND trial_fingerprint != ''
+            GROUP BY trial_fingerprint HAVING c > 1
+            """
+        ).fetchall()
+        if dup_rt_fp:
+            raise ValueError(
+                f"FAIL_CLOSED: Duplicate non-empty trial_fingerprint in research_trials: "
+                f"{[r['trial_fingerprint'] for r in dup_rt_fp]}."
+            )
+
+        mismatch_fp_to_exp = conn.execute(
+            """
+            SELECT e.trial_fingerprint, e.experiment_id AS exp_id, r.experiment_id AS trial_exp_id
+            FROM experiments e
+            JOIN research_trials r ON r.trial_fingerprint = e.trial_fingerprint
+            WHERE e.trial_fingerprint IS NOT NULL AND e.trial_fingerprint != ''
+              AND e.experiment_id IS NOT r.experiment_id
+            """
+        ).fetchall()
+        if mismatch_fp_to_exp:
+            r0 = mismatch_fp_to_exp[0]
+            raise ValueError(
+                f"FAIL_CLOSED: Cross-table trial_fingerprint mismatch for {r0['trial_fingerprint']}: "
+                f"experiments.experiment_id={r0['exp_id']!r}, research_trials.experiment_id={r0['trial_exp_id']!r}."
+            )
+
+        mismatch_exp_to_fp = conn.execute(
+            """
+            SELECT e.experiment_id, e.trial_fingerprint AS exp_fp, r.trial_fingerprint AS trial_fp
+            FROM experiments e
+            JOIN research_trials r ON r.experiment_id = e.experiment_id
+            WHERE e.trial_fingerprint IS NOT NULL AND e.trial_fingerprint != ''
+              AND e.trial_fingerprint IS NOT r.trial_fingerprint
+            """
+        ).fetchall()
+        if mismatch_exp_to_fp:
+            r0 = mismatch_exp_to_fp[0]
+            raise ValueError(
+                f"FAIL_CLOSED: Cross-table experiment_id mismatch for {r0['experiment_id']!r}: "
+                f"experiments.trial_fingerprint={r0['exp_fp']!r}, "
+                f"research_trials.trial_fingerprint={r0['trial_fp']!r}."
+            )
+
+        # 3. Validate all existing research_trials rows against v2 status & metric contract.
+        rt_rows = conn.execute(
+            "SELECT trial_fingerprint, status, net_cagr, net_sharpe, max_drawdown, deflated_sharpe "
+            "FROM research_trials"
+        ).fetchall()
+        for row in rt_rows:
+            status_val = row["status"]
+            if not isinstance(status_val, str) or status_val != status_val.strip() or status_val not in PERMITTED_TRIAL_STATUSES:
+                raise ValueError(
+                    f"FAIL_CLOSED: Unsupported status {status_val!r} in research_trials "
+                    f"for trial_fingerprint={row['trial_fingerprint']!r}."
+                )
+            _validate_trial_status_and_metrics(
+                status_val,
+                row["net_cagr"],
+                row["net_sharpe"],
+                row["max_drawdown"],
+                row["deflated_sharpe"],
+                allowed_statuses=PERMITTED_TRIAL_STATUSES,
+            )
+
+        # 4. Validate all unbackfilled legacy experiments rows before DDL or backfill.
+        exp_legacy_rows = conn.execute(
+            "SELECT experiment_id, status, net_cagr, net_sharpe, max_drawdown, deflated_sharpe "
+            "FROM experiments WHERE trial_fingerprint IS NULL OR trial_fingerprint = ''"
+        ).fetchall()
+        for row in exp_legacy_rows:
+            status_val = row["status"]
+            if not isinstance(status_val, str) or status_val != status_val.strip():
+                raise ValueError(
+                    f"FAIL_CLOSED: Invalid status {status_val!r} in legacy experiments row "
+                    f"experiment_id={row['experiment_id']!r}."
+                )
+            if status_val in PROMOTION_ONLY_EXPERIMENT_STATUSES:
+                # Legitimate promotion-only row; preserved untouched in experiments and skipped by backfill.
+                continue
+            if status_val == "FAILED":
+                raise ValueError(
+                    f"FAIL_CLOSED: Legacy experiments row experiment_id={row['experiment_id']!r} "
+                    "has status='FAILED'; explicit human remediation required before migration."
+                )
+            if status_val not in PERMITTED_TRIAL_STATUSES:
+                raise ValueError(
+                    f"FAIL_CLOSED: Unsupported status {status_val!r} in legacy experiments row "
+                    f"experiment_id={row['experiment_id']!r}."
+                )
+            _validate_trial_status_and_metrics(
+                status_val,
+                row["net_cagr"],
+                row["net_sharpe"],
+                row["max_drawdown"],
+                row["deflated_sharpe"],
+                allowed_statuses=PERMITTED_TRIAL_STATUSES,
+            )
+
+    @staticmethod
+    def _migrate_to_v2_schema(
+        conn: sqlite3.Connection,
+        *,
+        has_v2_rt: bool,
+        has_intent_col: bool,
+        has_intent_idx: bool,
+    ) -> None:
+        """
+        Atomic v2 schema migration inside an active BEGIN IMMEDIATE transaction.
+        Preserves all rows bit-for-bit (typed IEEE-754 snapshot), other tables, and
+        append-only event triggers.
+        """
+        other_objects_before = conn.execute(
+            """
+            SELECT type, name, tbl_name, sql
+            FROM sqlite_master
+            WHERE name != 'research_trials'
+              AND name != ?
+              AND name NOT LIKE 'sqlite_%'
+            ORDER BY type ASC, name ASC
+            """,
+            (_FINALIZATION_INTENT_INDEX_NAME,),
+        ).fetchall()
+        other_master_before = [tuple(r) for r in other_objects_before]
+
+        col_list_sql = ", ".join(_TRIAL_COLUMNS)
+        rt_before_rows = conn.execute(
+            f"SELECT {col_list_sql} FROM research_trials ORDER BY trial_fingerprint ASC"
+        ).fetchall()
+        rt_before_snap = _typed_row_snapshot(rt_before_rows, _TRIAL_COLUMNS)
+
+        ev_base_cols = (
+            "event_id",
+            "trial_fingerprint",
+            "event_type",
+            "previous_status",
+            "new_status",
+            "net_cagr",
+            "net_sharpe",
+            "max_drawdown",
+            "deflated_sharpe",
+            "created_at",
+        )
+        ev_before_rows = conn.execute(
+            f"SELECT {', '.join(ev_base_cols)} FROM research_trial_events ORDER BY event_id ASC"
+        ).fetchall()
+        ev_before_snap = _typed_row_snapshot(ev_before_rows, ev_base_cols)
+
+        if not has_v2_rt:
+            conn.execute("DROP TABLE IF EXISTS research_trials_new;")
+            conn.execute(f"CREATE TABLE research_trials_new ({_RESEARCH_TRIALS_V2_COLUMNS_SQL});")
+            conn.execute(
+                f"INSERT INTO research_trials_new ({col_list_sql}) "
+                f"SELECT {col_list_sql} FROM research_trials;"
+            )
+            rt_new_rows = conn.execute(
+                f"SELECT {col_list_sql} FROM research_trials_new ORDER BY trial_fingerprint ASC"
+            ).fetchall()
+            if _typed_row_snapshot(rt_new_rows, _TRIAL_COLUMNS) != rt_before_snap:
+                raise RuntimeError("FAIL_CLOSED: research_trials_new typed snapshot mismatch before swap.")
+            conn.execute("DROP TABLE research_trials;")
+            conn.execute("ALTER TABLE research_trials_new RENAME TO research_trials;")
+
+        if not has_intent_col:
+            # ALTER TABLE ADD COLUMN preserves existing rows as NULL without firing UPDATE/DELETE triggers.
+            conn.execute("ALTER TABLE research_trial_events ADD COLUMN finalization_intent_id TEXT;")
+
+        if not has_intent_idx:
+            conn.execute(_FINALIZATION_INTENT_INDEX_DDL)
+
+        # Post-migration verification before COMMIT.
+        rt_after_rows = conn.execute(
+            f"SELECT {col_list_sql} FROM research_trials ORDER BY trial_fingerprint ASC"
+        ).fetchall()
+        if _typed_row_snapshot(rt_after_rows, _TRIAL_COLUMNS) != rt_before_snap:
+            raise RuntimeError("FAIL_CLOSED: research_trials typed snapshot mismatch after migration.")
+
+        ev_after_rows = conn.execute(
+            f"SELECT {', '.join(ev_base_cols)} FROM research_trial_events ORDER BY event_id ASC"
+        ).fetchall()
+        if _typed_row_snapshot(ev_after_rows, ev_base_cols) != ev_before_snap:
+            raise RuntimeError("FAIL_CLOSED: research_trial_events snapshot mismatch after migration.")
+
+        if not has_intent_col:
+            non_null_new = conn.execute(
+                "SELECT COUNT(*) AS c FROM research_trial_events WHERE finalization_intent_id IS NOT NULL"
+            ).fetchone()["c"]
+            if non_null_new != 0:
+                raise RuntimeError("FAIL_CLOSED: Existing event rows unexpectedly received non-NULL intent IDs.")
+
+        other_objects_after = conn.execute(
+            """
+            SELECT type, name, tbl_name, sql
+            FROM sqlite_master
+            WHERE name != 'research_trials'
+              AND name != ?
+              AND name NOT LIKE 'sqlite_%'
+            ORDER BY type ASC, name ASC
+            """,
+            (_FINALIZATION_INTENT_INDEX_NAME,),
+        ).fetchall()
+        # Allow the expected table-DDL change when finalization_intent_id was newly added.
+        if has_intent_col:
+            if [tuple(r) for r in other_objects_after] != other_master_before:
+                raise RuntimeError("FAIL_CLOSED: Unexpected sqlite_master change during migration.")
+        else:
+            before_non_ev = [tuple(r) for r in other_objects_before if r["name"] != "research_trial_events"]
+            after_non_ev = [tuple(r) for r in other_objects_after if r["name"] != "research_trial_events"]
+            if after_non_ev != before_non_ev:
+                raise RuntimeError("FAIL_CLOSED: Unexpected sqlite_master change to non-migrated objects/triggers.")
+
+        # Explicitly verify both append-only triggers remain intact.
+        trigs = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='research_trial_events'"
+            ).fetchall()
+        }
+        expected_trigs = {"trg_research_trial_events_no_update", "trg_research_trial_events_no_delete"}
+        if not expected_trigs.issubset(trigs):
+            raise RuntimeError(
+                f"FAIL_CLOSED: Missing append-only triggers after migration: {sorted(expected_trigs - trigs)}."
+            )
+
+        fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_issues:
+            raise RuntimeError(f"FAIL_CLOSED: PRAGMA foreign_key_check failed: {fk_issues}.")
+
+        integrity = conn.execute("PRAGMA integrity_check;").fetchall()
+        if [tuple(r) for r in integrity] != [("ok",)]:
+            raise RuntimeError(f"FAIL_CLOSED: PRAGMA integrity_check failed: {[tuple(r) for r in integrity]}.")
+
+        conn.execute(f"PRAGMA user_version = {_RESEARCH_TRIALS_SCHEMA_VERSION};")
 
     @staticmethod
     def compute_fingerprint(
@@ -776,31 +1490,70 @@ class ExperimentRegistry:
         trial_fingerprint: str,
         *,
         status: str,
-        net_cagr: float,
-        net_sharpe: float,
-        max_drawdown: float,
-        deflated_sharpe: float,
+        net_cagr: Optional[float],
+        net_sharpe: Optional[float],
+        max_drawdown: Optional[float],
+        deflated_sharpe: Optional[float],
+        finalization_intent_id: Optional[str] = None,
     ) -> None:
         """
         Transitions a registered 'STARTED' trial to a terminal outcome status.
-        Immutable provenance columns are never modified.
-        Repeated finalization is idempotent only if status and metrics match identically;
-        any conflicting re-finalization fails closed.
+        - FAILED requires all four metrics to be None (SQL NULL).
+        - COMPLETED, PASSED_WFA, and REJECTED require four finite non-NULL floats.
+        - Optional finalization_intent_id binds the runner-owned FINALIZED event
+          atomically in the same SQLite transaction (legacy callers omit -> NULL).
+        - Repeated finalization is idempotent only if status, metrics, and intent ID
+          match identically; any conflicting re-finalization or intent reuse fails closed.
         """
         fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
         clean_status = _require_nonempty_str(status, "status")
-        if clean_status not in TERMINAL_TRIAL_STATUSES:
-            raise ValueError(
-                f"FAIL_CLOSED: Invalid terminal trial status {clean_status!r} "
-                f"(expected one of {sorted(TERMINAL_TRIAL_STATUSES)})."
-            )
-        cagr_v = _require_finite_float(net_cagr, "net_cagr")
-        sr_v = _require_finite_float(net_sharpe, "net_sharpe")
-        dd_v = _require_finite_float(max_drawdown, "max_drawdown")
-        dsr_v = _require_finite_float(deflated_sharpe, "deflated_sharpe")
+        cagr_v, sr_v, dd_v, dsr_v = _validate_trial_status_and_metrics(
+            clean_status,
+            net_cagr,
+            net_sharpe,
+            max_drawdown,
+            deflated_sharpe,
+            allowed_statuses=TERMINAL_TRIAL_STATUSES,
+        )
+        intent_id: Optional[str] = None
+        if finalization_intent_id is not None:
+            intent_id = _validate_sha256_hex(finalization_intent_id, "finalization_intent_id")
+        supplied_metrics = (cagr_v, sr_v, dd_v, dsr_v)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            if intent_id is not None:
+                prior_intent = conn.execute(
+                    """
+                    SELECT trial_fingerprint, event_type, new_status,
+                           net_cagr, net_sharpe, max_drawdown, deflated_sharpe
+                    FROM research_trial_events
+                    WHERE finalization_intent_id = ?
+                    """,
+                    (intent_id,),
+                ).fetchone()
+                if prior_intent is not None:
+                    same_intent = (
+                        prior_intent["trial_fingerprint"] == fp
+                        and prior_intent["event_type"] == "FINALIZED"
+                        and prior_intent["new_status"] == clean_status
+                        and _metrics_equal(
+                            clean_status,
+                            (
+                                prior_intent["net_cagr"],
+                                prior_intent["net_sharpe"],
+                                prior_intent["max_drawdown"],
+                                prior_intent["deflated_sharpe"],
+                            ),
+                            supplied_metrics,
+                        )
+                    )
+                    if not same_intent:
+                        conn.execute("ROLLBACK;")
+                        raise ValueError(
+                            f"FAIL_CLOSED: finalization_intent_id={intent_id} was already used "
+                            "with different trial data, status, or metrics."
+                        )
             existing = conn.execute(
                 "SELECT status, net_cagr, net_sharpe, max_drawdown, deflated_sharpe "
                 "FROM research_trials WHERE trial_fingerprint = ?",
@@ -810,14 +1563,30 @@ class ExperimentRegistry:
                 conn.execute("ROLLBACK;")
                 raise ValueError(f"FAIL_CLOSED: Cannot finalize unknown trial_fingerprint={fp}.")
             if existing["status"] != "STARTED":
-                same = (
-                    existing["status"] == clean_status
-                    and math.isclose(float(existing["net_cagr"]), cagr_v, abs_tol=1e-12)
-                    and math.isclose(float(existing["net_sharpe"]), sr_v, abs_tol=1e-12)
-                    and math.isclose(float(existing["max_drawdown"]), dd_v, abs_tol=1e-12)
-                    and math.isclose(float(existing["deflated_sharpe"]), dsr_v, abs_tol=1e-12)
+                same = existing["status"] == clean_status and _metrics_equal(
+                    clean_status,
+                    (
+                        existing["net_cagr"],
+                        existing["net_sharpe"],
+                        existing["max_drawdown"],
+                        existing["deflated_sharpe"],
+                    ),
+                    supplied_metrics,
                 )
                 if same:
+                    if intent_id is not None:
+                        ev_rows = conn.execute(
+                            "SELECT finalization_intent_id FROM research_trial_events "
+                            "WHERE trial_fingerprint = ? AND event_type = 'FINALIZED' "
+                            "ORDER BY event_id ASC",
+                            (fp,),
+                        ).fetchall()
+                        if len(ev_rows) != 1 or ev_rows[0]["finalization_intent_id"] != intent_id:
+                            conn.execute("ROLLBACK;")
+                            raise ValueError(
+                                f"FAIL_CLOSED: Trial {fp} is already finalized with a different or "
+                                f"missing finalization_intent_id (expected {intent_id})."
+                            )
                     conn.execute("COMMIT;")
                     return
                 conn.execute("ROLLBACK;")
@@ -837,8 +1606,9 @@ class ExperimentRegistry:
                 """
                 INSERT INTO research_trial_events (
                     trial_fingerprint, event_type, previous_status, new_status,
-                    net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    net_cagr, net_sharpe, max_drawdown, deflated_sharpe,
+                    created_at, finalization_intent_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     fp,
@@ -850,6 +1620,7 @@ class ExperimentRegistry:
                     dd_v,
                     dsr_v,
                     datetime.now(timezone.utc).isoformat(),
+                    intent_id,
                 ),
             )
             conn.execute("COMMIT;")
@@ -859,6 +1630,79 @@ class ExperimentRegistry:
             except sqlite3.Error:
                 pass
             raise
+        finally:
+            conn.close()
+
+    def recover_finalization_state(
+        self,
+        trial_fingerprint: str,
+        *,
+        expected_intent_id: str,
+        expected_status: str,
+        expected_metrics: Tuple[Optional[float], Optional[float], Optional[float], Optional[float]],
+    ) -> str:
+        """
+        Read-only recovery classifier distinguishing:
+        - 'COMMITTED_RUNNER_OWNED': terminal row + single FINALIZED event with exact intent_id,
+          status, and metrics.
+        - 'PENDING_STARTED': trial is still STARTED with zero FINALIZED events (never auto-converts
+          ambiguous STARTED trials to FAILED).
+        Raises ValueError('FAIL_CLOSED: ...') on external finalization, missing/mismatched intent,
+        duplicate FINALIZED events, or metric/status mismatch.
+        """
+        fp = _validate_sha256_hex(trial_fingerprint, "trial_fingerprint")
+        intent_id = _validate_sha256_hex(expected_intent_id, "expected_intent_id")
+        clean_status = _require_nonempty_str(expected_status, "expected_status")
+        norm_expected = _validate_trial_status_and_metrics(
+            clean_status,
+            expected_metrics[0],
+            expected_metrics[1],
+            expected_metrics[2],
+            expected_metrics[3],
+            allowed_statuses=TERMINAL_TRIAL_STATUSES,
+        )
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT status, net_cagr, net_sharpe, max_drawdown, deflated_sharpe "
+                "FROM research_trials WHERE trial_fingerprint = ?",
+                (fp,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"FAIL_CLOSED: Unknown trial_fingerprint={fp} during recovery.")
+            fin_events = conn.execute(
+                "SELECT event_id, new_status, net_cagr, net_sharpe, max_drawdown, "
+                "deflated_sharpe, finalization_intent_id "
+                "FROM research_trial_events WHERE trial_fingerprint = ? AND event_type = 'FINALIZED' "
+                "ORDER BY event_id ASC",
+                (fp,),
+            ).fetchall()
+            if row["status"] == "STARTED":
+                if fin_events:
+                    raise ValueError(
+                        f"FAIL_CLOSED: Trial {fp} is STARTED yet has {len(fin_events)} FINALIZED event(s)."
+                    )
+                return "PENDING_STARTED"
+            if len(fin_events) != 1:
+                raise ValueError(
+                    f"FAIL_CLOSED: Expected exactly 1 FINALIZED event for {fp}, found {len(fin_events)}."
+                )
+            ev = fin_events[0]
+            if ev["finalization_intent_id"] != intent_id:
+                raise ValueError(
+                    f"FAIL_CLOSED: External or mismatched finalization detected for {fp} "
+                    f"(persisted intent={ev['finalization_intent_id']!r}, expected={intent_id!r})."
+                )
+            row_metrics = (row["net_cagr"], row["net_sharpe"], row["max_drawdown"], row["deflated_sharpe"])
+            ev_metrics = (ev["net_cagr"], ev["net_sharpe"], ev["max_drawdown"], ev["deflated_sharpe"])
+            if (
+                row["status"] != clean_status
+                or ev["new_status"] != clean_status
+                or not _metrics_equal(clean_status, row_metrics, norm_expected)
+                or not _metrics_equal(clean_status, ev_metrics, norm_expected)
+            ):
+                raise ValueError(f"FAIL_CLOSED: Finalized row/event state mismatch for {fp}.")
+            return "COMMITTED_RUNNER_OWNED"
         finally:
             conn.close()
 
@@ -932,6 +1776,15 @@ class ExperimentRegistry:
 
     def record_trial(self, exp: ExperimentRecord) -> str:
         """Append-only recording of a distinct research trial (including REJECTED trials)."""
+        clean_status = _require_nonempty_str(exp.status, "status")
+        cagr_v, sr_v, dd_v, dsr_v = _validate_trial_status_and_metrics(
+            clean_status,
+            exp.net_cagr,
+            exp.net_sharpe,
+            exp.max_drawdown,
+            exp.deflated_sharpe,
+            allowed_statuses=PERMITTED_TRIAL_STATUSES,
+        )
         trial_fp, legacy_fp, commit, params_json, eval_cfg_json = self._validate_and_fingerprint_exp(exp)
         conn = self._connect()
         try:
@@ -978,11 +1831,11 @@ class ExperimentRegistry:
                     exp.train_end.strip(),
                     exp.oos_start.strip(),
                     exp.oos_end.strip(),
-                    exp.status.strip(),
-                    float(exp.net_cagr),
-                    float(exp.net_sharpe),
-                    float(exp.max_drawdown),
-                    float(exp.deflated_sharpe),
+                    clean_status,
+                    cagr_v,
+                    sr_v,
+                    dd_v,
+                    dsr_v,
                     exp.created_at,
                 ),
             )
@@ -991,18 +1844,19 @@ class ExperimentRegistry:
                     """
                     INSERT INTO research_trial_events (
                         trial_fingerprint, event_type, previous_status, new_status,
-                        net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        net_cagr, net_sharpe, max_drawdown, deflated_sharpe,
+                        created_at, finalization_intent_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                     """,
                     (
                         trial_fp,
                         "LEGACY_IMPORTED",
                         None,
-                        exp.status.strip(),
-                        float(exp.net_cagr),
-                        float(exp.net_sharpe),
-                        float(exp.max_drawdown),
-                        float(exp.deflated_sharpe),
+                        clean_status,
+                        cagr_v,
+                        sr_v,
+                        dd_v,
+                        dsr_v,
                         datetime.now(timezone.utc).isoformat(),
                     ),
                 )
@@ -1018,6 +1872,15 @@ class ExperimentRegistry:
             conn.close()
 
     def record(self, exp: ExperimentRecord) -> str:
+        clean_status = _require_nonempty_str(exp.status, "status")
+        cagr_v, sr_v, dd_v, dsr_v = _validate_trial_status_and_metrics(
+            clean_status,
+            exp.net_cagr,
+            exp.net_sharpe,
+            exp.max_drawdown,
+            exp.deflated_sharpe,
+            allowed_statuses=PERMITTED_TRIAL_STATUSES,
+        )
         trial_fp, legacy_fp, commit, params_json, eval_cfg_json = self._validate_and_fingerprint_exp(exp)
         conn = self._connect()
         try:
@@ -1077,11 +1940,11 @@ class ExperimentRegistry:
                     exp.train_end.strip(),
                     exp.oos_start.strip(),
                     exp.oos_end.strip(),
-                    exp.status.strip(),
-                    float(exp.net_cagr),
-                    float(exp.net_sharpe),
-                    float(exp.max_drawdown),
-                    float(exp.deflated_sharpe),
+                    clean_status,
+                    cagr_v,
+                    sr_v,
+                    dd_v,
+                    dsr_v,
                     exp.created_at,
                 ),
             )
@@ -1090,18 +1953,19 @@ class ExperimentRegistry:
                     """
                     INSERT INTO research_trial_events (
                         trial_fingerprint, event_type, previous_status, new_status,
-                        net_cagr, net_sharpe, max_drawdown, deflated_sharpe, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        net_cagr, net_sharpe, max_drawdown, deflated_sharpe,
+                        created_at, finalization_intent_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                     """,
                     (
                         trial_fp,
                         "LEGACY_IMPORTED",
                         None,
-                        exp.status.strip(),
-                        float(exp.net_cagr),
-                        float(exp.net_sharpe),
-                        float(exp.max_drawdown),
-                        float(exp.deflated_sharpe),
+                        clean_status,
+                        cagr_v,
+                        sr_v,
+                        dd_v,
+                        dsr_v,
                         datetime.now(timezone.utc).isoformat(),
                     ),
                 )

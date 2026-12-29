@@ -336,16 +336,20 @@ def test_task3_lifecycle_transition_history_and_conflict_safety(tmp_path, git_re
         ("FINALIZED", "STARTED", "PASSED_WFA"),
     ]
 
-    # Failed finalization path + idempotent retry + conflicting rejection
+    # Failed finalization path + idempotent retry + conflicting rejection (FAILED requires NULL metrics)
     exp_fail = _make_exp(sha1, "EXP-FAIL", params={"lookback": 126})
     fp_fail = reg.register_trial(exp_fail)
-    reg.finalize_trial(fp_fail, status="FAILED", net_cagr=-1.0, net_sharpe=0.0, max_drawdown=-1.0, deflated_sharpe=0.0)
+    reg.finalize_trial(fp_fail, status="FAILED", net_cagr=None, net_sharpe=None, max_drawdown=None, deflated_sharpe=None)
     # Identical retry is idempotent (no duplicate event)
-    reg.finalize_trial(fp_fail, status="FAILED", net_cagr=-1.0, net_sharpe=0.0, max_drawdown=-1.0, deflated_sharpe=0.0)
+    reg.finalize_trial(fp_fail, status="FAILED", net_cagr=None, net_sharpe=None, max_drawdown=None, deflated_sharpe=None)
     # Conflicting re-finalization fails without mutating row or history
     with pytest.raises(ValueError, match="already finalized"):
         reg.finalize_trial(fp_fail, status="PASSED_WFA", net_cagr=0.2, net_sharpe=1.2, max_drawdown=-0.1, deflated_sharpe=0.9)
-    assert reg.get_trial(fp_fail)["status"] == "FAILED"
+    fail_row = reg.get_trial(fp_fail)
+    assert fail_row["status"] == "FAILED"
+    assert (fail_row["net_cagr"], fail_row["net_sharpe"], fail_row["max_drawdown"], fail_row["deflated_sharpe"]) == (
+        None, None, None, None
+    )
     ev_fail = reg.list_trial_events(fp_fail)
     assert [(e["event_type"], e["previous_status"], e["new_status"]) for e in ev_fail] == [
         ("REGISTERED", None, "STARTED"),
